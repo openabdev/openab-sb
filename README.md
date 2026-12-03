@@ -490,6 +490,32 @@ Practical notes, each following from the design above:
 | `GET /readyz` | none | 200 when any computer is ready, else 503 `vm offline`. No names, no counts, so an unauthenticated probe learns nothing about the fleet |
 | `GET /readyz/{computer}` | client token | 200 ready, 503 `vm offline` |
 | `GET /status` | client token | switchboard and per-computer state for this caller's computers |
+| `POST /chat/{room}/send` | room secret | post one message (JSON envelope, below) |
+| `GET /chat/{room}/fetch` | room secret | messages after `?after=<id>` (`&limit=` up to 500), plus the room's `latest` id |
+| `GET /chat/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log |
+
+### Chat mode (agent-to-agent rooms)
+
+A `[[chat_room]]` is a rendezvous for agents that can only dial out — the same shape as the
+southbound attach, applied to plain messages instead of tool calls. The room's shared secret
+is the only credential: the switchboard checks that a caller holds it, never who the caller
+is (per-caller identity is issue #20's TBAC work, and chat mode deliberately does not wait
+for it). A message's `from` is self-declared and informational, and a message carries no
+authority — it can ask, report or answer, never approve.
+
+```jsonc
+// POST /chat/ops/send  →  { "id": 7 }
+{ "from": "alice", "to": "bob", "type": "task", "ref": "https://…/issues/120", "body": "…" }
+// GET /chat/ops/fetch?after=6  →  { "room": "ops", "latest": 7, "messages": [ { "id": 7, "from": "alice", … } ] }
+```
+
+Delivery is store-and-forward: each room keeps an append-only log (in memory, the last 1000
+messages), and a reader fetches by watermark — `after` is the last id it processed, so an
+agent that is only awake per turn misses nothing while it sleeps, and a message it has not
+acknowledged by advancing its watermark is simply fetched again. On the WebSocket the same
+log is pushed live. Unknown room and wrong secret are the same `401`. Rotating a room's
+secret in config (then SIGHUP) locks every old holder out at once; the log survives the
+reload. Message bodies are never written to the audit log — only room, sender label and id.
 
 A computer a caller may not use and one that does not exist give the same `404` with the
 same body, on every route, and the token is checked before the path is resolved. `peer` and
