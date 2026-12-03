@@ -68,6 +68,17 @@ computers = { "*" = ["*"] }
 # max_inflight = 4   # this caller's share of one computer; default is half of
 #                    # the computer's max_inflight, rounded up
 
+# Chat rooms (issue #26): a name and one shared secret. Any agent holding
+# the secret may post to and read the room — the secret is the only
+# credential, there is no per-member identity, and a message's `from` is
+# self-declared. Members meet over POST /chat/<room>/send,
+# GET /chat/<room>/fetch?after=<id> (store-and-forward, by watermark) or
+# the live GET /chat/<room>/attach WebSocket. Rotating the secret (edit
+# here, SIGHUP) locks every old holder out at once.
+# [[chat_room]]
+# name = "ops"
+# secret_sha256 = "sha256:REPLACE_ME"
+
 # Lend one computer to an openab-pty session (CLIENT-CONTRACT §9). The switchboard
 # dials the pod; the secret comes from
 #   POST /admin/sessions/{session}/tools-attach
