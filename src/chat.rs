@@ -16,13 +16,12 @@
 //!
 //! The log is in memory and bounded per room ([`MAX_ROOM_MESSAGES`]); a
 //! switchboard restart clears it. Durable storage is a follow-up, not v1.
-//! Ids start from the wall clock (microseconds since the Unix epoch) when a
-//! room is created, so they normally keep growing across a restart: a
-//! reader holding a watermark from before the restart sees every new
-//! message, and the jump in ids shows it the gap. If the clock stepped back
-//! so far that a watermark is beyond the room's newest id, the fetch starts
-//! over from the oldest message and says so (`reset`), instead of hiding
-//! everything until the ids catch up.
+//! Each room sequence has an epoch: its first id, from the wall clock
+//! (microseconds since the Unix epoch) when the room is created. A reader
+//! sends back the epoch with its watermark; a watermark from another epoch,
+//! or one beyond the room's newest id, starts the page over from the oldest
+//! message and says so (`reset`), instead of hiding messages. The epoch is
+//! not persisted, so across a restart this is best effort.
 //!
 //! The store is also the room's credential check. It holds each room's
 //! verifier and a generation, drawn from one store-wide counter whenever a
@@ -56,11 +55,18 @@ pub const MAX_POST_BYTES: usize = 6 * (MAX_BODY_BYTES + MAX_REF_BYTES) + 4096;
 pub const MAX_ROOM_MESSAGES: usize = 1000;
 /// Bytes of message content kept per room (body, ref and labels). With the
 /// count cap this bounds a room's log: at most 1000 small messages, or about
-/// 250 of the largest. Rooms are configured, so this bounds all chat memory.
+/// 250 of the largest. Rooms are configured, so this and [`LIVE_CHANNEL`]
+/// bound chat memory: per room the log plus at most 64 messages held for
+/// members that stopped reading.
 pub const MAX_ROOM_BYTES: usize = 16 * 1024 * 1024;
 /// Live WebSocket members per room. Room members share one secret, so this
 /// is what stops one holder from opening sockets without limit.
 pub const MAX_ROOM_SOCKETS: usize = 32;
+/// Messages the live channel holds for a member that has not read them yet.
+/// Small on purpose: a member that falls further behind gets `Lagged` and
+/// catches up from the log by watermark, so a stalled member pins at most
+/// this many messages beyond the log's own budget.
+const LIVE_CHANNEL: usize = 64;
 /// Default and maximum page sizes for one fetch.
 pub const DEFAULT_FETCH_LIMIT: usize = 100;
 pub const MAX_FETCH_LIMIT: usize = 500;
@@ -172,7 +178,8 @@ pub struct Page {
     /// The watermark asked for belongs to another sequence (its `epoch`
     /// differs, or `after` is beyond `latest`), so this page starts from the
     /// oldest message instead. Replace the stored watermark; do not keep the
-    /// larger of the two.
+    /// larger of the two. Never set for `after = 0`, which already reads from
+    /// the start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
 }
@@ -193,7 +200,7 @@ struct Room {
 
 impl Room {
     fn new(secret: Verifier, generation: u64, epoch: u64) -> Self {
-        let (live, _) = broadcast::channel(MAX_ROOM_MESSAGES);
+        let (live, _) = broadcast::channel(LIVE_CHANNEL);
         Self {
             secret,
             generation,
@@ -210,7 +217,7 @@ impl Room {
     /// dropping the senders wakes each receiver with `Closed` and each
     /// ticket's [`Ticket::revoked`]. New subscribers get fresh channels.
     fn close_live(&mut self) {
-        self.live = broadcast::channel(MAX_ROOM_MESSAGES).0;
+        self.live = broadcast::channel(LIVE_CHANNEL).0;
         self.alive = watch::channel(()).0;
     }
 }
@@ -585,6 +592,24 @@ mod tests {
             store.subscribe(&t).is_ok(),
             "a slot frees when a member leaves"
         );
+    }
+
+    #[test]
+    fn a_member_that_stopped_reading_pins_only_the_live_channel() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let mut stalled = store.subscribe(&t).unwrap();
+        let first = store.post(&t, post("alice", "first")).unwrap().id;
+        for _ in 0..(LIVE_CHANNEL * 3) {
+            store.post(&t, post("alice", "x")).unwrap();
+        }
+        // The channel kept only its capacity; the rest is the log's job.
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(n)) if n as usize == LIVE_CHANNEL * 2 + 1
+        ));
+        let page = store.fetch(&t, 0, None, MAX_FETCH_LIMIT).unwrap();
+        assert_eq!(page.messages[0].id, first, "the log still has everything");
     }
 
     #[test]

@@ -3,7 +3,6 @@ use clap::{Parser, Subcommand};
 use openab_sb::audit::Audit;
 use openab_sb::auth::{generate_secret, Verifier};
 use openab_sb::config::Config;
-use openab_sb::hub::close_code;
 use openab_sb::App;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -190,8 +189,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         });
     }
 
-    let hub = app.hub();
-    let chat = app.clone();
+    let app_for_shutdown = app.clone();
     axum::serve(
         listener,
         app.router()
@@ -200,8 +198,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         tracing::info!("shutting down");
-        hub.close_all(close_code::GOING_AWAY);
-        chat.close_chat();
+        app_for_shutdown.shut_down();
     })
     .await?;
     for attacher in attachers {

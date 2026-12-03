@@ -800,6 +800,16 @@ async fn rotation_interrupts_a_blocked_send_with_4003() {
         config_text(ROOM_SECRET, true).replace(&verifier(ROOM2_SECRET), &verifier(ROTATED_SECRET));
     let started = std::time::Instant::now();
     sb.reload(&rotated);
+    // Posted with the new secret after the revocation: must never reach the
+    // old socket, even through a frame that was in flight.
+    let (status, _) = sb
+        .send(
+            "dev",
+            ROTATED_SECRET,
+            json!({ "from": "new", "body": "AFTER-REVOCATION" }),
+        )
+        .await;
+    assert_eq!(status, 200);
     let (seen, code) = read_to_close(&mut ws).await;
     // Not the 60 s send deadline: the revocation ended the send.
     assert!(
@@ -808,6 +818,10 @@ async fn rotation_interrupts_a_blocked_send_with_4003() {
         started.elapsed()
     );
     assert!(seen.len() < 600);
+    assert!(seen.iter().all(|m| m["body"] != "AFTER-REVOCATION"));
+    // Everything that did arrive is the old backlog, in order, no gaps.
+    let ids: Vec<u64> = seen.iter().map(|m| m["id"].as_u64().unwrap()).collect();
+    assert!(ids.windows(2).all(|w| w[1] == w[0] + 1), "contiguous");
     assert_eq!(code, Some(4003));
 }
 
@@ -830,7 +844,7 @@ async fn shutdown_interrupts_a_blocked_send_with_1001() {
 #[tokio::test]
 async fn a_reload_after_shutdown_changes_nothing() {
     let sb = start().await;
-    sb.app.close_chat();
+    sb.app.shut_down();
     // A reload that would revoke the client token must be ignored.
     let rotated = config_text(ROOM_SECRET, true)
         .replace(&verifier(CLIENT_TOKEN), &verifier("another-client-token"));

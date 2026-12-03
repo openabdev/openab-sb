@@ -61,6 +61,10 @@ pub struct App {
     /// reload swaps which rooms exist and what their secrets are, but must
     /// not drop messages already posted to a room that survives the reload.
     chat: ChatStore,
+    /// Held for a whole reload, and taken by shutdown to mark the end: a
+    /// reload either finishes before shutdown starts or does not start.
+    /// `true` once shutdown has begun.
+    lifecycle: Arc<parking_lot::Mutex<bool>>,
 }
 
 impl App {
@@ -76,6 +80,7 @@ impl App {
             attachers: Arc::new(RwLock::new(Vec::new())),
             audit,
             chat: ChatStore::new(&config.auth.chat_rooms),
+            lifecycle: Arc::new(parking_lot::Mutex::new(false)),
         }
     }
 
@@ -124,7 +129,10 @@ impl App {
     pub fn reload_auth(&self, auth: Auth, pty_attach: &[PtyAttach]) {
         // After shutdown began nothing reloads: a SIGHUP racing SIGTERM must
         // not re-point the hub, the tokens or the pod policies on the way out.
-        if self.chat.is_shutting_down() {
+        // The lock is held to the end of the reload, so shutdown waits for a
+        // reload already under way instead of overlapping it.
+        let shutting_down = self.lifecycle.lock();
+        if *shutting_down {
             tracing::warn!("reload ignored: the switchboard is shutting down");
             return;
         }
@@ -484,7 +492,17 @@ impl App {
         );
     }
 
-    /// Close every live chat socket with `1001`, for shutdown.
+    /// Begin shutdown: no reload runs after this returns, every computer
+    /// socket closes with `1001` and every chat socket with `1001`. Waits for
+    /// a reload that is already under way.
+    pub fn shut_down(&self) {
+        let mut shutting_down = self.lifecycle.lock();
+        *shutting_down = true;
+        self.mcp.hub.close_all(crate::hub::close_code::GOING_AWAY);
+        self.chat.close_all();
+    }
+
+    /// Close every live chat socket with `1001` (part of [`Self::shut_down`]).
     pub fn close_chat(&self) {
         self.chat.close_all();
     }
@@ -922,6 +940,40 @@ mod tests {
         let store = ChatStore::new(&[room]);
         let ticket = store.open(name, &Verifier::of_secret(secret)).unwrap();
         (store, ticket)
+    }
+
+    #[test]
+    fn shutdown_waits_for_a_reload_under_way_and_then_blocks_reloads() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let config = Config::parse(
+            "[vm]\nsecret_sha256 = \"sha256:0000000000000000000000000000000000000000000000000000000000000000\"\n\
+             [[client]]\nname = \"c\"\ntoken_sha256 = \"sha256:1111111111111111111111111111111111111111111111111111111111111111\"\ntools = [\"sys_info\"]\n",
+        )
+        .unwrap();
+        let app = App::new(&config, Audit::null());
+        // A reload is under way (holds the lifecycle lock) when shutdown starts.
+        let reloading = app.lifecycle.lock();
+        let done = Arc::new(AtomicBool::new(false));
+        let shutter = {
+            let (app, done) = (app.clone(), done.clone());
+            std::thread::spawn(move || {
+                app.shut_down();
+                done.store(true, Ordering::SeqCst);
+            })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(
+            !done.load(Ordering::SeqCst),
+            "shutdown waited for the reload"
+        );
+        drop(reloading);
+        shutter.join().unwrap();
+        assert!(done.load(Ordering::SeqCst));
+        // After shutdown, a reload that would drop the only client changes nothing.
+        let mut emptied = config.auth.clone();
+        emptied.clients.clear();
+        app.reload_auth(emptied, &[]);
+        assert_eq!(app.auth.read().clients.len(), 1);
     }
 
     #[test]

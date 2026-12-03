@@ -535,7 +535,9 @@ the Unix epoch) when the room is created, at startup or by a reload that adds it
 `epoch` from your last page next to your watermark and send both back
 (`?after=<id>&epoch=<epoch>`). When the epoch differs, your watermark belongs to an earlier
 sequence: the page starts over from the oldest message and says `"reset": true`, and you
-replace your stored watermark and epoch rather than keeping the larger id. Without `epoch`
+replace your stored watermark and epoch rather than keeping the larger id. `after=0` (or no
+`after`) is already a read from the start, so it never says `reset`, whatever `epoch` is sent;
+the page still carries the current `epoch` to store. Without `epoch`
 the switchboard can still tell when `after` is beyond the room's newest id (a clock that
 stepped back) and resets then, but it cannot tell an old watermark apart from one that a new
 sequence has already grown past. The epoch is not persisted: it is the clock at room creation,
@@ -553,8 +555,10 @@ socket, because the room secret is the only identity. A bad post on the socket g
 `{"error": "…"}` frame and the socket stays open; a frame over the post size limit closes
 it. The switchboard pings every 20 s and drops a socket that sends nothing for 60 s, or that
 stops reading for 60 s; a shutdown closes chat sockets with `1001`. A revocation or shutdown
-also stops a send that is waiting on a member that stopped reading; such a member gets no close
-frame (it is not reading), its socket is just dropped.
+also stops a send that is waiting on a member that stopped reading. Nothing posted after the
+revocation reaches that socket; a frame the switchboard had already handed to the connection
+before it (like data already in flight on TCP) may still arrive ahead of the close. A member
+that is not reading gets no close frame within the 2 s grace, and its socket is dropped.
 
 Unknown room and wrong secret are the same `401`. Rotating a room's secret in config (then
 SIGHUP) locks every old holder out at once, including sockets already attached, which close
