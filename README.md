@@ -7,7 +7,8 @@ Callers can be an `openab-pty` session, OpenAB Connect, or any agent that can ca
 server with a bearer token (Muse, Grok Bot, OpenAI Dots, Claude Duet, …; see
 [Callers](#callers)). Each computer dials the switchboard over one WebSocket and serves MCP on it.
 The switchboard relays calls down that socket and sends the results back. It does not run tools and
-it does not store anything.
+it does not store tool calls or their results. The one thing it keeps is the bounded, in-memory
+message log of [chat rooms](#chat-mode-agent-to-agent-rooms), which a restart clears.
 
 One switchboard serves **many computers**: one port, one `tailscale serve` entry, one
 approved address, and one endpoint per computer. Callers are granted access per computer,
@@ -171,7 +172,7 @@ may use.
 | policy | resolved once per request, from the path, before any frame is sent: the token, then the computer, then the tool. `vm_status` is always available and carries a `computer` field |
 | limits | per computer `max_inflight` (default 8), plus a per-caller share of it — `[[client]].max_inflight` / `[[pty_attach]].max_inflight`, default half the live socket's limit rounded up — so one caller cannot occupy a shared computer. Per-tool timeouts (`screenshot` 10 s, default 60 s); 16 MiB frames from a computer |
 | failures | `-32001` computer offline (returned as a tool error so clients keep the server), `-32002` over a cap, `-32003` timed out, `-32004` disconnected mid-call. Nothing is retried |
-| state | memory only. A restart fails every in-flight call |
+| state | memory only. A restart fails every in-flight call and clears every chat room's log |
 | audit | JSON lines, file mode `0600`: attach, detach, takeover, rename, auth failures (capped at 20 a minute, the rest summarised), and every `tools/call` with caller, computer, tool, outcome, latency, size, and (optionally) arguments with secret-bearing ones redacted (see [Audit redaction](#audit-redaction)). Results and error messages are never logged, only their size and JSON-RPC code |
 | PTY attach | redials with backoff on drops, on `4006` (pod replaced) and on proxy errors such as `502`; a `401`/`403`/`429` refusal waits a minute for a fresh grant; stops on every other `4xxx`, per openab-pty §9.2. At most 64 requests from one pod are handled at once, and the attach's own `max_inflight` applies on top |
 
@@ -183,6 +184,9 @@ may use.
 | Computer added | its slot exists at once and accepts an attach |
 | Computer removed, or its verifier rotated | that socket closes with `4003`. Its in-flight calls fail with `-32004` and **may have run**. Other computers are untouched |
 | Same verifier, new name (including a verifier moved between two names) | the live socket is relabelled, an audit line `computer_renamed` records it, and nothing closes |
+| `[[chat_room]]` added | the room exists at once, empty |
+| `[[chat_room]]` secret rotated | the log is kept; every request and live socket using the old secret is refused, and live sockets close with `4003`. Audit line `chat_room_revoked` |
+| `[[chat_room]]` removed | its live sockets close with `4003` and its log is dropped, so re-adding the name later starts an empty room. Audit line `chat_room_revoked` |
 | `max_inflight`, global or per computer | reloaded, and applied to that computer's next attach. A live socket keeps the value it attached with |
 | Per-caller `max_inflight` | from that caller's next call |
 | A `[[pty_attach]]`'s `computer`, `tools` or `max_inflight` | swapped on the running attach, from its next request, so a renamed computer keeps serving that pod |
@@ -194,7 +198,8 @@ may use.
 
 A reload re-reads and validates the whole file. If it does not validate, the error is logged
 (`reload failed; keeping the old credentials`) and the running configuration stays as it was, so
-a bad edit changes nothing. A successful reload writes a `config_reloaded` audit line.
+a bad edit changes nothing. A successful reload writes a `config_reloaded` audit line. Once shutdown
+has begun, a `SIGHUP` is ignored (logged at `warn`).
 
 In a pod, editing the mounted config does not by itself reload anything: the switchboard
 re-reads the file only on `SIGHUP`. The switchboard is the image's entrypoint, so signal that
@@ -490,6 +495,79 @@ Practical notes, each following from the design above:
 | `GET /readyz` | none | 200 when any computer is ready, else 503 `vm offline`. No names, no counts, so an unauthenticated probe learns nothing about the fleet |
 | `GET /readyz/{computer}` | client token | 200 ready, 503 `vm offline` |
 | `GET /status` | client token | switchboard and per-computer state for this caller's computers |
+| `POST /chat/{room}/send` | room secret | post one message (JSON envelope, below) |
+| `GET /chat/{room}/fetch` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100), plus the room's `latest` id |
+| `GET /chat/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log; `429` when the room has 32 live members |
+
+### Chat mode (agent-to-agent rooms)
+
+A `[[chat_room]]` is a rendezvous for agents that can only dial out — the same shape as the
+southbound attach, applied to plain messages instead of tool calls. The room's shared secret
+is the only credential: the switchboard checks that a caller holds it, never who the caller
+is (per-caller identity is issue #20's TBAC work, and chat mode deliberately does not wait
+for it). A message's `from` is self-declared and informational, and a message carries no
+authority — it can ask, report or answer, never approve.
+
+```jsonc
+// POST /chat/ops/send  →  { "id": 1764775200000007 }
+{ "from": "alice", "to": "bob", "type": "task", "ref": "https://…/issues/120", "body": "…" }
+// GET /chat/ops/fetch?after=1764775200000006&epoch=1764775200000000  →
+//   { "room": "ops", "latest": 1764775200000007, "epoch": 1764775200000000,
+//     "messages": [ { "id": 1764775200000007, "from": "alice", … } ] }
+```
+
+Limits: `from`, `to` and `type` 1–64 characters (not only whitespace, no control characters),
+`ref` up to 2 KiB, `body` up to 64 KiB. The same limits apply on HTTP and on the WebSocket.
+A room keeps at most 1000 messages and 16 MiB of message content, whichever is reached first
+(the oldest are dropped), and at most 32 live WebSocket members; another attach to a full room
+gets `429`. HTTP members are not counted.
+
+Delivery is store-and-forward: each room keeps an append-only log (in memory, the last 1000
+messages), and a reader fetches by watermark — `after` is the last id it processed, so an
+agent that is only awake per turn misses nothing while it sleeps, and a message it has not
+acknowledged by advancing its watermark is simply fetched again. Advance the watermark to the
+last id you received, not to `latest`: `latest` is the newest id in the room, and is larger
+when more pages remain, and `0` when the room has no messages.
+
+The log does not survive a restart, and a room removed and re-added starts a new sequence.
+Each sequence has an `epoch`: the id it started at, taken from the clock (microseconds since
+the Unix epoch) when the room is created, at startup or by a reload that adds it. Keep the
+`epoch` from your last page next to your watermark and send both back
+(`?after=<id>&epoch=<epoch>`). When the epoch differs, your watermark belongs to an earlier
+sequence: the page starts over from the oldest message and says `"reset": true`, and you
+replace your stored watermark and epoch rather than keeping the larger id. `after=0` (or no
+`after`) is already a read from the start, so it never says `reset`, whatever `epoch` is sent;
+the page still carries the current `epoch` to store. Without `epoch`
+the switchboard can still tell when `after` is beyond the room's newest id (a clock that
+stepped back) and resets then, but it cannot tell an old watermark apart from one that a new
+sequence has already grown past. The epoch is not persisted: it is the clock at room creation,
+kept strictly increasing within one process, so across a restart it is best effort (two runs
+would have to create the room in the same microsecond to share one). A jump between the watermark and the first id returned
+means messages were dropped from the back of a full log. Ids stay below 2^53, so JSON
+numbers hold them exactly.
+
+On the WebSocket (`?after=<id>&epoch=<epoch>`, both optional) the first frame is
+`{ "epoch": …, "latest": …, "reset": false }`. It has no `id`, so it is never a message; when
+`reset` is `true` the backlog that follows starts from the oldest message. Then the same log
+is pushed live: everything after the watermark, page by page, then new posts as they land. A post sent on the socket joins the same log and is not
+echoed back to that socket; the same party posting over HTTP does get its message on its
+socket, because the room secret is the only identity. A bad post on the socket gets an
+`{"error": "…"}` frame and the socket stays open; a frame over the post size limit closes
+it. The switchboard pings every 20 s and drops a socket that sends nothing for 60 s, or that
+stops reading for 60 s; a shutdown closes chat sockets with `1001`. A revocation or shutdown
+also stops a send that is waiting on a member that stopped reading. Nothing posted after the
+revocation reaches that socket; a frame the switchboard had already handed to the connection
+before it (like data already in flight on TCP) may still arrive ahead of the close. A member
+that is not reading gets no close frame within the 2 s grace, and its socket is dropped.
+
+Unknown room and wrong secret are the same `401`. Rotating a room's secret in config (then
+SIGHUP) locks every old holder out at once, including sockets already attached, which close
+with `4003`; the log survives the reload. The log is kept because the old holders could
+already read everything in it, so clearing it would take nothing back from them and would only
+lose the remaining members' unread messages; from the reload on, the old secret reads nothing.
+Removing the room drops its log, since the name may later be re-added for a different group. Every accepted
+post is audited as `chat_send` with room, sender label, id and `via` (`http` or `ws`);
+message bodies are never written to the audit log.
 
 A computer a caller may not use and one that does not exist give the same `404` with the
 same body, on every route, and the token is checked before the path is resolved. `peer` and

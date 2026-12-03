@@ -3,7 +3,6 @@ use clap::{Parser, Subcommand};
 use openab_sb::audit::Audit;
 use openab_sb::auth::{generate_secret, Verifier};
 use openab_sb::config::Config;
-use openab_sb::hub::close_code;
 use openab_sb::App;
 use std::io::Read;
 use std::net::SocketAddr;
@@ -90,11 +89,12 @@ fn main() -> Result<()> {
                 }
             }
             println!(
-                "ok: listen {}, {} computer(s), {} client(s), {} pty attach(es){}",
+                "ok: listen {}, {} computer(s), {} client(s), {} pty attach(es), {} chat room(s){}",
                 parsed.listen,
                 parsed.auth.computers.len(),
                 parsed.auth.clients.len(),
                 parsed.pty_attach.len(),
+                parsed.auth.chat_rooms.len(),
                 if problems > 0 {
                     format!(", {problems} warning(s)")
                 } else {
@@ -134,7 +134,8 @@ async fn serve(path: PathBuf) -> Result<()> {
         .collect();
     tracing::info!(listen = %config.listen, computers = ?computers,
                    clients = config.auth.clients.len(),
-                   pty_attach = config.pty_attach.len(), "openab-sb listening");
+                   pty_attach = config.pty_attach.len(),
+                   chat_rooms = config.auth.chat_rooms.len(), "openab-sb listening");
     for name in config.unused_computers() {
         tracing::warn!(computer = %name, "no client or pty attach may use this computer");
     }
@@ -175,7 +176,7 @@ async fn serve(path: PathBuf) -> Result<()> {
                         let auth = fresh.auth;
                         app.reload_auth(auth, &fresh.pty_attach);
                         tracing::info!(
-                            "clients, computers, in-flight limits and pty-attach policies \
+                            "clients, computers, chat rooms, in-flight limits and pty-attach policies \
                              reloaded (listen, timeouts, audit settings and the attach urls need a \
                              restart)"
                         );
@@ -188,7 +189,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         });
     }
 
-    let hub = app.hub();
+    let app_for_shutdown = app.clone();
     axum::serve(
         listener,
         app.router()
@@ -197,7 +198,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     .with_graceful_shutdown(async move {
         shutdown_signal().await;
         tracing::info!("shutting down");
-        hub.close_all(close_code::GOING_AWAY);
+        app_for_shutdown.shut_down();
     })
     .await?;
     for attacher in attachers {

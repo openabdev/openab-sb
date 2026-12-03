@@ -53,6 +53,8 @@ struct RawConfig {
     clients: Vec<RawClient>,
     #[serde(default, rename = "pty_attach")]
     pty_attach: Vec<RawPtyAttach>,
+    #[serde(default, rename = "chat_room")]
+    chat_rooms: Vec<RawChatRoom>,
 }
 
 fn default_true() -> bool {
@@ -93,6 +95,13 @@ struct RawClient {
     computers: Option<BTreeMap<String, Vec<String>>>,
     default_computer: Option<String>,
     max_inflight: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawChatRoom {
+    name: String,
+    secret_sha256: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,6 +271,14 @@ pub struct Client {
     pub token: Verifier,
 }
 
+/// One chat room (issue #26): a name and the verifier of its shared secret.
+/// The secret alone is the credential — there is no per-member identity.
+#[derive(Debug, Clone)]
+pub struct ChatRoom {
+    pub name: String,
+    pub secret: Verifier,
+}
+
 #[derive(Debug, Clone)]
 pub struct PtyAttach {
     pub principal: Principal,
@@ -299,6 +316,7 @@ impl Default for Timeouts {
 pub struct Auth {
     pub computers: Vec<Computer>,
     pub clients: Vec<Client>,
+    pub chat_rooms: Vec<ChatRoom>,
 }
 
 impl Auth {
@@ -541,6 +559,39 @@ impl Config {
             });
         }
 
+        // ---- chat rooms --------------------------------------------------
+        let mut chat_rooms: Vec<ChatRoom> = Vec::new();
+        for r in &raw.chat_rooms {
+            let owner = format!("[[chat_room]] {:?}", r.name);
+            check_name(&r.name, &owner)?;
+            if r.name == "." || r.name == ".." {
+                bail!("{owner}: `.` and `..` are not room names: they vanish from a URL path");
+            }
+            if chat_rooms.iter().any(|other| other.name == r.name) {
+                bail!("{owner}: duplicate name");
+            }
+            let secret = Verifier::parse(&r.secret_sha256).with_context(|| owner.clone())?;
+            if chat_rooms.iter().any(|other| other.secret == secret) {
+                bail!(
+                    "{owner}: `secret_sha256` is already another room's. The secret \
+                     alone is the room's credential, so one verifier is one room"
+                );
+            }
+            if let Some(computer) = computers.iter().find(|m| m.secret == secret) {
+                bail!(
+                    "{owner}: secret equals computer {:?}'s secret; they must differ",
+                    computer.name
+                );
+            }
+            if clients.iter().any(|other| other.token == secret) {
+                bail!("{owner}: secret equals a client's token; they must differ");
+            }
+            chat_rooms.push(ChatRoom {
+                name: r.name.clone(),
+                secret,
+            });
+        }
+
         for key in &raw.audit_redact_keys {
             let trimmed = key.trim();
             if trimmed.is_empty() || trimmed.chars().count() > MAX_REDACT_KEY_CHARS {
@@ -564,7 +615,11 @@ impl Config {
             audit_path: raw.audit_path.as_deref().map(expand_home),
             audit_redact_keys: raw.audit_redact_keys,
             timeouts,
-            auth: Auth { computers, clients },
+            auth: Auth {
+                computers,
+                clients,
+                chat_rooms,
+            },
             pty_attach,
         })
     }
@@ -1175,5 +1230,47 @@ mod tests {
     fn rejects_unknown_keys() {
         let text = format!("lisen = \"127.0.0.1:1\"\n{}", base(""));
         assert!(Config::parse(&text).is_err());
+    }
+
+    #[test]
+    fn chat_rooms_parse_and_authenticate() {
+        let text = base(&format!(
+            "\n[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n",
+            v("room-secret")
+        ));
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.auth.chat_rooms.len(), 1);
+        // The credential check itself lives in `ChatStore::open`.
+        assert_eq!(c.auth.chat_rooms[0].name, "ops");
+        assert!(c.auth.chat_rooms[0]
+            .secret
+            .matches(&Verifier::of_secret("room-secret")));
+    }
+
+    #[test]
+    fn chat_rooms_reject_duplicates_and_borrowed_secrets() {
+        let room = |name: &str, secret: &str| {
+            format!(
+                "\n[[chat_room]]\nname = \"{name}\"\nsecret_sha256 = \"{}\"\n",
+                v(secret)
+            )
+        };
+        // Duplicate name.
+        let text = base(&format!("{}{}", room("ops", "s1"), room("ops", "s2")));
+        assert!(err(&text).contains("duplicate name"));
+        // One secret, two rooms: the secret alone is the credential.
+        let text = base(&format!("{}{}", room("ops", "s1"), room("dev", "s1")));
+        assert!(err(&text).contains("already another room's"));
+        // A room secret that is the computer's secret (base's [vm] is "vm").
+        let text = base(&room("ops", "vm"));
+        assert!(err(&text).contains("must differ"));
+        // A room secret that is a client's token (base's client is "c1").
+        let text = base(&room("ops", "c1"));
+        assert!(err(&text).contains("must differ"));
+        // `.` and `..` vanish from `/chat/{room}/...` paths.
+        for name in [".", ".."] {
+            let text = base(&room(name, "s1"));
+            assert!(err(&text).contains("not room names"), "{name}");
+        }
     }
 }
