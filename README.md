@@ -251,7 +251,7 @@ There are three ways to run it: a release binary on a host, a build from source,
 Releases ship a static Linux binary (amd64, arm64) and a macOS arm64 binary:
 
 ```bash
-V=0.3.0; A=linux-amd64   # or linux-arm64, darwin-arm64
+V=0.4.0; A=linux-amd64   # or linux-arm64, darwin-arm64
 curl -fsSLO https://github.com/openabdev/openab-sb/releases/download/v$V/openab-sb-$V-$A.tar.gz
 curl -fsSLO https://github.com/openabdev/openab-sb/releases/download/v$V/SHA256SUMS
 grep "$A" SHA256SUMS | shasum -a 256 -c -
@@ -279,10 +279,10 @@ the GitHub Release for the tag has been created. A stable tag (no prerelease suf
 `:latest`. A prerelease tag does not.
 
 ```bash
-docker pull ghcr.io/openabdev/openab-sb:0.3.0     # also :0.3 and :latest
+docker pull ghcr.io/openabdev/openab-sb:0.4.0     # also :0.4 and :latest
 ```
 
-The tags are the full version (`0.3.0`) and `major.minor` (`0.3`). v0.3.0 is the first release that
+The tags are the full version (`0.4.0`) and `major.minor` (`0.4`). v0.3.0 is the first release that
 publishes the image automatically on a `v*` tag; earlier releases have no image. The GHCR package is
 public, so `docker pull` and an unauthenticated image pull in a cluster work without credentials.
 (A new GHCR package starts private, and the release notes ask the maintainer to set it to Public once.)
