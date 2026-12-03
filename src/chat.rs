@@ -54,6 +54,13 @@ pub const MAX_POST_BYTES: usize = 6 * (MAX_BODY_BYTES + MAX_REF_BYTES) + 4096;
 /// never reused, so a reader whose watermark fell off the back can see the
 /// gap (first returned id > watermark + 1) instead of silently losing mail.
 pub const MAX_ROOM_MESSAGES: usize = 1000;
+/// Bytes of message content kept per room (body, ref and labels). With the
+/// count cap this bounds a room's log: at most 1000 small messages, or about
+/// 250 of the largest. Rooms are configured, so this bounds all chat memory.
+pub const MAX_ROOM_BYTES: usize = 16 * 1024 * 1024;
+/// Live WebSocket members per room. Room members share one secret, so this
+/// is what stops one holder from opening sockets without limit.
+pub const MAX_ROOM_SOCKETS: usize = 32;
 /// Default and maximum page sizes for one fetch.
 pub const DEFAULT_FETCH_LIMIT: usize = 100;
 pub const MAX_FETCH_LIMIT: usize = 500;
@@ -125,6 +132,27 @@ impl Ticket {
     }
 }
 
+/// Why [`ChatStore::subscribe`] said no.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The ticket was revoked (rotation, removal, shutdown).
+    Revoked,
+    /// The room already has [`MAX_ROOM_SOCKETS`] live members.
+    Full,
+}
+
+impl Message {
+    /// The bytes this message keeps in the log, for [`MAX_ROOM_BYTES`].
+    fn content_bytes(&self) -> usize {
+        self.from.len()
+            + self.to.as_ref().map_or(0, String::len)
+            + self.kind.len()
+            + self.reference.as_ref().map_or(0, String::len)
+            + self.body.len()
+            + self.ts.len()
+    }
+}
+
 /// One page of a room's log, read under one lock so `latest` and the
 /// messages agree.
 #[derive(Debug, Clone, Serialize)]
@@ -153,6 +181,8 @@ struct Room {
     secret: Verifier,
     generation: u64,
     log: VecDeque<Arc<Message>>,
+    /// Content bytes in `log`, see [`MAX_ROOM_BYTES`].
+    bytes: usize,
     /// The first id of this room's sequence; see [`Page::epoch`].
     epoch: u64,
     next_id: u64,
@@ -168,6 +198,7 @@ impl Room {
             secret,
             generation,
             log: VecDeque::new(),
+            bytes: 0,
             epoch,
             next_id: epoch,
             live,
@@ -323,9 +354,14 @@ impl ChatStore {
             ts: chrono::Utc::now().to_rfc3339(),
         });
         entry.next_id += 1;
+        entry.bytes += message.content_bytes();
         entry.log.push_back(message.clone());
-        while entry.log.len() > MAX_ROOM_MESSAGES {
-            entry.log.pop_front();
+        while entry.log.len() > MAX_ROOM_MESSAGES
+            || (entry.bytes > MAX_ROOM_BYTES && entry.log.len() > 1)
+        {
+            if let Some(old) = entry.log.pop_front() {
+                entry.bytes -= old.content_bytes();
+            }
         }
         // No live readers is fine; the log is the delivery mechanism.
         let _ = entry.live.send(message.clone());
@@ -368,10 +404,16 @@ impl ChatStore {
     /// Subscribe to messages posted from now on. The backlog is *not*
     /// replayed on the channel: subscribe first, then drain the backlog with
     /// [`Self::fetch`], and drop channel messages at or below the watermark.
-    /// The receiver ends with `Closed` when the ticket is revoked.
-    pub fn subscribe(&self, ticket: &Ticket) -> Option<broadcast::Receiver<Arc<Message>>> {
-        let inner = self.inner.read();
-        Some(inner.current(ticket)?.live.subscribe())
+    /// The receiver ends with `Closed` when the ticket is revoked. At most
+    /// [`MAX_ROOM_SOCKETS`] receivers per room; the check and the subscription
+    /// happen under one lock.
+    pub fn subscribe(&self, ticket: &Ticket) -> Result<broadcast::Receiver<Arc<Message>>, Refused> {
+        let inner = self.inner.write();
+        let entry = inner.current(ticket).ok_or(Refused::Revoked)?;
+        if entry.live.receiver_count() >= MAX_ROOM_SOCKETS {
+            return Err(Refused::Full);
+        }
+        Ok(entry.live.subscribe())
     }
 
     /// Shut down: every room is dropped with its live senders, so each
@@ -515,6 +557,37 @@ mod tests {
     }
 
     #[test]
+    fn the_log_is_also_bounded_in_bytes() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let big = "x".repeat(MAX_BODY_BYTES);
+        let mut last = 0;
+        for _ in 0..400 {
+            last = store.post(&t, post("alice", &big)).unwrap().id;
+        }
+        let page = store.fetch(&t, 0, None, MAX_FETCH_LIMIT).unwrap();
+        let kept: usize = page.messages.iter().map(|m| m.content_bytes()).sum();
+        assert!(kept <= MAX_ROOM_BYTES, "{kept}");
+        assert!(page.messages.len() < 400 && page.messages.len() > 200);
+        assert_eq!(page.messages.last().unwrap().id, last, "newest kept");
+    }
+
+    #[test]
+    fn live_members_per_room_are_capped() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let mut members: Vec<_> = (0..MAX_ROOM_SOCKETS)
+            .map(|_| store.subscribe(&t).unwrap())
+            .collect();
+        assert_eq!(store.subscribe(&t).unwrap_err(), Refused::Full);
+        members.pop();
+        assert!(
+            store.subscribe(&t).is_ok(),
+            "a slot frees when a member leaves"
+        );
+    }
+
+    #[test]
     fn live_subscriber_sees_new_posts() {
         let store = ChatStore::new(&[room("room", "s")]);
         let t = open(&store, "room", "s").unwrap();
@@ -532,7 +605,7 @@ mod tests {
         assert_eq!(store.reconcile(&[room("room", "new")]), vec!["room"]);
         assert!(store.post(&old, post("alice", "x")).is_none());
         assert!(store.fetch(&old, 0, None, 10).is_none());
-        assert!(store.subscribe(&old).is_none());
+        assert!(store.subscribe(&old).is_err());
         let _ = rx.try_recv();
         assert!(matches!(
             rx.try_recv(),
@@ -576,7 +649,7 @@ mod tests {
             assert!(!store.is_current(&old), "{secret}");
             assert!(store.post(&old, post("alice", "x")).is_none(), "{secret}");
             assert!(store.fetch(&old, 0, None, 10).is_none(), "{secret}");
-            assert!(store.subscribe(&old).is_none(), "{secret}");
+            assert!(store.subscribe(&old).is_err(), "{secret}");
             // A rotation back to an earlier secret is a new generation too.
             let fresh = open(&store, "room", secret).unwrap();
             store.reconcile(&[room("room", "other")]);
@@ -596,7 +669,7 @@ mod tests {
             rx.try_recv(),
             Err(broadcast::error::TryRecvError::Closed)
         ));
-        assert!(store.subscribe(&t).is_none());
+        assert!(store.subscribe(&t).is_err());
         assert!(store.post(&t, post("alice", "x")).is_none());
         assert!(store.fetch(&t, 0, None, 10).is_none());
         assert!(open(&store, "room", "s").is_none());

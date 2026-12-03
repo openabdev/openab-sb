@@ -623,8 +623,25 @@ async fn a_reader_that_falls_behind_gets_every_retained_message_in_order() {
         got.push(message["id"].as_u64().unwrap());
     }
     assert!(got.windows(2).all(|w| w[0] < w[1]), "strictly increasing");
-    // Whatever was skipped fell off the back of the log, not the middle.
-    let kept = &ids[ids.len() - 1000..];
+    // Whatever was skipped fell off the back of the log, not the middle:
+    // every id the log still holds was delivered.
+    let mut kept = Vec::new();
+    let mut after = 0;
+    loop {
+        let (_, page) = sb
+            .fetch_page("ops", ROOM_SECRET, &format!("after={after}&limit=500"))
+            .await;
+        let page: Vec<u64> = page["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_u64().unwrap())
+            .collect();
+        let Some(&last) = page.last() else { break };
+        kept.extend(page);
+        after = last;
+    }
+    assert!(!kept.is_empty());
     assert!(kept.iter().all(|id| got.contains(id)), "every retained id");
 }
 
@@ -847,4 +864,32 @@ async fn a_member_still_stalled_after_revocation_or_shutdown_is_dropped() {
         assert!(seen.len() < 600, "shutdown={shutdown}: {}", seen.len());
         assert_eq!(code, None, "shutdown={shutdown}");
     }
+}
+
+#[tokio::test]
+async fn a_full_room_refuses_another_live_member_with_429() {
+    let sb = start().await;
+    let mut members = Vec::new();
+    for _ in 0..32 {
+        members.push(sb.attach("ops", ROOM_SECRET, 0).await.unwrap());
+    }
+    assert_eq!(sb.attach("ops", ROOM_SECRET, 0).await.unwrap_err(), 429);
+    // HTTP members are not counted.
+    assert_eq!(sb.fetch("ops", ROOM_SECRET, 0).await.0, 200);
+    // Another room has its own budget.
+    assert!(sb.attach("dev", ROOM2_SECRET, 0).await.is_ok());
+    // A member leaving frees its slot.
+    members.pop().unwrap().close(None).await.unwrap();
+    let mut joined = None;
+    for _ in 0..50 {
+        match sb.attach("ops", ROOM_SECRET, 0).await {
+            Ok(ws) => {
+                joined = Some(ws);
+                break;
+            }
+            Err(429) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(other) => panic!("unexpected {other}"),
+        }
+    }
+    assert!(joined.is_some(), "slot freed after a member left");
 }

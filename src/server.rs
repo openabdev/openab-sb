@@ -566,13 +566,28 @@ async fn chat_attach(
     let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
         return unauthorized();
     };
+    // Subscribe before the upgrade: the per-room socket cap is checked
+    // and taken in one step, and a full room gets a plain 429. Posts made
+    // from here on wait on the channel; the watermark drops the overlap
+    // with the backlog.
+    let live = match app.chat.subscribe(&ticket) {
+        Ok(live) => live,
+        Err(chat::Refused::Revoked) => return unauthorized(),
+        Err(chat::Refused::Full) => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                "room has too many live members\n",
+            )
+                .into_response()
+        }
+    };
     let after = params.after.unwrap_or(0);
     let epoch = params.epoch;
     ws.max_message_size(chat::MAX_POST_BYTES)
         .max_frame_size(chat::MAX_POST_BYTES)
-        .on_upgrade(
-            move |socket| async move { serve_chat(socket, app, ticket, after, epoch).await },
-        )
+        .on_upgrade(move |socket| async move {
+            serve_chat(socket, app, ticket, live, after, epoch).await
+        })
 }
 
 /// Why a chat socket stopped.
@@ -729,11 +744,12 @@ async fn serve_chat(
     socket: WebSocket,
     app: App,
     ticket: chat::Ticket,
+    live: tokio::sync::broadcast::Receiver<Arc<chat::Message>>,
     after: u64,
     epoch: Option<u64>,
 ) {
     let (mut sink, stream) = socket.split();
-    let end = run_chat(&mut sink, stream, &app, &ticket, after, epoch).await;
+    let end = run_chat(&mut sink, stream, &app, &ticket, live, after, epoch).await;
     if let ChatEnd::Close(code) = end {
         let reason = match code {
             close_code::GOING_AWAY => "switchboard shutting down",
@@ -752,15 +768,11 @@ async fn run_chat(
     mut stream: futures_util::stream::SplitStream<WebSocket>,
     app: &App,
     ticket: &chat::Ticket,
+    mut live: tokio::sync::broadcast::Receiver<Arc<chat::Message>>,
     after: u64,
     epoch: Option<u64>,
 ) -> ChatEnd {
     let store = &app.chat;
-    // Subscribe before reading the backlog: posts made while the backlog is
-    // being sent wait on the channel, and the watermark drops the overlap.
-    let Some(mut live) = store.subscribe(ticket) else {
-        return revoked_or_going_away(store);
-    };
     // The first frame says which sequence this is, and whether the
     // watermark the member brought belongs to another one (then the
     // backlog starts from the oldest message). It has no `id`, so it is

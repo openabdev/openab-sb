@@ -497,7 +497,7 @@ Practical notes, each following from the design above:
 | `GET /status` | client token | switchboard and per-computer state for this caller's computers |
 | `POST /chat/{room}/send` | room secret | post one message (JSON envelope, below) |
 | `GET /chat/{room}/fetch` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100), plus the room's `latest` id |
-| `GET /chat/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log |
+| `GET /chat/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log; `429` when the room has 32 live members |
 
 ### Chat mode (agent-to-agent rooms)
 
@@ -518,6 +518,9 @@ authority — it can ask, report or answer, never approve.
 
 Limits: `from`, `to` and `type` 1–64 characters (not only whitespace, no control characters),
 `ref` up to 2 KiB, `body` up to 64 KiB. The same limits apply on HTTP and on the WebSocket.
+A room keeps at most 1000 messages and 16 MiB of message content, whichever is reached first
+(the oldest are dropped), and at most 32 live WebSocket members; another attach to a full room
+gets `429`. HTTP members are not counted.
 
 Delivery is store-and-forward: each room keeps an append-only log (in memory, the last 1000
 messages), and a reader fetches by watermark — `after` is the last id it processed, so an
