@@ -121,13 +121,21 @@ impl Ticket {
 #[derive(Debug, Clone, Serialize)]
 pub struct Page {
     pub room: String,
-    pub messages: Vec<Message>,
-    /// The highest id in the room when the page was read. Larger than the
+    pub messages: Vec<Arc<Message>>,
+    /// The highest id in the room when the page was read (0 when the room
+    /// has no messages). Larger than the
     /// last returned id when more pages remain: advance the watermark to the
     /// last returned id, not to this.
     pub latest: u64,
-    /// The `after` asked for was beyond `latest`, so this page starts from
-    /// the oldest message instead (see [`ChatStore::fetch`]).
+    /// The id this room's sequence started at. It changes whenever the room
+    /// is created again (a restart, or a reload that removed and re-added
+    /// it), so a reader that sends it back as `epoch` is told when its
+    /// watermark belongs to an earlier sequence.
+    pub epoch: u64,
+    /// The watermark asked for belongs to another sequence (its `epoch`
+    /// differs, or `after` is beyond `latest`), so this page starts from the
+    /// oldest message instead. Replace the stored watermark; do not keep the
+    /// larger of the two.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
 }
@@ -136,19 +144,21 @@ struct Room {
     secret: Verifier,
     generation: u64,
     log: VecDeque<Arc<Message>>,
+    /// The first id of this room's sequence; see [`Page::epoch`].
+    epoch: u64,
     next_id: u64,
     live: broadcast::Sender<Arc<Message>>,
 }
 
 impl Room {
-    fn new(secret: Verifier, generation: u64) -> Self {
+    fn new(secret: Verifier, generation: u64, epoch: u64) -> Self {
         let (live, _) = broadcast::channel(MAX_ROOM_MESSAGES);
-        let now = u64::try_from(chrono::Utc::now().timestamp_micros()).unwrap_or(0);
         Self {
             secret,
             generation,
             log: VecDeque::new(),
-            next_id: now.clamp(1, MAX_START_ID),
+            epoch,
+            next_id: epoch,
             live,
         }
     }
@@ -173,6 +183,9 @@ struct Inner {
     /// removed and re-added under the same name gets a new generation, so
     /// a ticket from before the removal stays dead.
     last_generation: u64,
+    /// The newest room epoch handed out, so two rooms created in the same
+    /// microsecond (or a room re-added at once) still get different ones.
+    last_epoch: u64,
     /// Set on shutdown: no room opens again.
     closed: bool,
 }
@@ -181,6 +194,15 @@ impl Inner {
     fn next_generation(&mut self) -> u64 {
         self.last_generation += 1;
         self.last_generation
+    }
+
+    /// A new room's first id: the clock in microseconds, but always above
+    /// every epoch this store handed out before.
+    fn next_epoch(&mut self) -> u64 {
+        let now = u64::try_from(chrono::Utc::now().timestamp_micros()).unwrap_or(0);
+        let epoch = now.max(self.last_epoch + 1).clamp(1, MAX_START_ID);
+        self.last_epoch = epoch;
+        epoch
     }
 
     /// The room `ticket` was opened for, if the ticket is still current.
@@ -238,9 +260,11 @@ impl ChatStore {
                 }
                 None => {
                     let generation = inner.next_generation();
-                    inner
-                        .rooms
-                        .insert(c.name.clone(), Room::new(c.secret.clone(), generation));
+                    let epoch = inner.next_epoch();
+                    inner.rooms.insert(
+                        c.name.clone(),
+                        Room::new(c.secret.clone(), generation, epoch),
+                    );
                 }
             }
         }
@@ -296,26 +320,32 @@ impl ChatStore {
     /// Messages with `id > after`, oldest first, at most `limit`, and the
     /// room's latest id, read together. `None` when the ticket was revoked.
     ///
-    /// An `after` beyond the room's latest id cannot come from this room's
-    /// log: the reader's watermark predates a restart whose clock started
-    /// ids lower (a clock stepped back). The page then starts from the
-    /// oldest message and says `reset`, so nothing is hidden.
-    pub fn fetch(&self, ticket: &Ticket, after: u64, limit: usize) -> Option<Page> {
+    /// The watermark is from another sequence of this room when `epoch` is
+    /// given and differs, or when `after` is beyond the latest id (a reader
+    /// without `epoch` after a restart whose clock started ids lower). The
+    /// page then starts from the oldest message and says `reset`, so
+    /// nothing is hidden. Without `epoch`, a restarted sequence that has
+    /// already grown past an old watermark cannot be told apart from it.
+    pub fn fetch(
+        &self,
+        ticket: &Ticket,
+        after: u64,
+        epoch: Option<u64>,
+        limit: usize,
+    ) -> Option<Page> {
         let inner = self.inner.read();
         let entry = inner.current(ticket)?;
-        let latest = entry.next_id - 1;
-        let reset = after > latest;
+        // The newest id actually assigned; 0 for a room with no messages.
+        let latest = entry.log.back().map_or(0, |m| m.id);
+        let other_sequence = epoch.is_some_and(|e| e != entry.epoch);
+        let reset = after > 0 && (other_sequence || after > latest);
         let after = if reset { 0 } else { after };
         let start = entry.log.partition_point(|m| m.id <= after);
         Some(Page {
             room: ticket.room.clone(),
-            messages: entry
-                .log
-                .range(start..)
-                .take(limit)
-                .map(|m| (**m).clone())
-                .collect(),
+            messages: entry.log.range(start..).take(limit).cloned().collect(),
             latest,
+            epoch: entry.epoch,
             reset,
         })
     }
@@ -409,16 +439,23 @@ mod tests {
     fn post_fetch_watermark() {
         let store = ChatStore::new(&[room("room", "s")]);
         let t = open(&store, "room", "s").unwrap();
+        let empty = store.fetch(&t, 0, None, 100).unwrap();
+        assert_eq!(empty.latest, 0, "no message, no latest id");
+        assert!(empty.messages.is_empty() && !empty.reset);
         let a = store.post(&t, post("alice", "one")).unwrap();
         let b = store.post(&t, post("bob", "two")).unwrap();
         assert_eq!(b.id, a.id + 1);
-        let page = store.fetch(&t, 0, 100).unwrap();
+        let page = store.fetch(&t, 0, None, 100).unwrap();
         assert_eq!(page.latest, b.id);
         assert_eq!(page.messages.len(), 2);
-        let page = store.fetch(&t, a.id, 100).unwrap();
+        let page = store.fetch(&t, a.id, None, 100).unwrap();
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0].body, "two");
-        assert!(store.fetch(&t, b.id, 100).unwrap().messages.is_empty());
+        assert!(store
+            .fetch(&t, b.id, None, 100)
+            .unwrap()
+            .messages
+            .is_empty());
     }
 
     #[test]
@@ -426,12 +463,18 @@ mod tests {
         let before = ChatStore::new(&[room("room", "s")]);
         let t = open(&before, "room", "s").unwrap();
         let old = before.post(&t, post("alice", "before")).unwrap();
+        // A restart takes far longer than a microsecond; make sure the clock
+        // ticked so the test does not race it.
+        std::thread::sleep(std::time::Duration::from_millis(2));
         let after = ChatStore::new(&[room("room", "s")]);
         let t = open(&after, "room", "s").unwrap();
         let new = after.post(&t, post("alice", "after")).unwrap();
         assert!(new.id > old.id, "{} > {}", new.id, old.id);
         // A reader holding the old watermark sees the new message.
-        assert_eq!(after.fetch(&t, old.id, 100).unwrap().messages.len(), 1);
+        assert_eq!(
+            after.fetch(&t, old.id, None, 100).unwrap().messages.len(),
+            1
+        );
     }
 
     #[test]
@@ -449,7 +492,7 @@ mod tests {
         for i in 1..(MAX_ROOM_MESSAGES + 5) {
             store.post(&t, post("alice", &format!("m{i}"))).unwrap();
         }
-        let page = store.fetch(&t, 0, MAX_FETCH_LIMIT).unwrap();
+        let page = store.fetch(&t, 0, None, MAX_FETCH_LIMIT).unwrap();
         assert_eq!(page.latest, first + (MAX_ROOM_MESSAGES + 4) as u64);
         assert_eq!(page.messages.len(), MAX_FETCH_LIMIT);
         // The five oldest were dropped.
@@ -473,7 +516,7 @@ mod tests {
         let kept = store.post(&old, post("alice", "kept")).unwrap();
         assert_eq!(store.reconcile(&[room("room", "new")]), vec!["room"]);
         assert!(store.post(&old, post("alice", "x")).is_none());
-        assert!(store.fetch(&old, 0, 10).is_none());
+        assert!(store.fetch(&old, 0, None, 10).is_none());
         assert!(store.subscribe(&old).is_none());
         let _ = rx.try_recv();
         assert!(matches!(
@@ -482,7 +525,10 @@ mod tests {
         ));
         assert!(open(&store, "room", "old").is_none());
         let new = open(&store, "room", "new").unwrap();
-        assert_eq!(store.fetch(&new, 0, 10).unwrap().messages, vec![kept]);
+        assert_eq!(
+            store.fetch(&new, 0, None, 10).unwrap().messages,
+            vec![Arc::new(kept)]
+        );
     }
 
     #[test]
@@ -502,7 +548,7 @@ mod tests {
         assert!(store.post(&t, post("alice", "x")).is_none());
         store.reconcile(&[room("room", "s")]);
         let t = open(&store, "room", "s").unwrap();
-        assert!(store.fetch(&t, 0, 10).unwrap().messages.is_empty());
+        assert!(store.fetch(&t, 0, None, 10).unwrap().messages.is_empty());
     }
 
     #[test]
@@ -514,7 +560,7 @@ mod tests {
             store.reconcile(&[room("room", secret)]);
             assert!(!store.is_current(&old), "{secret}");
             assert!(store.post(&old, post("alice", "x")).is_none(), "{secret}");
-            assert!(store.fetch(&old, 0, 10).is_none(), "{secret}");
+            assert!(store.fetch(&old, 0, None, 10).is_none(), "{secret}");
             assert!(store.subscribe(&old).is_none(), "{secret}");
             // A rotation back to an earlier secret is a new generation too.
             let fresh = open(&store, "room", secret).unwrap();
@@ -537,7 +583,7 @@ mod tests {
         ));
         assert!(store.subscribe(&t).is_none());
         assert!(store.post(&t, post("alice", "x")).is_none());
-        assert!(store.fetch(&t, 0, 10).is_none());
+        assert!(store.fetch(&t, 0, None, 10).is_none());
         assert!(open(&store, "room", "s").is_none());
         // A reload racing shutdown does not bring rooms back.
         store.reconcile(&[room("room", "s")]);
@@ -550,12 +596,38 @@ mod tests {
         let t = open(&store, "room", "s").unwrap();
         let a = store.post(&t, post("alice", "one")).unwrap();
         // A watermark from a run whose clock was ahead of this one.
-        let page = store.fetch(&t, a.id + 1_000_000, 10).unwrap();
+        let page = store.fetch(&t, a.id + 1_000_000, None, 10).unwrap();
         assert!(page.reset);
-        assert_eq!(page.messages, vec![a.clone()]);
+        assert_eq!(page.messages, vec![Arc::new(a.clone())]);
         // A normal watermark is not a reset, including one at the end.
-        let page = store.fetch(&t, a.id, 10).unwrap();
+        let page = store.fetch(&t, a.id, None, 10).unwrap();
         assert!(!page.reset && page.messages.is_empty());
+    }
+
+    #[test]
+    fn a_watermark_from_another_epoch_restarts_even_when_ids_overlap() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let a = store.post(&t, post("alice", "one")).unwrap();
+        let b = store.post(&t, post("alice", "two")).unwrap();
+        let epoch = store.fetch(&t, 0, None, 1).unwrap().epoch;
+        assert_eq!(epoch, a.id);
+        // The reader's watermark is in range (an overlapping earlier
+        // sequence): only `epoch` tells them apart.
+        let page = store.fetch(&t, a.id, Some(epoch + 1), 10).unwrap();
+        assert!(page.reset);
+        assert_eq!(page.messages.len(), 2);
+        // The same epoch is an ordinary fetch.
+        let page = store.fetch(&t, a.id, Some(epoch), 10).unwrap();
+        assert!(!page.reset);
+        assert_eq!(page.messages[0].id, b.id);
+        // A reader starting from 0 is never "reset".
+        assert!(!store.fetch(&t, 0, Some(epoch + 1), 10).unwrap().reset);
+        // Re-adding the room starts a new epoch.
+        store.reconcile(&[]);
+        store.reconcile(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        assert_ne!(store.fetch(&t, 0, None, 1).unwrap().epoch, epoch);
     }
 
     #[test]

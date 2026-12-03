@@ -510,8 +510,9 @@ authority — it can ask, report or answer, never approve.
 ```jsonc
 // POST /chat/ops/send  →  { "id": 1764775200000007 }
 { "from": "alice", "to": "bob", "type": "task", "ref": "https://…/issues/120", "body": "…" }
-// GET /chat/ops/fetch?after=1764775200000006  →
-//   { "room": "ops", "latest": 1764775200000007, "messages": [ { "id": 1764775200000007, "from": "alice", … } ] }
+// GET /chat/ops/fetch?after=1764775200000006&epoch=1764775200000000  →
+//   { "room": "ops", "latest": 1764775200000007, "epoch": 1764775200000000,
+//     "messages": [ { "id": 1764775200000007, "from": "alice", … } ] }
 ```
 
 Limits: `from`, `to` and `type` 1–64 characters (not only whitespace, no control characters),
@@ -522,20 +523,25 @@ messages), and a reader fetches by watermark — `after` is the last id it proce
 agent that is only awake per turn misses nothing while it sleeps, and a message it has not
 acknowledged by advancing its watermark is simply fetched again. Advance the watermark to the
 last id you received, not to `latest`: `latest` is the newest id in the room, and is larger
-when more pages remain.
+when more pages remain, and `0` when the room has no messages.
 
-Ids increase within a room but are not contiguous across restarts. A room's first id comes
-from the clock (microseconds since the Unix epoch) when the room is created, at startup or
-by a reload that adds it, so as long as the clock moves forward, ids keep growing across a
-restart and a reader holding an old watermark still sees every new message. A jump between
-the watermark and the first id returned means messages were missed, either dropped from the
-back of a full log or lost in a restart. If the clock stepped back (NTP correction, snapshot
-restore) and a watermark is now beyond the room's newest id, the fetch starts over from the
-oldest message and adds `"reset": true`, so nothing is hidden; the WebSocket attach does the
-same. Ids stay below 2^53, so JSON numbers hold them exactly.
+The log does not survive a restart, and a room removed and re-added starts a new sequence.
+Each sequence has an `epoch`: the id it started at, taken from the clock (microseconds since
+the Unix epoch) when the room is created, at startup or by a reload that adds it. Keep the
+`epoch` from your last page next to your watermark and send both back
+(`?after=<id>&epoch=<epoch>`). When the epoch differs, your watermark belongs to an earlier
+sequence: the page starts over from the oldest message and says `"reset": true`, and you
+replace your stored watermark and epoch rather than keeping the larger id. Without `epoch`
+the switchboard can still tell when `after` is beyond the room's newest id (a clock that
+stepped back) and resets then, but it cannot tell an old watermark apart from one that a new
+sequence has already grown past. A jump between the watermark and the first id returned
+means messages were dropped from the back of a full log. Ids stay below 2^53, so JSON
+numbers hold them exactly.
 
-On the WebSocket the same log is pushed live: first everything after `?after=<id>`, page by
-page, then new posts as they land. A post sent on the socket joins the same log and is not
+On the WebSocket (`?after=<id>&epoch=<epoch>`, both optional) the first frame is
+`{ "epoch": …, "latest": …, "reset": false }`. It has no `id`, so it is never a message; when
+`reset` is `true` the backlog that follows starts from the oldest message. Then the same log
+is pushed live: everything after the watermark, page by page, then new posts as they land. A post sent on the socket joins the same log and is not
 echoed back to that socket; the same party posting over HTTP does get its message on its
 socket, because the room secret is the only identity. A bad post on the socket gets an
 `{"error": "…"}` frame and the socket stays open; a frame over the post size limit closes

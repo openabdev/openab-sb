@@ -487,12 +487,14 @@ impl App {
 #[derive(Deserialize)]
 struct FetchParams {
     after: Option<u64>,
+    epoch: Option<u64>,
     limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
 struct AttachParams {
     after: Option<u64>,
+    epoch: Option<u64>,
 }
 
 fn bad_post(problem: String) -> Response {
@@ -538,7 +540,10 @@ async fn chat_fetch(
         .limit
         .unwrap_or(chat::DEFAULT_FETCH_LIMIT)
         .clamp(1, chat::MAX_FETCH_LIMIT);
-    match app.chat.fetch(&ticket, params.after.unwrap_or(0), limit) {
+    match app
+        .chat
+        .fetch(&ticket, params.after.unwrap_or(0), params.epoch, limit)
+    {
         Some(page) => Json(page).into_response(),
         None => unauthorized(),
     }
@@ -556,9 +561,12 @@ async fn chat_attach(
         return unauthorized();
     };
     let after = params.after.unwrap_or(0);
+    let epoch = params.epoch;
     ws.max_message_size(chat::MAX_POST_BYTES)
         .max_frame_size(chat::MAX_POST_BYTES)
-        .on_upgrade(move |socket| async move { serve_chat(socket, app, ticket, after).await })
+        .on_upgrade(
+            move |socket| async move { serve_chat(socket, app, ticket, after, epoch).await },
+        )
 }
 
 /// Why a chat socket stopped.
@@ -658,14 +666,11 @@ impl ChatReader {
     ) -> Result<(), ChatEnd> {
         let mut target = None;
         loop {
-            let Some(page) = store.fetch(ticket, self.sent_upto, chat::MAX_FETCH_LIMIT) else {
+            let Some(page) = store.fetch(ticket, self.sent_upto, None, chat::MAX_FETCH_LIMIT)
+            else {
                 return Err(revoked_or_going_away(store));
             };
             let target = *target.get_or_insert(page.latest);
-            if page.reset {
-                // The watermark predates a clock step back: start over.
-                self.sent_upto = 0;
-            }
             let mut in_range = 0;
             for message in page.messages.iter().filter(|m| m.id <= target) {
                 in_range += 1;
@@ -695,9 +700,15 @@ fn revoked_or_going_away(store: &ChatStore) -> ChatEnd {
 /// The socket closes with `4003` when a reload rotates or removes the room's
 /// secret, with `1001` on shutdown, and is dropped when the peer stays silent
 /// past the ping budget or stops reading for [`CHAT_SEND_TIMEOUT`].
-async fn serve_chat(socket: WebSocket, app: App, ticket: chat::Ticket, after: u64) {
+async fn serve_chat(
+    socket: WebSocket,
+    app: App,
+    ticket: chat::Ticket,
+    after: u64,
+    epoch: Option<u64>,
+) {
     let (mut sink, stream) = socket.split();
-    let end = run_chat(&mut sink, stream, &app, &ticket, after).await;
+    let end = run_chat(&mut sink, stream, &app, &ticket, after, epoch).await;
     if let ChatEnd::Close(code) = end {
         let reason = match code {
             close_code::GOING_AWAY => "switchboard shutting down",
@@ -717,6 +728,7 @@ async fn run_chat(
     app: &App,
     ticket: &chat::Ticket,
     after: u64,
+    epoch: Option<u64>,
 ) -> ChatEnd {
     let store = &app.chat;
     // Subscribe before reading the backlog: posts made while the backlog is
@@ -724,8 +736,19 @@ async fn run_chat(
     let Some(mut live) = store.subscribe(ticket) else {
         return revoked_or_going_away(store);
     };
+    // The first frame says which sequence this is, and whether the
+    // watermark the member brought belongs to another one (then the
+    // backlog starts from the oldest message). It has no `id`, so it is
+    // never mistaken for a message.
+    let Some(head) = store.fetch(ticket, after, epoch, 0) else {
+        return revoked_or_going_away(store);
+    };
+    let hello = json!({ "epoch": head.epoch, "latest": head.latest, "reset": head.reset });
+    if let Err(end) = chat_send_frame(sink, WsMessage::Text(hello.to_string().into())).await {
+        return end;
+    }
     let mut reader = ChatReader {
-        sent_upto: after,
+        sent_upto: if head.reset { 0 } else { after },
         own: Default::default(),
     };
     if let Err(end) = reader.drain(sink, store, ticket).await {

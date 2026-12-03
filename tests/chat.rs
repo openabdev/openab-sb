@@ -133,8 +133,22 @@ impl Sb {
             .await
     }
 
+    /// Attach and consume the hello frame.
     async fn attach(&self, room: &str, secret: &str, after: u64) -> Result<Ws, u16> {
-        let mut request = format!("ws://{}/chat/{room}/attach?after={after}", self.addr)
+        let (socket, _) = self
+            .attach_query(room, secret, &format!("after={after}"))
+            .await?;
+        Ok(socket)
+    }
+
+    /// Attach with a raw query; returns the socket and its hello frame.
+    async fn attach_query(
+        &self,
+        room: &str,
+        secret: &str,
+        query: &str,
+    ) -> Result<(Ws, Value), u16> {
+        let mut request = format!("ws://{}/chat/{room}/attach?{query}", self.addr)
             .into_client_request()
             .unwrap();
         request.headers_mut().insert(
@@ -142,7 +156,14 @@ impl Sb {
             HeaderValue::from_str(&format!("Bearer {secret}")).unwrap(),
         );
         match tokio_tungstenite::connect_async(request).await {
-            Ok((socket, _)) => Ok(socket),
+            Ok((mut socket, _)) => {
+                let hello = next_json(&mut socket).await;
+                assert!(
+                    hello["epoch"].is_u64() && hello.get("id").is_none(),
+                    "{hello}"
+                );
+                Ok((socket, hello))
+            }
             Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                 Err(response.status().as_u16())
             }
@@ -159,10 +180,14 @@ async fn next_frame(socket: &mut Ws) -> Message {
         .expect("clean frame")
 }
 
+/// The next text frame as JSON, skipping pings and pongs.
 async fn next_json(socket: &mut Ws) -> Value {
-    match next_frame(socket).await {
-        Message::Text(text) => serde_json::from_str(&text).unwrap(),
-        other => panic!("expected a text frame, got {other:?}"),
+    loop {
+        match next_frame(socket).await {
+            Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+            Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected a text frame, got {other:?}"),
+        }
     }
 }
 
@@ -216,6 +241,7 @@ async fn http_send_fetch_round_trip_with_watermark() {
     assert!(page["messages"].as_array().unwrap().is_empty());
     let (_, page) = sb.fetch("dev", ROOM2_SECRET, 0).await;
     assert!(page["messages"].as_array().unwrap().is_empty());
+    assert_eq!(page["latest"], 0, "an empty room has no latest id");
 }
 
 #[tokio::test]
@@ -663,4 +689,79 @@ async fn a_silent_member_is_dropped_and_a_live_one_is_kept() {
             _ => continue,
         }
     }
+}
+
+#[tokio::test]
+async fn a_watermark_from_another_sequence_restarts_on_both_paths() {
+    let sb = start().await;
+    let first = sb.post("alice", "one").await;
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    let epoch = page["epoch"].as_u64().unwrap();
+    assert!(page.get("reset").is_none());
+
+    // HTTP: a watermark beyond the room, or from another epoch.
+    let far = first + 1_000_000;
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, far).await;
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["messages"][0]["id"], first);
+    let (_, page) = sb
+        .fetch_page(
+            "ops",
+            ROOM_SECRET,
+            &format!("after={first}&epoch={}", epoch + 1),
+        )
+        .await;
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["messages"][0]["id"], first);
+    let (_, page) = sb
+        .fetch_page("ops", ROOM_SECRET, &format!("after={first}&epoch={epoch}"))
+        .await;
+    assert!(page.get("reset").is_none());
+    assert!(page["messages"].as_array().unwrap().is_empty());
+
+    // WebSocket: the hello says reset, then the backlog starts over, then live.
+    for query in [
+        format!("after={far}"),
+        format!("after={first}&epoch={}", epoch + 1),
+    ] {
+        let (mut ws, hello) = sb.attach_query("ops", ROOM_SECRET, &query).await.unwrap();
+        assert_eq!(hello["reset"], true, "{query}");
+        assert_eq!(hello["epoch"], epoch);
+        assert_eq!(next_json(&mut ws).await["id"], first, "{query}");
+        let live = sb.post("alice", "live").await;
+        // The rest of the backlog (earlier rounds' posts), then the live one.
+        let mut last = first;
+        while last != live {
+            let id = next_json(&mut ws).await["id"].as_u64().unwrap();
+            assert!(id > last, "{query}: {id} after {last}");
+            last = id;
+        }
+    }
+    let (_, hello) = sb
+        .attach_query("ops", ROOM_SECRET, &format!("after={first}&epoch={epoch}"))
+        .await
+        .unwrap();
+    assert_eq!(hello["reset"], false);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_member_that_stops_reading_is_dropped() {
+    let sb = start().await;
+    // A backlog far larger than the socket buffers, so sends block.
+    fill(&sb, "ops", ROOM_SECRET, 300, 60 * 1024).await;
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(65)).await;
+    let mut frames = 0;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+            Ok(Some(Ok(Message::Text(_)))) => frames += 1,
+            Ok(Some(Ok(_))) => {}
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) => panic!("socket still open after {frames} frames"),
+        }
+    }
+    assert!(
+        frames < 300,
+        "dropped before the backlog finished: {frames}"
+    );
 }
