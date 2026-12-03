@@ -5,6 +5,9 @@
 //!   POST /mcp/{computer}   MCP for one computer                            Bearer <client token>
 //!   GET  /computers        the computers this caller may use, and liveness  Bearer <client token>
 //!   GET  /vm/attach        southbound WebSocket, a computer dials in        Bearer <computer secret>
+//!   POST /chat/{room}/send    post a message to a chat room (issue #26)      Bearer <room secret>
+//!   GET  /chat/{room}/fetch   messages after a watermark (`?after=<id>`)     Bearer <room secret>
+//!   GET  /chat/{room}/attach  live room WebSocket: backlog, then new posts   Bearer <room secret>
 //!   GET  /healthz          200 while the switchboard runs (no auth). Connect probes this
 //!                          before calling `sys_info`, so it must not depend on a computer
 //!   GET  /readyz           200 when any computer is ready, else 503 (no auth, no names)
@@ -19,18 +22,21 @@
 
 use crate::audit::Audit;
 use crate::auth::{bearer, Verifier};
+use crate::chat::{self, ChatStore};
 use crate::config::{Auth, Caller, Config, Principal, PtyAttach};
 use crate::hub::{rpc_error, Hub, MAX_VM_FRAME_BYTES};
 use crate::mcp::Mcp;
 use crate::pty::Attacher;
 use axum::body::Bytes;
-use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
+use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -48,6 +54,10 @@ pub struct App {
     /// not silently cut a pod off.
     attachers: Arc<RwLock<Vec<Arc<Attacher>>>>,
     audit: Audit,
+    /// Chat room logs (issue #26). Deliberately outside `auth`: a credential
+    /// reload swaps which rooms exist and what their secrets are, but must
+    /// not drop messages already posted to a room that survives the reload.
+    chat: ChatStore,
 }
 
 impl App {
@@ -62,6 +72,7 @@ impl App {
             auth: Arc::new(RwLock::new(config.auth.clone())),
             attachers: Arc::new(RwLock::new(Vec::new())),
             audit,
+            chat: ChatStore::new(),
         }
     }
 
@@ -85,6 +96,9 @@ impl App {
             )
             .route("/computers", get(computers))
             .route("/vm/attach", get(vm_attach))
+            .route("/chat/{room}/send", post(chat_send))
+            .route("/chat/{room}/fetch", get(chat_fetch))
+            .route("/chat/{room}/attach", get(chat_attach))
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(readyz))
             .route("/readyz/{computer}", get(readyz_for))
@@ -401,4 +415,199 @@ async fn vm_attach(
     ws.max_message_size(MAX_VM_FRAME_BYTES)
         .max_frame_size(MAX_VM_FRAME_BYTES)
         .on_upgrade(move |socket| async move { hub.serve(socket, peer, secret).await })
+}
+
+// ---- chat mode (issue #26) ------------------------------------------------
+//
+// The room's shared secret is the only credential on these routes: it
+// selects the room and authorizes the caller in one check, and an unknown
+// room answers exactly like a wrong secret. Message bodies are never
+// audited — only room, sender label and id, like call metadata elsewhere.
+
+impl App {
+    /// The room a bearer token opens, or `None`.
+    fn chat_room(&self, headers: &HeaderMap, room: &str) -> Option<String> {
+        let token = authorization(headers)?;
+        let auth = self.auth.read();
+        auth.chat_room_for(room, token).map(|r| r.name.clone())
+    }
+}
+
+#[derive(Deserialize)]
+struct FetchParams {
+    after: Option<u64>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct AttachParams {
+    after: Option<u64>,
+}
+
+fn bad_post(problem: String) -> Response {
+    (StatusCode::BAD_REQUEST, problem).into_response()
+}
+
+async fn chat_send(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(room): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(room) = app.chat_room(&headers, &room) else {
+        app.audit.auth_failure(
+            "chat_auth_fail",
+            json!({ "peer": peer_label(addr, &headers), "room": room }),
+        );
+        return unauthorized();
+    };
+    let post: chat::Post = match serde_json::from_slice(&body) {
+        Ok(post) => post,
+        Err(error) => return bad_post(format!("invalid message: {error}")),
+    };
+    if let Err(problem) = chat::validate(&post) {
+        return bad_post(problem);
+    }
+    let message = app.chat.post(&room, post);
+    app.audit.event(
+        "chat_send",
+        json!({ "room": room, "from": message.from, "id": message.id }),
+    );
+    Json(json!({ "id": message.id })).into_response()
+}
+
+async fn chat_fetch(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(room): Path<String>,
+    Query(params): Query<FetchParams>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(room) = app.chat_room(&headers, &room) else {
+        app.audit.auth_failure(
+            "chat_auth_fail",
+            json!({ "peer": peer_label(addr, &headers), "room": room }),
+        );
+        return unauthorized();
+    };
+    let limit = params
+        .limit
+        .unwrap_or(chat::DEFAULT_FETCH_LIMIT)
+        .clamp(1, chat::MAX_FETCH_LIMIT);
+    let messages = app.chat.fetch(&room, params.after.unwrap_or(0), limit);
+    Json(json!({
+        "room": room,
+        "messages": messages,
+        "latest": app.chat.latest(&room),
+    }))
+    .into_response()
+}
+
+async fn chat_attach(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(room): Path<String>,
+    Query(params): Query<AttachParams>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(room) = app.chat_room(&headers, &room) else {
+        app.audit.auth_failure(
+            "chat_auth_fail",
+            json!({ "peer": peer_label(addr, &headers), "room": room }),
+        );
+        return unauthorized();
+    };
+    let store = app.chat.clone();
+    let after = params.after.unwrap_or(0);
+    ws.max_message_size(chat::MAX_BODY_BYTES + 4096)
+        .on_upgrade(move |socket| async move { serve_chat(socket, store, room, after).await })
+}
+
+/// One live room member: send the backlog after its watermark, then every
+/// new post as it lands; posts arriving on the socket go into the same log.
+/// `sent_upto` is the high-water mark of what this socket has been sent, so
+/// a post echoed back over the broadcast (including the member's own) is
+/// never delivered twice.
+async fn serve_chat(socket: WebSocket, store: ChatStore, room: String, after: u64) {
+    let (mut sink, mut stream) = socket.split();
+    // Subscribe before reading the backlog: posts made while the backlog is
+    // being sent wait on the channel, and the watermark drops the overlap.
+    let mut live = store.subscribe(&room);
+    let mut sent_upto = after;
+    for message in store.fetch(&room, after, chat::MAX_FETCH_LIMIT) {
+        sent_upto = message.id;
+        if sink
+            .send(WsMessage::Text(json!(message).to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+    loop {
+        tokio::select! {
+            incoming = stream.next() => {
+                let Some(Ok(frame)) = incoming else { return };
+                let text = match frame {
+                    WsMessage::Text(text) => text.to_string(),
+                    WsMessage::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                    WsMessage::Close(_) => return,
+                    WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
+                };
+                let post: chat::Post = match serde_json::from_str(&text) {
+                    Ok(post) => post,
+                    Err(error) => {
+                        let note = json!({ "error": format!("invalid message: {error}") });
+                        if sink.send(WsMessage::Text(note.to_string().into())).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+                if let Err(problem) = chat::validate(&post) {
+                    let note = json!({ "error": problem });
+                    if sink.send(WsMessage::Text(note.to_string().into())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                let posted = store.post(&room, post);
+                sent_upto = sent_upto.max(posted.id);
+            }
+            received = live.recv() => {
+                match received {
+                    Ok(message) => {
+                        if message.id <= sent_upto {
+                            continue;
+                        }
+                        sent_upto = message.id;
+                        if sink
+                            .send(WsMessage::Text(json!(message).to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    // The reader fell more than a room-log behind the
+                    // broadcast buffer: resync from the log by watermark.
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        for message in store.fetch(&room, sent_upto, chat::MAX_FETCH_LIMIT) {
+                            sent_upto = message.id;
+                            if sink
+                                .send(WsMessage::Text(json!(message).to_string().into()))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }
+    }
 }
