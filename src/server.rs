@@ -122,6 +122,12 @@ impl App {
     /// appeared, vanished, or changed its `url`/`secret_file` still needs a
     /// restart, and is reported by [`crate::pty::relabel`].
     pub fn reload_auth(&self, auth: Auth, pty_attach: &[PtyAttach]) {
+        // After shutdown began nothing reloads: a SIGHUP racing SIGTERM must
+        // not re-point the hub, the tokens or the pod policies on the way out.
+        if self.chat.is_shutting_down() {
+            tracing::warn!("reload ignored: the switchboard is shutting down");
+            return;
+        }
         // Hub first: an upgrade that passes the new check below must find the
         // new verifier at install, not be refused with 4003 (which tells the
         // daemon to stop).
@@ -587,10 +593,23 @@ const CHAT_SEND_TIMEOUT: Duration =
 /// How long the final close frame may take.
 const CHAT_CLOSE_GRACE: Duration = Duration::from_secs(2);
 
-async fn chat_send_frame(sink: &mut ChatSink, frame: WsMessage) -> Result<(), ChatEnd> {
-    match tokio::time::timeout(CHAT_SEND_TIMEOUT, sink.send(frame)).await {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(_)) | Err(_) => Err(ChatEnd::Gone),
+/// Send one frame, giving up when the peer has not taken it within
+/// [`CHAT_SEND_TIMEOUT`] (`Gone`), or as soon as the ticket is revoked or
+/// the switchboard shuts down (`4003` / `1001`) — a send blocked on a peer
+/// that stopped reading must not outlive the credential.
+async fn chat_send_frame(
+    sink: &mut ChatSink,
+    store: &ChatStore,
+    ticket: &chat::Ticket,
+    frame: WsMessage,
+) -> Result<(), ChatEnd> {
+    tokio::select! {
+        biased;
+        () = ticket.revoked() => Err(revoked_or_going_away(store)),
+        sent = tokio::time::timeout(CHAT_SEND_TIMEOUT, sink.send(frame)) => match sent {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(ChatEnd::Gone),
+        },
     }
 }
 
@@ -650,7 +669,13 @@ impl ChatReader {
         if !self.admit_current(store, ticket, message.id)? {
             return Ok(());
         }
-        chat_send_frame(sink, WsMessage::Text(json!(message).to_string().into())).await
+        chat_send_frame(
+            sink,
+            store,
+            ticket,
+            WsMessage::Text(json!(message).to_string().into()),
+        )
+        .await
     }
 
     /// Send the log after `sent_upto`, page by page, up to the room's latest
@@ -744,7 +769,14 @@ async fn run_chat(
         return revoked_or_going_away(store);
     };
     let hello = json!({ "epoch": head.epoch, "latest": head.latest, "reset": head.reset });
-    if let Err(end) = chat_send_frame(sink, WsMessage::Text(hello.to_string().into())).await {
+    if let Err(end) = chat_send_frame(
+        sink,
+        store,
+        ticket,
+        WsMessage::Text(hello.to_string().into()),
+    )
+    .await
+    {
         return end;
     }
     let mut reader = ChatReader {
@@ -768,7 +800,7 @@ async fn run_chat(
                     WsMessage::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
                         Ok(text) => text,
                         Err(_) => {
-                            if let Err(end) = chat_error(sink, "message is not UTF-8".to_owned()).await {
+                            if let Err(end) = chat_error(sink, store, ticket, "message is not UTF-8".to_owned()).await {
                                 return end;
                             }
                             continue;
@@ -780,14 +812,14 @@ async fn run_chat(
                 let post: chat::Post = match serde_json::from_str(&text) {
                     Ok(post) => post,
                     Err(error) => {
-                        if let Err(end) = chat_error(sink, format!("invalid message: {error}")).await {
+                        if let Err(end) = chat_error(sink, store, ticket, format!("invalid message: {error}")).await {
                             return end;
                         }
                         continue;
                     }
                 };
                 if let Err(problem) = chat::validate(&post) {
-                    if let Err(end) = chat_error(sink, problem).await {
+                    if let Err(end) = chat_error(sink, store, ticket, problem).await {
                         return end;
                     }
                     continue;
@@ -823,7 +855,7 @@ async fn run_chat(
                     tracing::info!(room = %ticket.room(), "chat member silent past the ping budget");
                     return ChatEnd::Gone;
                 }
-                if let Err(end) = chat_send_frame(sink, WsMessage::Ping(Vec::new().into())).await {
+                if let Err(end) = chat_send_frame(sink, store, ticket, WsMessage::Ping(Vec::new().into())).await {
                     return end;
                 }
             }
@@ -831,9 +863,20 @@ async fn run_chat(
     }
 }
 
-async fn chat_error(sink: &mut ChatSink, problem: String) -> Result<(), ChatEnd> {
+async fn chat_error(
+    sink: &mut ChatSink,
+    store: &ChatStore,
+    ticket: &chat::Ticket,
+    problem: String,
+) -> Result<(), ChatEnd> {
     let note = json!({ "error": problem });
-    chat_send_frame(sink, WsMessage::Text(note.to_string().into())).await
+    chat_send_frame(
+        sink,
+        store,
+        ticket,
+        WsMessage::Text(note.to_string().into()),
+    )
+    .await
 }
 
 #[cfg(test)]

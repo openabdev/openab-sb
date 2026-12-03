@@ -38,7 +38,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 /// Longest message body accepted, in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -108,11 +108,20 @@ pub struct Post {
 pub struct Ticket {
     room: String,
     generation: u64,
+    /// Ends (the sender is dropped) when this generation is revoked: a
+    /// rotation, a removal or shutdown. Lets a socket stop a blocked send.
+    alive: watch::Receiver<()>,
 }
 
 impl Ticket {
     pub fn room(&self) -> &str {
         &self.room
+    }
+
+    /// Resolves once this ticket is revoked; pending forever otherwise.
+    pub async fn revoked(&self) {
+        let mut alive = self.alive.clone();
+        while alive.changed().await.is_ok() {}
     }
 }
 
@@ -148,6 +157,8 @@ struct Room {
     epoch: u64,
     next_id: u64,
     live: broadcast::Sender<Arc<Message>>,
+    /// Dropped with the generation; every ticket of it watches this.
+    alive: watch::Sender<()>,
 }
 
 impl Room {
@@ -160,13 +171,16 @@ impl Room {
             epoch,
             next_id: epoch,
             live,
+            alive: watch::channel(()).0,
         }
     }
 
-    /// End every live subscription: dropping the sender wakes each receiver
-    /// with `Closed`. New subscribers get the fresh channel.
+    /// End every live subscription and ticket of the current generation:
+    /// dropping the senders wakes each receiver with `Closed` and each
+    /// ticket's [`Ticket::revoked`]. New subscribers get fresh channels.
     fn close_live(&mut self) {
         self.live = broadcast::channel(MAX_ROOM_MESSAGES).0;
+        self.alive = watch::channel(()).0;
     }
 }
 
@@ -280,6 +294,7 @@ impl ChatStore {
         entry.secret.matches(presented).then(|| Ticket {
             room: room.to_owned(),
             generation: entry.generation,
+            alive: entry.alive.subscribe(),
         })
     }
 

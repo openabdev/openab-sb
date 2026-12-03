@@ -198,7 +198,8 @@ may use.
 
 A reload re-reads and validates the whole file. If it does not validate, the error is logged
 (`reload failed; keeping the old credentials`) and the running configuration stays as it was, so
-a bad edit changes nothing. A successful reload writes a `config_reloaded` audit line.
+a bad edit changes nothing. A successful reload writes a `config_reloaded` audit line. Once shutdown
+has begun, a `SIGHUP` is ignored (logged at `warn`).
 
 In a pod, editing the mounted config does not by itself reload anything: the switchboard
 re-reads the file only on `SIGHUP`. The switchboard is the image's entrypoint, so signal that
@@ -534,7 +535,9 @@ sequence: the page starts over from the oldest message and says `"reset": true`,
 replace your stored watermark and epoch rather than keeping the larger id. Without `epoch`
 the switchboard can still tell when `after` is beyond the room's newest id (a clock that
 stepped back) and resets then, but it cannot tell an old watermark apart from one that a new
-sequence has already grown past. A jump between the watermark and the first id returned
+sequence has already grown past. The epoch is not persisted: it is the clock at room creation,
+kept strictly increasing within one process, so across a restart it is best effort (two runs
+would have to create the room in the same microsecond to share one). A jump between the watermark and the first id returned
 means messages were dropped from the back of a full log. Ids stay below 2^53, so JSON
 numbers hold them exactly.
 
@@ -546,7 +549,9 @@ echoed back to that socket; the same party posting over HTTP does get its messag
 socket, because the room secret is the only identity. A bad post on the socket gets an
 `{"error": "…"}` frame and the socket stays open; a frame over the post size limit closes
 it. The switchboard pings every 20 s and drops a socket that sends nothing for 60 s, or that
-stops reading for 60 s; a shutdown closes chat sockets with `1001`.
+stops reading for 60 s; a shutdown closes chat sockets with `1001`. A revocation or shutdown
+also stops a send that is waiting on a member that stopped reading; such a member gets no close
+frame (it is not reading), its socket is just dropped.
 
 Unknown room and wrong secret are the same `401`. Rotating a room's secret in config (then
 SIGHUP) locks every old holder out at once, including sockets already attached, which close

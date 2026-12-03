@@ -765,3 +765,86 @@ async fn a_member_that_stops_reading_is_dropped() {
         "dropped before the backlog finished: {frames}"
     );
 }
+
+/// Attach a member that does not read to a room with a backlog far larger
+/// than the socket buffers, so the switchboard is blocked in a send.
+async fn blocked_member(sb: &Sb) -> Ws {
+    fill(sb, "dev", ROOM2_SECRET, 600, 60 * 1024).await;
+    let ws = sb.attach("dev", ROOM2_SECRET, 0).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    ws
+}
+
+#[tokio::test]
+async fn rotation_interrupts_a_blocked_send_with_4003() {
+    let sb = start().await;
+    let mut ws = blocked_member(&sb).await;
+    let rotated =
+        config_text(ROOM_SECRET, true).replace(&verifier(ROOM2_SECRET), &verifier(ROTATED_SECRET));
+    let started = std::time::Instant::now();
+    sb.reload(&rotated);
+    let (seen, code) = read_to_close(&mut ws).await;
+    // Not the 60 s send deadline: the revocation ended the send.
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(seen.len() < 600);
+    assert_eq!(code, Some(4003));
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_a_blocked_send_with_1001() {
+    let sb = start().await;
+    let mut ws = blocked_member(&sb).await;
+    let started = std::time::Instant::now();
+    sb.app.close_chat();
+    let (seen, code) = read_to_close(&mut ws).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(seen.len() < 600);
+    assert_eq!(code, Some(1001));
+}
+
+#[tokio::test]
+async fn a_reload_after_shutdown_changes_nothing() {
+    let sb = start().await;
+    sb.app.close_chat();
+    // A reload that would revoke the client token must be ignored.
+    let rotated = config_text(ROOM_SECRET, true)
+        .replace(&verifier(CLIENT_TOKEN), &verifier("another-client-token"));
+    sb.reload(&rotated);
+    let response = sb
+        .http
+        .get(format!("http://{}/computers", sb.addr))
+        .bearer_auth(CLIENT_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn a_member_still_stalled_after_revocation_or_shutdown_is_dropped() {
+    for shutdown in [false, true] {
+        let sb = start().await;
+        let mut ws = blocked_member(&sb).await;
+        if shutdown {
+            sb.app.close_chat();
+        } else {
+            sb.reload(&config_text(ROOM_SECRET, false));
+        }
+        // Keep not reading past the close grace (2 s). The switchboard must
+        // have stopped the blocked send at once and dropped the socket; it
+        // cannot hand a close frame to a member that is not reading, so the
+        // stream just ends after the frames already in the socket buffers.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (seen, code) = read_to_close(&mut ws).await;
+        assert!(seen.len() < 600, "shutdown={shutdown}: {}", seen.len());
+        assert_eq!(code, None, "shutdown={shutdown}");
+    }
+}
