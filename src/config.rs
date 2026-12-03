@@ -573,6 +573,9 @@ impl Config {
         for r in &raw.chat_rooms {
             let owner = format!("[[chat_room]] {:?}", r.name);
             check_name(&r.name, &owner)?;
+            if r.name == "." || r.name == ".." {
+                bail!("{owner}: `.` and `..` are not room names: they vanish from a URL path");
+            }
             if chat_rooms.iter().any(|other| other.name == r.name) {
                 bail!("{owner}: duplicate name");
             }
@@ -1272,5 +1275,10 @@ mod tests {
         // A room secret that is a client's token (base's client is "c1").
         let text = base(&room("ops", "c1"));
         assert!(err(&text).contains("must differ"));
+        // `.` and `..` vanish from `/chat/{room}/...` paths.
+        for name in [".", ".."] {
+            let text = base(&room(name, "s1"));
+            assert!(err(&text).contains("not room names"), "{name}");
+        }
     }
 }

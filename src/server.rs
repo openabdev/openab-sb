@@ -24,11 +24,13 @@ use crate::audit::Audit;
 use crate::auth::{bearer, Verifier};
 use crate::chat::{self, ChatStore};
 use crate::config::{Auth, Caller, Config, Principal, PtyAttach};
-use crate::hub::{rpc_error, Hub, MAX_VM_FRAME_BYTES};
+use crate::hub::{
+    close_code, rpc_error, Hub, MAX_SILENT_INTERVALS, MAX_VM_FRAME_BYTES, PING_INTERVAL,
+};
 use crate::mcp::Mcp;
 use crate::pty::Attacher;
 use axum::body::Bytes;
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -72,7 +74,7 @@ impl App {
             auth: Arc::new(RwLock::new(config.auth.clone())),
             attachers: Arc::new(RwLock::new(Vec::new())),
             audit,
-            chat: ChatStore::new(),
+            chat: ChatStore::new(&config.auth.chat_rooms),
         }
     }
 
@@ -96,7 +98,10 @@ impl App {
             )
             .route("/computers", get(computers))
             .route("/vm/attach", get(vm_attach))
-            .route("/chat/{room}/send", post(chat_send))
+            .route(
+                "/chat/{room}/send",
+                post(chat_send).layer(DefaultBodyLimit::max(chat::MAX_POST_BYTES)),
+            )
             .route("/chat/{room}/fetch", get(chat_fetch))
             .route("/chat/{room}/attach", get(chat_attach))
             .route("/healthz", get(|| async { "ok" }))
@@ -120,6 +125,13 @@ impl App {
         // new verifier at install, not be refused with 4003 (which tells the
         // daemon to stop).
         self.mcp.hub.set_computers(&auth.computers);
+        // Chat rooms carry their own verifiers in the store: a room whose
+        // secret changed or that was removed revokes every ticket and live
+        // socket opened with the old secret (closed with `4003`).
+        for room in self.chat.reconcile(&auth.chat_rooms) {
+            self.audit
+                .event("chat_room_revoked", json!({ "room": room }));
+        }
         *self.auth.write() = auth;
         // A running attacher holds an attach name, not a computer, so follow
         // the label: otherwise a same-verifier rename leaves the pod's CLI
@@ -421,15 +433,53 @@ async fn vm_attach(
 //
 // The room's shared secret is the only credential on these routes: it
 // selects the room and authorizes the caller in one check, and an unknown
-// room answers exactly like a wrong secret. Message bodies are never
-// audited — only room, sender label and id, like call metadata elsewhere.
+// room answers exactly like a wrong secret. The check lives in the
+// `ChatStore`, next to the log, so a reload that rotates or removes a room
+// revokes every ticket opened with the old secret, including live sockets.
+// Message bodies are never audited — only room, sender label and id, like
+// call metadata elsewhere.
+
+/// Longest unauthenticated room name copied into an audit line.
+const MAX_AUDIT_ROOM_CHARS: usize = 64;
+
+/// A caller-supplied room name, safe for an audit line: control characters
+/// dropped and truncated, since an unauthenticated caller chooses it.
+fn audit_room(room: &str) -> String {
+    room.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_AUDIT_ROOM_CHARS)
+        .collect()
+}
 
 impl App {
-    /// The room a bearer token opens, or `None`.
-    fn chat_room(&self, headers: &HeaderMap, room: &str) -> Option<String> {
-        let token = authorization(headers)?;
-        let auth = self.auth.read();
-        auth.chat_room_for(room, token).map(|r| r.name.clone())
+    /// The ticket a bearer token opens for `room`, or `None` (audited).
+    fn chat_ticket(
+        &self,
+        addr: SocketAddr,
+        headers: &HeaderMap,
+        room: &str,
+    ) -> Option<chat::Ticket> {
+        let ticket = authorization(headers)
+            .and_then(|token| self.chat.open(room, &Verifier::of_secret(token)));
+        if ticket.is_none() {
+            self.audit.auth_failure(
+                "chat_auth_fail",
+                json!({ "peer": peer_label(addr, headers), "room": audit_room(room) }),
+            );
+        }
+        ticket
+    }
+
+    fn audit_chat_send(&self, message: &chat::Message, room: &str, via: &str) {
+        self.audit.event(
+            "chat_send",
+            json!({ "room": room, "from": message.from, "id": message.id, "via": via }),
+        );
+    }
+
+    /// Close every live chat socket with `1001`, for shutdown.
+    pub fn close_chat(&self) {
+        self.chat.close_all();
     }
 }
 
@@ -455,11 +505,7 @@ async fn chat_send(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(room) = app.chat_room(&headers, &room) else {
-        app.audit.auth_failure(
-            "chat_auth_fail",
-            json!({ "peer": peer_label(addr, &headers), "room": room }),
-        );
+    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
         return unauthorized();
     };
     let post: chat::Post = match serde_json::from_slice(&body) {
@@ -469,11 +515,11 @@ async fn chat_send(
     if let Err(problem) = chat::validate(&post) {
         return bad_post(problem);
     }
-    let message = app.chat.post(&room, post);
-    app.audit.event(
-        "chat_send",
-        json!({ "room": room, "from": message.from, "id": message.id }),
-    );
+    // `None`: a reload revoked the secret between the check and the post.
+    let Some(message) = app.chat.post(&ticket, post) else {
+        return unauthorized();
+    };
+    app.audit_chat_send(&message, ticket.room(), "http");
     Json(json!({ "id": message.id })).into_response()
 }
 
@@ -484,24 +530,17 @@ async fn chat_fetch(
     Query(params): Query<FetchParams>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(room) = app.chat_room(&headers, &room) else {
-        app.audit.auth_failure(
-            "chat_auth_fail",
-            json!({ "peer": peer_label(addr, &headers), "room": room }),
-        );
+    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
         return unauthorized();
     };
     let limit = params
         .limit
         .unwrap_or(chat::DEFAULT_FETCH_LIMIT)
         .clamp(1, chat::MAX_FETCH_LIMIT);
-    let messages = app.chat.fetch(&room, params.after.unwrap_or(0), limit);
-    Json(json!({
-        "room": room,
-        "messages": messages,
-        "latest": app.chat.latest(&room),
-    }))
-    .into_response()
+    match app.chat.fetch(&ticket, params.after.unwrap_or(0), limit) {
+        Some(page) => Json(page).into_response(),
+        None => unauthorized(),
+    }
 }
 
 async fn chat_attach(
@@ -512,102 +551,255 @@ async fn chat_attach(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(room) = app.chat_room(&headers, &room) else {
-        app.audit.auth_failure(
-            "chat_auth_fail",
-            json!({ "peer": peer_label(addr, &headers), "room": room }),
-        );
+    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
         return unauthorized();
     };
-    let store = app.chat.clone();
     let after = params.after.unwrap_or(0);
-    ws.max_message_size(chat::MAX_BODY_BYTES + 4096)
-        .on_upgrade(move |socket| async move { serve_chat(socket, store, room, after).await })
+    ws.max_message_size(chat::MAX_POST_BYTES)
+        .max_frame_size(chat::MAX_POST_BYTES)
+        .on_upgrade(move |socket| async move { serve_chat(socket, app, ticket, after).await })
+}
+
+/// Why a chat socket stopped.
+enum ChatEnd {
+    /// The peer went away or the socket failed; nothing more to send.
+    Gone,
+    /// Close with this code (`4003` revoked, `1001` shutting down).
+    Close(u16),
+}
+
+type ChatSink = futures_util::stream::SplitSink<WebSocket, WsMessage>;
+
+/// Live-reader state: `sent_upto` is the highest id delivered to this socket
+/// (or skipped as the socket's own post), and `own` holds ids this socket
+/// posted that the broadcast has not yet handed back. Echo suppression goes
+/// by `own`, never by moving `sent_upto` ahead of delivery, so another
+/// member's earlier message still queued on the channel is not dropped.
+struct ChatReader {
+    sent_upto: u64,
+    own: std::collections::HashSet<u64>,
+}
+
+impl ChatReader {
+    /// Record a post made on this socket, so its broadcast copy is skipped.
+    fn posted(&mut self, id: u64) {
+        self.own.insert(id);
+    }
+
+    /// Whether `id` is delivered: not already delivered and not our own.
+    /// Moves the watermark either way, but never past an id not yet seen.
+    fn admit(&mut self, id: u64) -> bool {
+        if self.own.remove(&id) {
+            self.sent_upto = self.sent_upto.max(id);
+            return false;
+        }
+        if id <= self.sent_upto {
+            return false;
+        }
+        self.sent_upto = id;
+        true
+    }
+
+    /// Deliver one message unless it is already delivered or our own.
+    async fn deliver(
+        &mut self,
+        sink: &mut ChatSink,
+        message: &chat::Message,
+    ) -> Result<(), ChatEnd> {
+        if !self.admit(message.id) {
+            return Ok(());
+        }
+        sink.send(WsMessage::Text(json!(message).to_string().into()))
+            .await
+            .map_err(|_| ChatEnd::Gone)
+    }
+
+    /// Send everything in the log after `sent_upto`, page by page, until the
+    /// log is drained. Used for the initial backlog and after a broadcast lag.
+    async fn drain(
+        &mut self,
+        sink: &mut ChatSink,
+        store: &ChatStore,
+        ticket: &chat::Ticket,
+    ) -> Result<(), ChatEnd> {
+        loop {
+            let Some(page) = store.fetch(ticket, self.sent_upto, chat::MAX_FETCH_LIMIT) else {
+                return Err(revoked_or_going_away(store));
+            };
+            if page.messages.is_empty() {
+                // Anything we posted is now at or below the watermark.
+                let upto = self.sent_upto;
+                self.own.retain(|id| *id > upto);
+                return Ok(());
+            }
+            for message in &page.messages {
+                self.deliver(sink, message).await?;
+            }
+        }
+    }
+}
+
+fn revoked_or_going_away(store: &ChatStore) -> ChatEnd {
+    if store.is_shutting_down() {
+        ChatEnd::Close(close_code::GOING_AWAY)
+    } else {
+        ChatEnd::Close(close_code::REVOKED)
+    }
 }
 
 /// One live room member: send the backlog after its watermark, then every
 /// new post as it lands; posts arriving on the socket go into the same log.
-/// `sent_upto` is the high-water mark of what this socket has been sent, so
-/// a post echoed back over the broadcast (including the member's own) is
-/// never delivered twice.
-async fn serve_chat(socket: WebSocket, store: ChatStore, room: String, after: u64) {
-    let (mut sink, mut stream) = socket.split();
+/// The socket closes with `4003` when a reload rotates or removes the room's
+/// secret, with `1001` on shutdown, and is dropped when the peer stays silent
+/// past the ping budget.
+async fn serve_chat(socket: WebSocket, app: App, ticket: chat::Ticket, after: u64) {
+    let (mut sink, stream) = socket.split();
+    let end = run_chat(&mut sink, stream, &app, &ticket, after).await;
+    if let ChatEnd::Close(code) = end {
+        let reason = match code {
+            close_code::GOING_AWAY => "switchboard shutting down",
+            _ => "room secret revoked or rotated",
+        };
+        let _ = sink
+            .send(WsMessage::Close(Some(CloseFrame {
+                code,
+                reason: reason.into(),
+            })))
+            .await;
+    }
+}
+
+async fn run_chat(
+    sink: &mut ChatSink,
+    mut stream: futures_util::stream::SplitStream<WebSocket>,
+    app: &App,
+    ticket: &chat::Ticket,
+    after: u64,
+) -> ChatEnd {
+    let store = &app.chat;
     // Subscribe before reading the backlog: posts made while the backlog is
     // being sent wait on the channel, and the watermark drops the overlap.
-    let mut live = store.subscribe(&room);
-    let mut sent_upto = after;
-    for message in store.fetch(&room, after, chat::MAX_FETCH_LIMIT) {
-        sent_upto = message.id;
-        if sink
-            .send(WsMessage::Text(json!(message).to_string().into()))
-            .await
-            .is_err()
-        {
-            return;
-        }
+    let Some(mut live) = store.subscribe(ticket) else {
+        return revoked_or_going_away(store);
+    };
+    let mut reader = ChatReader {
+        sent_upto: after,
+        own: Default::default(),
+    };
+    if let Err(end) = reader.drain(sink, store, ticket).await {
+        return end;
     }
+    let mut ping = tokio::time::interval(PING_INTERVAL);
+    ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping.tick().await;
+    let mut silent: u32 = 0;
     loop {
         tokio::select! {
             incoming = stream.next() => {
-                let Some(Ok(frame)) = incoming else { return };
+                let Some(Ok(frame)) = incoming else { return ChatEnd::Gone };
+                silent = 0;
                 let text = match frame {
                     WsMessage::Text(text) => text.to_string(),
-                    WsMessage::Binary(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                    WsMessage::Close(_) => return,
+                    WsMessage::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
+                        Ok(text) => text,
+                        Err(_) => {
+                            if chat_error(sink, "message is not UTF-8".to_owned()).await.is_err() {
+                                return ChatEnd::Gone;
+                            }
+                            continue;
+                        }
+                    },
+                    WsMessage::Close(_) => return ChatEnd::Gone,
                     WsMessage::Ping(_) | WsMessage::Pong(_) => continue,
                 };
                 let post: chat::Post = match serde_json::from_str(&text) {
                     Ok(post) => post,
                     Err(error) => {
-                        let note = json!({ "error": format!("invalid message: {error}") });
-                        if sink.send(WsMessage::Text(note.to_string().into())).await.is_err() {
-                            return;
+                        if chat_error(sink, format!("invalid message: {error}")).await.is_err() {
+                            return ChatEnd::Gone;
                         }
                         continue;
                     }
                 };
                 if let Err(problem) = chat::validate(&post) {
-                    let note = json!({ "error": problem });
-                    if sink.send(WsMessage::Text(note.to_string().into())).await.is_err() {
-                        return;
+                    if chat_error(sink, problem).await.is_err() {
+                        return ChatEnd::Gone;
                     }
                     continue;
                 }
-                let posted = store.post(&room, post);
-                sent_upto = sent_upto.max(posted.id);
+                let Some(posted) = store.post(ticket, post) else {
+                    return revoked_or_going_away(store);
+                };
+                app.audit_chat_send(&posted, ticket.room(), "ws");
+                reader.posted(posted.id);
             }
             received = live.recv() => {
                 match received {
                     Ok(message) => {
-                        if message.id <= sent_upto {
-                            continue;
-                        }
-                        sent_upto = message.id;
-                        if sink
-                            .send(WsMessage::Text(json!(message).to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            return;
+                        if let Err(end) = reader.deliver(sink, &message).await {
+                            return end;
                         }
                     }
-                    // The reader fell more than a room-log behind the
-                    // broadcast buffer: resync from the log by watermark.
+                    // The reader fell a whole channel behind: resync from
+                    // the log by watermark.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        for message in store.fetch(&room, sent_upto, chat::MAX_FETCH_LIMIT) {
-                            sent_upto = message.id;
-                            if sink
-                                .send(WsMessage::Text(json!(message).to_string().into()))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
+                        if let Err(end) = reader.drain(sink, store, ticket).await {
+                            return end;
                         }
                     }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        return revoked_or_going_away(store);
+                    }
+                }
+            }
+            _ = ping.tick() => {
+                silent += 1;
+                if silent >= MAX_SILENT_INTERVALS {
+                    tracing::info!(room = %ticket.room(), "chat member silent past the ping budget");
+                    return ChatEnd::Gone;
+                }
+                if sink.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                    return ChatEnd::Gone;
                 }
             }
         }
+    }
+}
+
+async fn chat_error(sink: &mut ChatSink, problem: String) -> Result<(), axum::Error> {
+    let note = json!({ "error": problem });
+    sink.send(WsMessage::Text(note.to_string().into())).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reader(sent_upto: u64) -> ChatReader {
+        ChatReader {
+            sent_upto,
+            own: Default::default(),
+        }
+    }
+
+    #[test]
+    fn own_post_does_not_hide_an_earlier_queued_message() {
+        // Another member's 11 is queued on the broadcast when this socket
+        // posts 12; then the broadcast hands back 11, 12, 13.
+        let mut r = reader(10);
+        r.posted(12);
+        assert!(r.admit(11), "another member's earlier message is delivered");
+        assert!(!r.admit(12), "our own post is not echoed");
+        assert!(r.admit(13));
+        assert!(r.own.is_empty());
+    }
+
+    #[test]
+    fn duplicates_at_or_below_the_watermark_are_skipped() {
+        let mut r = reader(10);
+        assert!(!r.admit(9));
+        assert!(!r.admit(10));
+        assert!(r.admit(11));
+        assert!(!r.admit(11));
     }
 }

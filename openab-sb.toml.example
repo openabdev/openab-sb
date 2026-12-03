@@ -74,7 +74,9 @@ computers = { "*" = ["*"] }
 # self-declared. Members meet over POST /chat/<room>/send,
 # GET /chat/<room>/fetch?after=<id> (store-and-forward, by watermark) or
 # the live GET /chat/<room>/attach WebSocket. Rotating the secret (edit
-# here, SIGHUP) locks every old holder out at once.
+# here, SIGHUP) locks every old holder out at once and closes their live
+# sockets with 4003; removing the block also drops the room's log. Room
+# names are 1-64 chars of [A-Za-z0-9._-], but not `.` or `..`.
 # [[chat_room]]
 # name = "ops"
 # secret_sha256 = "sha256:REPLACE_ME"

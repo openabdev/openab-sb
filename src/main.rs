@@ -135,7 +135,8 @@ async fn serve(path: PathBuf) -> Result<()> {
         .collect();
     tracing::info!(listen = %config.listen, computers = ?computers,
                    clients = config.auth.clients.len(),
-                   pty_attach = config.pty_attach.len(), "openab-sb listening");
+                   pty_attach = config.pty_attach.len(),
+                   chat_rooms = config.auth.chat_rooms.len(), "openab-sb listening");
     for name in config.unused_computers() {
         tracing::warn!(computer = %name, "no client or pty attach may use this computer");
     }
@@ -176,7 +177,7 @@ async fn serve(path: PathBuf) -> Result<()> {
                         let auth = fresh.auth;
                         app.reload_auth(auth, &fresh.pty_attach);
                         tracing::info!(
-                            "clients, computers, in-flight limits and pty-attach policies \
+                            "clients, computers, chat rooms, in-flight limits and pty-attach policies \
                              reloaded (listen, timeouts, audit settings and the attach urls need a \
                              restart)"
                         );
@@ -190,6 +191,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     }
 
     let hub = app.hub();
+    let chat = app.clone();
     axum::serve(
         listener,
         app.router()
@@ -199,6 +201,7 @@ async fn serve(path: PathBuf) -> Result<()> {
         shutdown_signal().await;
         tracing::info!("shutting down");
         hub.close_all(close_code::GOING_AWAY);
+        chat.close_chat();
     })
     .await?;
     for attacher in attachers {

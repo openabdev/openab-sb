@@ -17,12 +17,25 @@ const VM_SECRET: &str = "chat-test-vm-secret";
 const CLIENT_TOKEN: &str = "chat-test-client-token";
 const ROOM_SECRET: &str = "chat-test-room-secret";
 const ROOM2_SECRET: &str = "chat-test-room2-secret";
+const ROTATED_SECRET: &str = "chat-test-room-secret-rotated";
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 fn verifier(secret: &str) -> String {
     Verifier::of_secret(secret).render()
 }
 
-fn config_text() -> String {
+/// `ops` uses `ops_secret`; `dev` is included when `with_dev`.
+fn config_text(ops_secret: &str, with_dev: bool) -> String {
+    let dev = if with_dev {
+        format!(
+            "\n[[chat_room]]\nname = \"dev\"\nsecret_sha256 = \"{}\"\n",
+            verifier(ROOM2_SECRET)
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"[vm]
 secret_sha256 = "{vm}"
@@ -35,26 +48,26 @@ tools = ["sys_info"]
 [[chat_room]]
 name = "ops"
 secret_sha256 = "{room}"
-
-[[chat_room]]
-name = "dev"
-secret_sha256 = "{room2}"
-"#,
+{dev}"#,
         vm = verifier(VM_SECRET),
         client = verifier(CLIENT_TOKEN),
-        room = verifier(ROOM_SECRET),
-        room2 = verifier(ROOM2_SECRET),
+        room = verifier(ops_secret),
     )
 }
 
 struct Sb {
     addr: SocketAddr,
     http: reqwest::Client,
+    app: App,
 }
 
 async fn start() -> Sb {
-    let config = Config::parse(&config_text()).expect("test config");
-    let app = App::new(&config, Audit::null());
+    start_with(Audit::null()).await
+}
+
+async fn start_with(audit: Audit) -> Sb {
+    let config = Config::parse(&config_text(ROOM_SECRET, true)).expect("test config");
+    let app = App::new(&config, audit);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let router = app.router();
@@ -69,10 +82,16 @@ async fn start() -> Sb {
     Sb {
         addr,
         http: reqwest::Client::new(),
+        app,
     }
 }
 
 impl Sb {
+    fn reload(&self, text: &str) {
+        let fresh = Config::parse(text).expect("reload config");
+        self.app.reload_auth(fresh.auth, &fresh.pty_attach);
+    }
+
     async fn send(&self, room: &str, secret: &str, body: Value) -> (u16, Value) {
         let response = self
             .http
@@ -87,13 +106,19 @@ impl Sb {
         (status, value)
     }
 
-    async fn fetch(&self, room: &str, secret: &str, after: u64) -> (u16, Value) {
+    /// Post and return the assigned id.
+    async fn post(&self, from: &str, body: &str) -> u64 {
+        let (status, posted) = self
+            .send("ops", ROOM_SECRET, json!({ "from": from, "body": body }))
+            .await;
+        assert_eq!(status, 200);
+        posted["id"].as_u64().unwrap()
+    }
+
+    async fn fetch_page(&self, room: &str, secret: &str, query: &str) -> (u16, Value) {
         let response = self
             .http
-            .get(format!(
-                "http://{}/chat/{room}/fetch?after={after}",
-                self.addr
-            ))
+            .get(format!("http://{}/chat/{room}/fetch?{query}", self.addr))
             .bearer_auth(secret)
             .send()
             .await
@@ -103,17 +128,12 @@ impl Sb {
         (status, value)
     }
 
-    async fn attach(
-        &self,
-        room: &str,
-        secret: &str,
-        after: u64,
-    ) -> Result<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        u16,
-    > {
+    async fn fetch(&self, room: &str, secret: &str, after: u64) -> (u16, Value) {
+        self.fetch_page(room, secret, &format!("after={after}"))
+            .await
+    }
+
+    async fn attach(&self, room: &str, secret: &str, after: u64) -> Result<Ws, u16> {
         let mut request = format!("ws://{}/chat/{room}/attach?after={after}", self.addr)
             .into_client_request()
             .unwrap();
@@ -131,19 +151,39 @@ impl Sb {
     }
 }
 
-async fn next_json(
-    socket: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-) -> Value {
-    let frame = tokio::time::timeout(Duration::from_secs(5), socket.next())
+async fn next_frame(socket: &mut Ws) -> Message {
+    tokio::time::timeout(Duration::from_secs(5), socket.next())
         .await
-        .expect("message within 5s")
+        .expect("frame within 5s")
         .expect("stream open")
-        .expect("clean frame");
-    match frame {
+        .expect("clean frame")
+}
+
+async fn next_json(socket: &mut Ws) -> Value {
+    match next_frame(socket).await {
         Message::Text(text) => serde_json::from_str(&text).unwrap(),
         other => panic!("expected a text frame, got {other:?}"),
+    }
+}
+
+async fn ws_post(socket: &mut Ws, from: &str, body: &str) {
+    socket
+        .send(Message::Text(
+            json!({ "from": from, "body": body }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+}
+
+/// The close code the switchboard ends `socket` with.
+async fn close_code(socket: &mut Ws) -> u16 {
+    loop {
+        match next_frame(socket).await {
+            Message::Close(Some(frame)) => return u16::from(frame.code),
+            Message::Close(None) => panic!("close without a code"),
+            Message::Text(_) | Message::Ping(_) | Message::Pong(_) => continue,
+            other => panic!("expected a close frame, got {other:?}"),
+        }
     }
 }
 
@@ -158,23 +198,41 @@ async fn http_send_fetch_round_trip_with_watermark() {
         )
         .await;
     assert_eq!(status, 200);
-    assert_eq!(posted["id"], 1);
+    let id = posted["id"].as_u64().unwrap();
 
     let (status, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
     assert_eq!(status, 200);
-    assert_eq!(page["latest"], 1);
+    assert_eq!(page["latest"], id);
     let messages = page["messages"].as_array().unwrap();
     assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], id);
     assert_eq!(messages[0]["from"], "alice");
     assert_eq!(messages[0]["type"], "task");
     assert_eq!(messages[0]["body"], "hello");
 
     // The watermark moves only when the reader moves it: a second fetch
     // past the end is empty, and rooms are isolated from each other.
-    let (_, page) = sb.fetch("ops", ROOM_SECRET, 1).await;
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, id).await;
     assert!(page["messages"].as_array().unwrap().is_empty());
     let (_, page) = sb.fetch("dev", ROOM2_SECRET, 0).await;
     assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_short_page_reports_latest_beyond_its_last_message() {
+    let sb = start().await;
+    let first = sb.post("alice", "one").await;
+    sb.post("alice", "two").await;
+    let third = sb.post("alice", "three").await;
+    let (_, page) = sb.fetch_page("ops", ROOM_SECRET, "after=0&limit=2").await;
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0]["id"], first);
+    // `latest` says more remain; the reader advances to the last id it got.
+    assert_eq!(page["latest"], third);
+    let last = messages[1]["id"].as_u64().unwrap();
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, last).await;
+    assert_eq!(page["messages"][0]["id"], third);
 }
 
 #[tokio::test]
@@ -210,63 +268,256 @@ async fn invalid_posts_are_400() {
     let sb = start().await;
     for body in [
         json!({ "from": "", "body": "x" }),
+        json!({ "from": "  ", "body": "x" }),
         json!({ "from": "a", "body": "" }),
         json!({ "body": "x" }),
         json!({ "from": "a" }),
+        json!({ "from": "a", "body": "x", "ref": "r".repeat(2049) }),
+        json!({ "from": "a", "body": "x".repeat(64 * 1024 + 1) }),
     ] {
         let (status, _) = sb.send("ops", ROOM_SECRET, body).await;
         assert_eq!(status, 400);
     }
+    // The largest valid post fits, even fully escaped.
+    let (status, _) = sb
+        .send(
+            "ops",
+            ROOM_SECRET,
+            json!({ "from": "a", "body": "\u{1}".repeat(64 * 1024), "ref": "r".repeat(2048) }),
+        )
+        .await;
+    assert_eq!(status, 200);
 }
 
 #[tokio::test]
 async fn ws_and_http_members_exchange_both_ways() {
     let sb = start().await;
     // Posted before the WS member joins: it arrives as backlog.
-    sb.send(
-        "ops",
-        ROOM_SECRET,
-        json!({ "from": "alice", "body": "before you arrived" }),
-    )
-    .await;
+    let early = sb.post("alice", "before you arrived").await;
     let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
     let backlog = next_json(&mut ws).await;
     assert_eq!(backlog["body"], "before you arrived");
-    assert_eq!(backlog["id"], 1);
+    assert_eq!(backlog["id"], early);
 
     // HTTP -> WS, live.
-    sb.send(
-        "ops",
-        ROOM_SECRET,
-        json!({ "from": "alice", "body": "live one" }),
-    )
-    .await;
+    let live_id = sb.post("alice", "live one").await;
     let live = next_json(&mut ws).await;
     assert_eq!(live["body"], "live one");
 
     // WS -> HTTP: the post lands in the same log, fetchable by watermark,
     // and is not echoed back to its own sender on the socket.
+    ws_post(&mut ws, "bob", "from the socket").await;
+    let mut messages = Vec::new();
+    for _ in 0..50 {
+        let (_, page) = sb.fetch("ops", ROOM_SECRET, live_id).await;
+        messages = page["messages"].as_array().unwrap().clone();
+        if !messages.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["from"], "bob");
+    assert_eq!(messages[0]["body"], "from the socket");
+    let socket_id = messages[0]["id"].as_u64().unwrap();
+
+    // The next thing this socket sees is the next HTTP post, not its own.
+    sb.post("alice", "after the socket post").await;
+    assert_eq!(next_json(&mut ws).await["body"], "after the socket post");
+
+    // A fresh attach at the end sees nothing old.
+    let mut ws2 = sb.attach("ops", ROOM_SECRET, socket_id + 1).await.unwrap();
+    sb.post("alice", "after").await;
+    let first = next_json(&mut ws2).await;
+    assert_eq!(first["body"], "after");
+}
+
+#[tokio::test]
+async fn ws_backlog_delivers_every_retained_message_past_one_page() {
+    let sb = start().await;
+    let mut ids = Vec::new();
+    for i in 0..700 {
+        ids.push(sb.post("alice", &format!("m{i}")).await);
+    }
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        let message = next_json(&mut ws).await;
+        assert_eq!(message["id"], *id, "message {i}");
+    }
+    // Then live delivery continues.
+    let live = sb.post("alice", "live").await;
+    assert_eq!(next_json(&mut ws).await["id"], live);
+}
+
+#[tokio::test]
+async fn a_socket_post_never_hides_another_members_earlier_message() {
+    let sb = start().await;
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    // Each round queues another member's message on the broadcast, then
+    // posts on the socket before reading. Whichever the switchboard handles
+    // first, the other member's message must still arrive, and the socket's
+    // own post must not.
+    for round in 0..20 {
+        let theirs = sb.post("alice", &format!("alice {round}")).await;
+        ws_post(&mut ws, "bob", &format!("bob {round}")).await;
+        let got = next_json(&mut ws).await;
+        assert_eq!(got["id"], theirs, "round {round}: {got}");
+        assert_eq!(got["from"], "alice");
+    }
+    // Nothing else is pending: the next frame is the next HTTP post.
+    let last = sb.post("alice", "done").await;
+    assert_eq!(next_json(&mut ws).await["id"], last);
+}
+
+#[tokio::test]
+async fn ws_rejects_invalid_and_non_utf8_posts_without_closing() {
+    let sb = start().await;
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
     ws.send(Message::Text(
-        json!({ "from": "bob", "body": "from the socket" })
+        json!({ "from": "bob", "body": "x", "ref": "r".repeat(2049) })
             .to_string()
             .into(),
     ))
     .await
     .unwrap();
-    let (_, page) = sb.fetch("ops", ROOM_SECRET, 2).await;
-    let messages = page["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["from"], "bob");
-    assert_eq!(messages[0]["body"], "from the socket");
+    assert!(next_json(&mut ws).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("ref"));
+    ws.send(Message::Binary(vec![0xff, 0xfe].into()))
+        .await
+        .unwrap();
+    assert!(next_json(&mut ws).await["error"]
+        .as_str()
+        .unwrap()
+        .contains("UTF-8"));
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    assert!(page["messages"].as_array().unwrap().is_empty());
+}
 
-    // A fresh attach at the end sees nothing new.
-    let mut ws2 = sb.attach("ops", ROOM_SECRET, 3).await.unwrap();
-    sb.send(
-        "ops",
-        ROOM_SECRET,
-        json!({ "from": "alice", "body": "after" }),
-    )
-    .await;
-    let first = next_json(&mut ws2).await;
-    assert_eq!(first["body"], "after");
+#[tokio::test]
+async fn rotating_the_room_secret_closes_live_sockets_and_keeps_the_log() {
+    let sb = start().await;
+    let kept = sb.post("alice", "before rotation").await;
+    let mut old = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    assert_eq!(next_json(&mut old).await["id"], kept);
+    let mut other_room = sb.attach("dev", ROOM2_SECRET, 0).await.unwrap();
+
+    sb.reload(&config_text(ROTATED_SECRET, true));
+
+    assert_eq!(close_code(&mut old).await, 4003);
+    let (status, _) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    assert_eq!(status, 401);
+    let (status, _) = sb
+        .send("ops", ROOM_SECRET, json!({ "from": "a", "body": "x" }))
+        .await;
+    assert_eq!(status, 401);
+    assert_eq!(sb.attach("ops", ROOM_SECRET, 0).await.unwrap_err(), 401);
+
+    // The new secret sees the log that survived the reload.
+    let (status, page) = sb.fetch("ops", ROTATED_SECRET, 0).await;
+    assert_eq!(status, 200);
+    assert_eq!(page["messages"][0]["id"], kept);
+
+    // A room whose secret did not change keeps its socket.
+    let (status, posted) = sb
+        .send(
+            "dev",
+            ROOM2_SECRET,
+            json!({ "from": "a", "body": "still here" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(next_json(&mut other_room).await["id"], posted["id"]);
+}
+
+#[tokio::test]
+async fn removing_a_room_closes_its_sockets_and_drops_its_log() {
+    let sb = start().await;
+    let (_, posted) = sb
+        .send(
+            "dev",
+            ROOM2_SECRET,
+            json!({ "from": "a", "body": "old news" }),
+        )
+        .await;
+    assert!(posted["id"].is_u64());
+    let mut ws = sb.attach("dev", ROOM2_SECRET, 0).await.unwrap();
+    next_json(&mut ws).await;
+
+    sb.reload(&config_text(ROOM_SECRET, false));
+    assert_eq!(close_code(&mut ws).await, 4003);
+    assert_eq!(sb.fetch("dev", ROOM2_SECRET, 0).await.0, 401);
+
+    // Re-adding the same name with the same secret starts an empty room.
+    sb.reload(&config_text(ROOM_SECRET, true));
+    let (status, page) = sb.fetch("dev", ROOM2_SECRET, 0).await;
+    assert_eq!(status, 200);
+    assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_closes_chat_sockets_with_going_away() {
+    let sb = start().await;
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    sb.app.close_chat();
+    assert_eq!(close_code(&mut ws).await, 1001);
+}
+
+#[tokio::test]
+async fn sends_on_both_paths_are_audited_without_bodies() {
+    let path =
+        std::env::temp_dir().join(format!("openab-sb-chat-audit-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let sb = start_with(Audit::open(Some(path.as_path()), false).unwrap()).await;
+    let http_id = sb.post("alice", "secret http body").await;
+    let mut ws = sb.attach("ops", ROOM_SECRET, http_id).await.unwrap();
+    ws_post(&mut ws, "bob", "secret ws body").await;
+    // An unauthenticated room name is cleaned before it is logged.
+    let (status, _) = sb
+        .send(
+            &format!("{}%0Aforged", "x".repeat(100)),
+            ROOM_SECRET,
+            json!({ "from": "a", "body": "x" }),
+        )
+        .await;
+    assert_eq!(status, 401);
+
+    let mut lines = Vec::new();
+    for _ in 0..50 {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        lines = text
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        let sends = lines.iter().filter(|l| l["event"] == "chat_send").count();
+        let fails = lines
+            .iter()
+            .filter(|l| l["event"] == "chat_auth_fail")
+            .count();
+        if sends == 2 && fails == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _ = std::fs::remove_file(&path);
+    let text = lines
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!text.contains("secret http body") && !text.contains("secret ws body"));
+    let via: Vec<_> = lines
+        .iter()
+        .filter(|l| l["event"] == "chat_send")
+        .map(|l| l["via"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(via, ["http", "ws"]);
+    let fail = lines
+        .iter()
+        .find(|l| l["event"] == "chat_auth_fail")
+        .expect("auth failure audited");
+    let room = fail["room"].as_str().unwrap();
+    assert!(room.chars().count() <= 64, "{room}");
+    assert!(!room.chars().any(char::is_control), "{room:?}");
 }
