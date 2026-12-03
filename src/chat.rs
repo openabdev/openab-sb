@@ -203,6 +203,14 @@ impl ChatStore {
     /// its log but every ticket and live reader opened with the old secret
     /// is revoked. A room that is gone is dropped with its log, so re-adding
     /// the name later starts empty. Returns the rooms revoked or removed.
+    ///
+    /// Why rotation keeps the log: everything in it was already readable by
+    /// the old holders before the rotation, so clearing it takes nothing back
+    /// from them; it would only cost the remaining members (who get the new
+    /// secret) their unread store-and-forward mail. What rotation must do is
+    /// lock the old holders out of the log from now on, and the new
+    /// generation does that for reads, posts and live sockets alike. A
+    /// removed name may be re-added for a different group, so removal clears.
     pub fn reconcile(&self, configured: &[ChatRoom]) -> Vec<String> {
         let mut inner = self.inner.write();
         if inner.closed {

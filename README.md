@@ -544,7 +544,10 @@ stops reading for 60 s; a shutdown closes chat sockets with `1001`.
 
 Unknown room and wrong secret are the same `401`. Rotating a room's secret in config (then
 SIGHUP) locks every old holder out at once, including sockets already attached, which close
-with `4003`; the log survives the reload. Removing the room drops its log. Every accepted
+with `4003`; the log survives the reload. The log is kept because the old holders could
+already read everything in it, so clearing it would take nothing back from them and would only
+lose the remaining members' unread messages; from the reload on, the old secret reads nothing.
+Removing the room drops its log, since the name may later be re-added for a different group. Every accepted
 post is audited as `chat_send` with room, sender label, id and `via` (`http` or `ws`);
 message bodies are never written to the audit log.
 
