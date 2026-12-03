@@ -17,14 +17,19 @@
 //! The log is in memory and bounded per room ([`MAX_ROOM_MESSAGES`]); a
 //! switchboard restart clears it. Durable storage is a follow-up, not v1.
 //! Ids start from the wall clock (microseconds since the Unix epoch) when a
-//! room is created, so they keep growing across a restart: a reader holding
-//! a watermark from before the restart sees every new message, and the jump
-//! in ids shows it the gap.
+//! room is created, so they normally keep growing across a restart: a
+//! reader holding a watermark from before the restart sees every new
+//! message, and the jump in ids shows it the gap. If the clock stepped back
+//! so far that a watermark is beyond the room's newest id, the fetch starts
+//! over from the oldest message and says so (`reset`), instead of hiding
+//! everything until the ids catch up.
 //!
 //! The store is also the room's credential check. It holds each room's
-//! verifier and a generation that a reload bumps when the verifier changes,
-//! so a [`Ticket`] opened with the old secret stops working at once — for
-//! posts, fetches and live subscriptions alike — and removing a room drops
+//! verifier and a generation, drawn from one store-wide counter whenever a
+//! room is created or its verifier changes, so a [`Ticket`] opened with an
+//! old secret stops working at once — for posts, fetches, live
+//! subscriptions and messages already queued for a live reader — and stays
+//! dead even if the room is removed and added back. Removing a room drops
 //! its log and closes its live readers.
 
 use crate::auth::Verifier;
@@ -32,7 +37,6 @@ use crate::config::ChatRoom;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
@@ -53,6 +57,9 @@ pub const MAX_ROOM_MESSAGES: usize = 1000;
 /// Default and maximum page sizes for one fetch.
 pub const DEFAULT_FETCH_LIMIT: usize = 100;
 pub const MAX_FETCH_LIMIT: usize = 500;
+/// Highest first id a room may start from: leaves 2^32 posts of headroom
+/// below 2^53, so every id is exact as a JSON (double) number.
+const MAX_START_ID: u64 = (1 << 53) - (1 << 32);
 
 /// One room message. `kind` is the envelope `type` from issue #26
 /// (`task` / `report` / `question` / `decision-needed` / `ack`, or any
@@ -119,6 +126,10 @@ pub struct Page {
     /// last returned id when more pages remain: advance the watermark to the
     /// last returned id, not to this.
     pub latest: u64,
+    /// The `after` asked for was beyond `latest`, so this page starts from
+    /// the oldest message instead (see [`ChatStore::fetch`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
 }
 
 struct Room {
@@ -130,14 +141,14 @@ struct Room {
 }
 
 impl Room {
-    fn new(secret: Verifier) -> Self {
+    fn new(secret: Verifier, generation: u64) -> Self {
         let (live, _) = broadcast::channel(MAX_ROOM_MESSAGES);
-        let now = chrono::Utc::now().timestamp_micros();
+        let now = u64::try_from(chrono::Utc::now().timestamp_micros()).unwrap_or(0);
         Self {
             secret,
-            generation: 0,
+            generation,
             log: VecDeque::new(),
-            next_id: u64::try_from(now).unwrap_or(0).max(1),
+            next_id: now.clamp(1, MAX_START_ID),
             live,
         }
     }
@@ -152,8 +163,32 @@ impl Room {
 /// Every configured room's log and credential.
 #[derive(Clone, Default)]
 pub struct ChatStore {
-    rooms: Arc<RwLock<HashMap<String, Room>>>,
-    shutting_down: Arc<AtomicBool>,
+    inner: Arc<RwLock<Inner>>,
+}
+
+#[derive(Default)]
+struct Inner {
+    rooms: HashMap<String, Room>,
+    /// Source of room generations, store-wide and never reused: a room
+    /// removed and re-added under the same name gets a new generation, so
+    /// a ticket from before the removal stays dead.
+    last_generation: u64,
+    /// Set on shutdown: no room opens again.
+    closed: bool,
+}
+
+impl Inner {
+    fn next_generation(&mut self) -> u64 {
+        self.last_generation += 1;
+        self.last_generation
+    }
+
+    /// The room `ticket` was opened for, if the ticket is still current.
+    fn current(&self, ticket: &Ticket) -> Option<&Room> {
+        self.rooms
+            .get(&ticket.room)
+            .filter(|room| room.generation == ticket.generation)
+    }
 }
 
 impl ChatStore {
@@ -169,9 +204,12 @@ impl ChatStore {
     /// is revoked. A room that is gone is dropped with its log, so re-adding
     /// the name later starts empty. Returns the rooms revoked or removed.
     pub fn reconcile(&self, configured: &[ChatRoom]) -> Vec<String> {
-        let mut rooms = self.rooms.write();
+        let mut inner = self.inner.write();
+        if inner.closed {
+            return Vec::new();
+        }
         let mut revoked = Vec::new();
-        rooms.retain(|name, _| {
+        inner.rooms.retain(|name, _| {
             let keep = configured.iter().any(|c| &c.name == name);
             if !keep {
                 revoked.push(name.clone());
@@ -179,16 +217,22 @@ impl ChatStore {
             keep
         });
         for c in configured {
-            match rooms.get_mut(&c.name) {
-                Some(room) if room.secret == c.secret => {}
-                Some(room) => {
+            let unchanged = inner.rooms.get(&c.name).map(|room| room.secret == c.secret);
+            match unchanged {
+                Some(true) => {}
+                Some(false) => {
+                    let generation = inner.next_generation();
+                    let room = inner.rooms.get_mut(&c.name).expect("present");
                     room.secret = c.secret.clone();
-                    room.generation += 1;
+                    room.generation = generation;
                     room.close_live();
                     revoked.push(c.name.clone());
                 }
                 None => {
-                    rooms.insert(c.name.clone(), Room::new(c.secret.clone()));
+                    let generation = inner.next_generation();
+                    inner
+                        .rooms
+                        .insert(c.name.clone(), Room::new(c.secret.clone(), generation));
                 }
             }
         }
@@ -199,28 +243,29 @@ impl ChatStore {
     /// A ticket for `room` when `presented` is its current secret. Unknown
     /// room and wrong secret are the same `None`.
     pub fn open(&self, room: &str, presented: &Verifier) -> Option<Ticket> {
-        let rooms = self.rooms.read();
-        let entry = rooms.get(room)?;
+        let inner = self.inner.read();
+        let entry = inner.rooms.get(room)?;
         entry.secret.matches(presented).then(|| Ticket {
             room: room.to_owned(),
             generation: entry.generation,
         })
     }
 
-    fn with_room<T>(&self, ticket: &Ticket, f: impl FnOnce(&Room) -> T) -> Option<T> {
-        let rooms = self.rooms.read();
-        let entry = rooms.get(&ticket.room)?;
-        (entry.generation == ticket.generation).then(|| f(entry))
+    /// Whether `ticket` still opens its room (not rotated, removed or shut
+    /// down). A live reader checks this before every delivery, because a
+    /// revoked receiver still holds messages queued before the revocation.
+    pub fn is_current(&self, ticket: &Ticket) -> bool {
+        self.inner.read().current(ticket).is_some()
     }
 
     /// Append a message and wake live readers. `None` when the ticket was
     /// revoked by a reload.
     pub fn post(&self, ticket: &Ticket, post: Post) -> Option<Message> {
-        let mut rooms = self.rooms.write();
-        let entry = rooms.get_mut(&ticket.room)?;
-        if entry.generation != ticket.generation {
-            return None;
-        }
+        let mut inner = self.inner.write();
+        let entry = inner
+            .rooms
+            .get_mut(&ticket.room)
+            .filter(|room| room.generation == ticket.generation)?;
         let message = Arc::new(Message {
             id: entry.next_id,
             from: post.from,
@@ -242,19 +287,28 @@ impl ChatStore {
 
     /// Messages with `id > after`, oldest first, at most `limit`, and the
     /// room's latest id, read together. `None` when the ticket was revoked.
+    ///
+    /// An `after` beyond the room's latest id cannot come from this room's
+    /// log: the reader's watermark predates a restart whose clock started
+    /// ids lower (a clock stepped back). The page then starts from the
+    /// oldest message and says `reset`, so nothing is hidden.
     pub fn fetch(&self, ticket: &Ticket, after: u64, limit: usize) -> Option<Page> {
-        self.with_room(ticket, |entry| {
-            let start = entry.log.partition_point(|m| m.id <= after);
-            Page {
-                room: ticket.room.clone(),
-                messages: entry
-                    .log
-                    .range(start..)
-                    .take(limit)
-                    .map(|m| (**m).clone())
-                    .collect(),
-                latest: entry.next_id - 1,
-            }
+        let inner = self.inner.read();
+        let entry = inner.current(ticket)?;
+        let latest = entry.next_id - 1;
+        let reset = after > latest;
+        let after = if reset { 0 } else { after };
+        let start = entry.log.partition_point(|m| m.id <= after);
+        Some(Page {
+            room: ticket.room.clone(),
+            messages: entry
+                .log
+                .range(start..)
+                .take(limit)
+                .map(|m| (**m).clone())
+                .collect(),
+            latest,
+            reset,
         })
     }
 
@@ -263,19 +317,21 @@ impl ChatStore {
     /// [`Self::fetch`], and drop channel messages at or below the watermark.
     /// The receiver ends with `Closed` when the ticket is revoked.
     pub fn subscribe(&self, ticket: &Ticket) -> Option<broadcast::Receiver<Arc<Message>>> {
-        self.with_room(ticket, |entry| entry.live.subscribe())
+        let inner = self.inner.read();
+        Some(inner.current(ticket)?.live.subscribe())
     }
 
-    /// Close every live reader for shutdown.
+    /// Shut down: every room is dropped with its live senders, so each
+    /// receiver ends with `Closed` and every ticket stops working, including
+    /// one whose socket has not subscribed yet.
     pub fn close_all(&self) {
-        self.shutting_down.store(true, Ordering::Release);
-        for room in self.rooms.write().values_mut() {
-            room.close_live();
-        }
+        let mut inner = self.inner.write();
+        inner.closed = true;
+        inner.rooms.clear();
     }
 
     pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::Acquire)
+        self.inner.read().closed
     }
 }
 
@@ -439,6 +495,68 @@ mod tests {
         store.reconcile(&[room("room", "s")]);
         let t = open(&store, "room", "s").unwrap();
         assert!(store.fetch(&t, 0, 10).unwrap().messages.is_empty());
+    }
+
+    #[test]
+    fn a_ticket_from_before_removal_stays_dead_after_re_adding() {
+        for secret in ["same", "new"] {
+            let store = ChatStore::new(&[room("room", "same")]);
+            let old = open(&store, "room", "same").unwrap();
+            store.reconcile(&[]);
+            store.reconcile(&[room("room", secret)]);
+            assert!(!store.is_current(&old), "{secret}");
+            assert!(store.post(&old, post("alice", "x")).is_none(), "{secret}");
+            assert!(store.fetch(&old, 0, 10).is_none(), "{secret}");
+            assert!(store.subscribe(&old).is_none(), "{secret}");
+            // A rotation back to an earlier secret is a new generation too.
+            let fresh = open(&store, "room", secret).unwrap();
+            store.reconcile(&[room("room", "other")]);
+            store.reconcile(&[room("room", secret)]);
+            assert!(!store.is_current(&fresh), "{secret}");
+        }
+    }
+
+    #[test]
+    fn shutdown_kills_tickets_that_have_not_subscribed_yet() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let mut rx = store.subscribe(&t).unwrap();
+        store.close_all();
+        assert!(store.is_shutting_down());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+        assert!(store.subscribe(&t).is_none());
+        assert!(store.post(&t, post("alice", "x")).is_none());
+        assert!(store.fetch(&t, 0, 10).is_none());
+        assert!(open(&store, "room", "s").is_none());
+        // A reload racing shutdown does not bring rooms back.
+        store.reconcile(&[room("room", "s")]);
+        assert!(open(&store, "room", "s").is_none());
+    }
+
+    #[test]
+    fn a_watermark_beyond_the_room_restarts_from_the_oldest_message() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let a = store.post(&t, post("alice", "one")).unwrap();
+        // A watermark from a run whose clock was ahead of this one.
+        let page = store.fetch(&t, a.id + 1_000_000, 10).unwrap();
+        assert!(page.reset);
+        assert_eq!(page.messages, vec![a.clone()]);
+        // A normal watermark is not a reset, including one at the end.
+        let page = store.fetch(&t, a.id, 10).unwrap();
+        assert!(!page.reset && page.messages.is_empty());
+    }
+
+    #[test]
+    fn start_ids_are_exact_json_numbers() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let id = store.post(&t, post("alice", "x")).unwrap().id;
+        assert!(id < MAX_START_ID);
+        assert_eq!(id as f64 as u64, id);
     }
 
     #[test]

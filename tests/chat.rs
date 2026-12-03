@@ -521,3 +521,146 @@ async fn sends_on_both_paths_are_audited_without_bodies() {
     assert!(room.chars().count() <= 64, "{room}");
     assert!(!room.chars().any(char::is_control), "{room:?}");
 }
+
+/// Fill `room` with `count` posts of `size` bytes each; returns the ids.
+async fn fill(sb: &Sb, room: &str, secret: &str, count: usize, size: usize) -> Vec<u64> {
+    let body = "x".repeat(size);
+    let mut ids = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (status, posted) = sb
+            .send(room, secret, json!({ "from": "filler", "body": body }))
+            .await;
+        assert_eq!(status, 200);
+        ids.push(posted["id"].as_u64().unwrap());
+    }
+    ids
+}
+
+/// Read until the switchboard closes the socket; returns the bodies seen
+/// and the close code (`None` if the stream just ended).
+async fn read_to_close(socket: &mut Ws) -> (Vec<Value>, Option<u16>) {
+    let mut seen = Vec::new();
+    loop {
+        let frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("frame within 10s");
+        match frame {
+            Some(Ok(Message::Text(text))) => seen.push(serde_json::from_str(&text).unwrap()),
+            Some(Ok(Message::Close(frame))) => return (seen, frame.map(|f| u16::from(f.code))),
+            Some(Ok(_)) => continue,
+            Some(Err(_)) | None => return (seen, None),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_stalled_old_socket_gets_nothing_from_a_re_added_room() {
+    let sb = start().await;
+    // A backlog big enough that the switchboard blocks writing to a socket
+    // that does not read, with pages already fetched.
+    fill(&sb, "dev", ROOM2_SECRET, 1000, 60 * 1024).await;
+    let mut old = sb.attach("dev", ROOM2_SECRET, 0).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Remove the room, then add it back under a new secret, and post there.
+    sb.reload(&config_text(ROOM_SECRET, false));
+    let readded =
+        config_text(ROOM_SECRET, true).replace(&verifier(ROOM2_SECRET), &verifier(ROTATED_SECRET));
+    sb.reload(&readded);
+    let (status, _) = sb
+        .send(
+            "dev",
+            ROTATED_SECRET,
+            json!({ "from": "new", "body": "NEW-ROOM-ONLY" }),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let (seen, code) = read_to_close(&mut old).await;
+    assert!(
+        seen.iter().all(|m| m["body"] != "NEW-ROOM-ONLY"),
+        "old holder read the re-added room"
+    );
+    assert!(seen.len() < 1000, "delivery stopped at revocation");
+    assert_eq!(code, Some(4003));
+}
+
+#[tokio::test]
+async fn a_reader_that_falls_behind_gets_every_retained_message_in_order() {
+    let sb = start().await;
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    // More than the broadcast holds, posted while the reader does not read.
+    let ids = fill(&sb, "ops", ROOM_SECRET, 1300, 32 * 1024).await;
+    let mut got = Vec::new();
+    while got.last() != ids.last() {
+        let message = next_json(&mut ws).await;
+        got.push(message["id"].as_u64().unwrap());
+    }
+    assert!(got.windows(2).all(|w| w[0] < w[1]), "strictly increasing");
+    // Whatever was skipped fell off the back of the log, not the middle.
+    let kept = &ids[ids.len() - 1000..];
+    assert!(kept.iter().all(|id| got.contains(id)), "every retained id");
+}
+
+#[tokio::test]
+async fn oversized_posts_are_refused_on_both_paths() {
+    let sb = start().await;
+    // Valid fields padded past the post limit with an unknown field.
+    let padded = json!({ "from": "a", "body": "x", "pad": "p".repeat(600 * 1024) });
+    let (status, _) = sb.send("ops", ROOM_SECRET, padded.clone()).await;
+    assert_eq!(status, 413);
+    let mut ws = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    let _ = ws.send(Message::Text(padded.to_string().into())).await;
+    let (seen, _) = read_to_close(&mut ws).await;
+    assert!(seen.is_empty());
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_member_is_dropped_and_a_live_one_is_kept() {
+    let sb = start().await;
+    let mut silent = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    let mut live = sb.attach("ops", ROOM_SECRET, 0).await.unwrap();
+    // The live member keeps reading (which answers pings); the silent one
+    // reads nothing for 70 s.
+    let reader = tokio::spawn(async move {
+        let mut pings = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(70);
+        while let Ok(frame) = tokio::time::timeout_at(deadline, live.next()).await {
+            match frame {
+                Some(Ok(Message::Ping(_))) => pings += 1,
+                Some(Ok(_)) => {}
+                Some(Err(error)) => panic!("live member failed: {error}"),
+                None => panic!("live member was dropped"),
+            }
+        }
+        (pings, live)
+    });
+    tokio::time::sleep(Duration::from_secs(70)).await;
+    let (pings, mut live) = reader.await.unwrap();
+    assert!(pings >= 3, "pinged every 20 s, got {pings}");
+
+    let mut silent_pings = 0;
+    loop {
+        match silent.next().await {
+            Some(Ok(Message::Ping(_))) => silent_pings += 1,
+            Some(Ok(other)) => panic!("unexpected frame {other:?}"),
+            Some(Err(_)) | None => break,
+        }
+    }
+    assert!(silent_pings >= 1, "the silent member was pinged first");
+
+    // The live member is still attached and still gets posts.
+    let id = sb.post("alice", "still there").await;
+    loop {
+        match next_frame(&mut live).await {
+            Message::Text(text) => {
+                let message: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(message["id"], id);
+                break;
+            }
+            _ => continue,
+        }
+    }
+}

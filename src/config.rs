@@ -332,15 +332,6 @@ impl Auth {
         }
         found
     }
-
-    /// The chat room `name`, when `secret` is its shared secret. Unknown
-    /// room and wrong secret are the same `None`, so a caller cannot use
-    /// the answer to enumerate rooms.
-    pub fn chat_room_for(&self, name: &str, secret: &str) -> Option<&ChatRoom> {
-        let presented = Verifier::of_secret(secret);
-        let room = self.chat_rooms.iter().find(|r| r.name == name)?;
-        room.secret.matches(&presented).then_some(room)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -1249,10 +1240,11 @@ mod tests {
         ));
         let c = Config::parse(&text).unwrap();
         assert_eq!(c.auth.chat_rooms.len(), 1);
-        assert!(c.auth.chat_room_for("ops", "room-secret").is_some());
-        // Wrong secret and unknown room are the same answer.
-        assert!(c.auth.chat_room_for("ops", "nope").is_none());
-        assert!(c.auth.chat_room_for("other", "room-secret").is_none());
+        // The credential check itself lives in `ChatStore::open`.
+        assert_eq!(c.auth.chat_rooms[0].name, "ops");
+        assert!(c.auth.chat_rooms[0]
+            .secret
+            .matches(&Verifier::of_secret("room-secret")));
     }
 
     #[test]
