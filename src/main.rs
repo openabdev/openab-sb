@@ -90,11 +90,12 @@ fn main() -> Result<()> {
                 }
             }
             println!(
-                "ok: listen {}, {} computer(s), {} client(s), {} pty attach(es){}",
+                "ok: listen {}, {} computer(s), {} client(s), {} pty attach(es), {} chat room(s){}",
                 parsed.listen,
                 parsed.auth.computers.len(),
                 parsed.auth.clients.len(),
                 parsed.pty_attach.len(),
+                parsed.auth.chat_rooms.len(),
                 if problems > 0 {
                     format!(", {problems} warning(s)")
                 } else {
