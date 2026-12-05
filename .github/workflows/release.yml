@@ -99,10 +99,29 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           NOTE="Container image: ghcr.io/openabdev/openab-sb:${GITHUB_REF_NAME#v} is pushed after this release is created. A new GHCR package is private by default. Set it to Public once under Package settings before anonymous docker pull works. Stable tags also move :latest."
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "openab-sb ${GITHUB_REF_NAME#v}" --generate-notes --notes "$NOTE" \
-            dist/openab-sb-*.tar.gz dist/SHA256SUMS
+          # Three cases: no Release for the tag (create it), a Release with no
+          # assets (upload to it), a Release that already has assets (fail).
+          # Uploads never use --clobber.
+          if count=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" \
+                --jq '.assets | length' 2>"$RUNNER_TEMP/gh-err"); then
+            if [ "$count" -gt 0 ]; then
+              echo "::error::Release $GITHUB_REF_NAME already exists with $count asset(s). Refusing to overwrite; remove or fix the Release by hand, then re-run." >&2
+              exit 1
+            fi
+            echo "Release $GITHUB_REF_NAME exists with no assets; uploading tarballs and SHA256SUMS."
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              dist/openab-sb-*.tar.gz dist/SHA256SUMS
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/gh-err"; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "openab-sb ${GITHUB_REF_NAME#v}" --generate-notes --notes "$NOTE" \
+              dist/openab-sb-*.tar.gz dist/SHA256SUMS
+          else
+            cat "$RUNNER_TEMP/gh-err" >&2
+            echo "::error::Could not query Release $GITHUB_REF_NAME; not creating or uploading." >&2
+            exit 1
+          fi
 
   image:
     name: container image (ghcr.io)
