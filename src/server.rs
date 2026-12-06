@@ -528,8 +528,9 @@ struct FetchParams {
     after: Option<u64>,
     epoch: Option<u64>,
     limit: Option<usize>,
-    /// Seconds to wait for a message (issue #32). Clamped to `0..=30`.
-    wait: Option<i64>,
+    /// Seconds to wait for a message (issue #32). Clamped to `0..=30`; text
+    /// that is not a number counts as 0.
+    wait: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -598,7 +599,7 @@ async fn chat_fetch(
         .unwrap_or(chat::DEFAULT_FETCH_LIMIT)
         .clamp(1, chat::MAX_FETCH_LIMIT);
     let after = params.after.unwrap_or(0);
-    let wait = chat::clamp_wait(params.wait.unwrap_or(0));
+    let wait = chat::parse_wait(params.wait.as_deref());
     if wait.is_zero() {
         return match app.chat.fetch(&ticket, after, params.epoch, limit) {
             Some(page) => Json(page).into_response(),
@@ -638,6 +639,9 @@ async fn chat_fetch_wait(
     wait: Duration,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + wait;
+    // The epoch seen by the first read. A later read with another epoch means
+    // the room was re-created during the wait, even when the caller sent none.
+    let mut first_epoch = None;
     loop {
         let Some(current) = current_ticket(store, &ticket, token) else {
             return unauthorized();
@@ -648,9 +652,15 @@ async fn chat_fetch_wait(
         let Some(mut news) = store.follow(&ticket) else {
             continue;
         };
-        let Some(page) = store.fetch(&ticket, after, epoch, limit) else {
+        let Some(mut page) = store.fetch(&ticket, after, epoch, limit) else {
             continue;
         };
+        // A caller epoch that differs, or an epoch that changed since the first
+        // read, is a reset. `fetch` alone only reports one when `after > 0`.
+        let moved = epoch.is_some_and(|sent| sent != page.epoch)
+            || first_epoch.is_some_and(|first| first != page.epoch);
+        first_epoch.get_or_insert(page.epoch);
+        page.reset |= moved;
         if !page.messages.is_empty() || page.reset || tokio::time::Instant::now() >= deadline {
             return Json(page).into_response();
         }

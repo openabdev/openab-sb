@@ -241,11 +241,14 @@ pub struct RoomMeta {
     pub count: usize,
 }
 
-/// Clamp a caller's `wait` (seconds) into `0..=MAX_FETCH_WAIT_SECS`. Like
-/// `limit`, an out-of-range value is clamped, not rejected.
-pub fn clamp_wait(seconds: i64) -> Duration {
-    let capped = seconds.clamp(0, MAX_FETCH_WAIT_SECS as i64);
-    Duration::from_secs(capped.unsigned_abs())
+/// The `wait` query value (seconds) as a wait. Like `limit`, an invalid value
+/// is not rejected: text that is not a number means 0, and a number is clamped
+/// into `0..=MAX_FETCH_WAIT_SECS`. Fractions are truncated.
+pub fn parse_wait(raw: Option<&str>) -> Duration {
+    let seconds = raw
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .map_or(0, |value| value as i64);
+    Duration::from_secs(seconds.clamp(0, MAX_FETCH_WAIT_SECS as i64) as u64)
 }
 
 /// Every configured room's log and credential.
@@ -574,11 +577,19 @@ mod tests {
 
     #[test]
     fn wait_is_clamped_to_the_cap() {
-        assert_eq!(clamp_wait(0), Duration::ZERO);
-        assert_eq!(clamp_wait(-5), Duration::ZERO);
-        assert_eq!(clamp_wait(30), Duration::from_secs(30));
-        assert_eq!(clamp_wait(31), Duration::from_secs(30));
-        assert_eq!(clamp_wait(i64::MAX), Duration::from_secs(30));
+        assert_eq!(parse_wait(None), Duration::ZERO);
+        assert_eq!(parse_wait(Some("0")), Duration::ZERO);
+        assert_eq!(parse_wait(Some("-5")), Duration::ZERO);
+        assert_eq!(parse_wait(Some("30")), Duration::from_secs(30));
+        assert_eq!(parse_wait(Some("31")), Duration::from_secs(30));
+        assert_eq!(
+            parse_wait(Some("99999999999999999999")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(parse_wait(Some("1e9")), Duration::from_secs(30));
+        assert_eq!(parse_wait(Some("1.5")), Duration::from_secs(1));
+        assert_eq!(parse_wait(Some("abc")), Duration::ZERO);
+        assert_eq!(parse_wait(Some("NaN")), Duration::ZERO);
     }
 
     #[test]

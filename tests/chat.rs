@@ -985,13 +985,14 @@ const PROMPT: Duration = Duration::from_secs(1);
 #[tokio::test]
 async fn wait_with_nothing_pending_returns_empty_after_the_wait() {
     // AC1 of #32: blocks for the wait, then 200 with no messages and the
-    // room's current latest and epoch.
+    // room's current latest and epoch. Asked for 600 s, so this also runs the
+    // AC4 clamp through the handler: the answer comes at the 30 s cap.
     let sb = start().await;
     let id = sb.post("alice", "one").await;
     let (_, before) = sb.fetch("ops", ROOM_SECRET, 0).await;
     let started = std::time::Instant::now();
     let (status, page) = sb
-        .fetch_page("ops", ROOM_SECRET, &format!("after={id}&wait=30"))
+        .fetch_page("ops", ROOM_SECRET, &format!("after={id}&wait=600"))
         .await;
     let waited = started.elapsed();
     assert_eq!(status, 200);
@@ -1003,6 +1004,21 @@ async fn wait_with_nothing_pending_returns_empty_after_the_wait() {
     assert_eq!(page["latest"], id);
     assert_eq!(page["epoch"], before["epoch"]);
     assert!(page.get("reset").is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_wait_is_read_at_once_as_zero() {
+    // AC4 of #32 for values that are not numbers: like `limit`, they are not
+    // rejected, and the fetch does not block.
+    let sb = start().await;
+    let id = sb.post("alice", "one").await;
+    let started = std::time::Instant::now();
+    let (status, page) = sb
+        .fetch_page("ops", ROOM_SECRET, &format!("after={id}&wait=abc"))
+        .await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < PROMPT, "blocked");
+    assert!(page["messages"].as_array().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1159,6 +1175,46 @@ async fn a_room_recreated_during_a_wait_answers_with_the_new_epoch() {
     assert_ne!(page["epoch"].as_u64(), Some(old_epoch));
     assert_eq!(page["latest"], 0);
     assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_room_recreated_while_empty_wakes_a_waiter_from_the_start() {
+    // AC6 of #32 on a room with no messages, from the start. The watermark is 0,
+    // so only the epoch change can end the wait. Run with and without `epoch`.
+    for with_epoch in [false, true] {
+        let sb = start().await;
+        let (_, before) = sb.fetch("dev", ROOM2_SECRET, 0).await;
+        let old_epoch = before["epoch"].as_u64().unwrap();
+        let query = if with_epoch {
+            format!("after=0&epoch={old_epoch}&wait=30")
+        } else {
+            "after=0&wait=30".to_owned()
+        };
+        let (http, addr) = (sb.http.clone(), sb.addr);
+        let waiter = tokio::spawn(async move {
+            let answer = get_json(
+                &http,
+                addr,
+                &format!("/room/dev/messages?{query}"),
+                ROOM2_SECRET,
+            )
+            .await;
+            (std::time::Instant::now(), answer)
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sb.reload(&config_text(ROOM_SECRET, false));
+        sb.reload(&config_text(ROOM_SECRET, true));
+        let reloaded = std::time::Instant::now();
+        let (done, (status, page)) = waiter.await.unwrap();
+        assert_eq!(status, 200, "with_epoch={with_epoch}");
+        assert!(
+            done.duration_since(reloaded) < PROMPT,
+            "hung, with_epoch={with_epoch}"
+        );
+        assert_eq!(page["reset"], true);
+        assert_ne!(page["epoch"].as_u64(), Some(old_epoch));
+        assert!(page["messages"].as_array().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1374,20 +1430,40 @@ async fn a_secret_in_the_query_string_is_not_accepted_on_room_routes() {
         format!("/room/ops?token={ROOM_SECRET}"),
         format!("/room/ops/messages?after=0&secret={ROOM_SECRET}"),
         format!("/room/ops/messages?after=0&access_token={ROOM_SECRET}"),
+        format!("/chat/ops/fetch?after=0&secret={ROOM_SECRET}"),
+        format!("/chat/ops/fetch?after=0&wait=1&secret={ROOM_SECRET}"),
     ];
     for path in &paths {
         let (status, body) = get_raw(&sb, path, None).await;
         assert_eq!(status, 401, "{path}");
         assert_eq!(body, b"unauthorized", "{path}");
     }
-    let refused = dial(
-        sb.addr,
-        &format!("/room/ops/attach?secret={ROOM_SECRET}"),
-        None,
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refused.0, 401);
+    for path in [
+        format!("/room/ops/attach?secret={ROOM_SECRET}"),
+        format!("/chat/ops/attach?secret={ROOM_SECRET}"),
+    ] {
+        let refused = dial(sb.addr, &path, None).await.unwrap_err();
+        assert_eq!(refused.0, 401, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_secret_in_the_query_string_is_refused_on_post_routes() {
+    // AC4 of #33 for the send routes: a secret in the query string is not a
+    // credential, and nothing is posted.
+    let sb = start().await;
+    let body = json!({ "from": "alice", "body": "private" });
+    for path in [
+        format!("/room/ops/messages?secret={ROOM_SECRET}"),
+        format!("/chat/ops/send?secret={ROOM_SECRET}"),
+        format!("/chat/ops/send?token={ROOM_SECRET}"),
+    ] {
+        let (status, answer) = post_raw(&sb, &path, None, body.clone()).await;
+        assert_eq!(status, 401, "{path}");
+        assert_eq!(answer, b"unauthorized", "{path}");
+    }
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    assert!(page["messages"].as_array().unwrap().is_empty());
 }
 
 #[test]
