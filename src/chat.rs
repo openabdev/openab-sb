@@ -124,6 +124,9 @@ pub struct Post {
 pub struct Ticket {
     room: String,
     generation: u64,
+    /// The room epoch when the ticket was opened. A waiter compares it with
+    /// its first read, so a re-creation between admission and that read is seen.
+    epoch: u64,
     /// Ends (the sender is dropped) when this generation is revoked: a
     /// rotation, a removal or shutdown. Lets a socket stop a blocked send.
     alive: watch::Receiver<()>,
@@ -132,6 +135,11 @@ pub struct Ticket {
 impl Ticket {
     pub fn room(&self) -> &str {
         &self.room
+    }
+
+    /// The room epoch this ticket was opened under (see [`Page::epoch`]).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Resolves once this ticket is revoked; pending forever otherwise.
@@ -361,6 +369,7 @@ impl ChatStore {
         entry.secret.matches(presented).then(|| Ticket {
             room: room.to_owned(),
             generation: entry.generation,
+            epoch: entry.epoch,
             alive: entry.alive.subscribe(),
         })
     }

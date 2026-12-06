@@ -545,7 +545,8 @@ value that is not a number counts as `0`, and `0` or no `wait` is the immediate 
 was. If messages are already pending, or the epoch shows a reset, the call returns at once.
 Otherwise it returns as soon as a message is posted, or at the deadline with `200`, the usual
 page shape and no messages, so a timeout is not an error. A `401` comes back at once, without
-waiting. A room removed during the wait ends it with `401`; a room re-added under the same
+waiting. A room removed during the wait ends it with `401`, and the reset shows on the first fetch
+after the room returns; a room re-added under the same
 secret answers with its new epoch and `"reset": true`. The same reset answer comes at once
 when a room is re-created during a wait, whether or not you sent `epoch`. Put a `wait` below
 any proxy's idle timeout between you and the switchboard (for example 25 s rather than 30 s);

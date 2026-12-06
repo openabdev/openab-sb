@@ -641,9 +641,11 @@ async fn chat_fetch_wait(
     wait: Duration,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + wait;
-    // The epoch seen by the first read. A later read with another epoch means
-    // the room was re-created during the wait, even when the caller sent none.
-    let mut first_epoch = None;
+    // The epoch the caller was admitted under. The first read is compared
+    // with it, so a room re-created between admission and that read is a
+    // reset too, even when the caller sent no `epoch`. Later reads are
+    // compared with the first one.
+    let mut first_epoch = Some(ticket.epoch());
     loop {
         let Some(current) = current_ticket(store, &ticket, token) else {
             return unauthorized();
@@ -1042,6 +1044,43 @@ mod tests {
         let store = ChatStore::new(&[room]);
         let ticket = store.open(name, &Verifier::of_secret(secret)).unwrap();
         (store, ticket)
+    }
+
+    #[tokio::test]
+    async fn a_room_recreated_before_the_first_read_is_a_reset() {
+        // The caller is admitted under the old room. The room is removed and
+        // re-added under the same secret before the wait's first read, and the
+        // caller sends no epoch with an `after=0` watermark. Without the
+        // admission epoch the wait would see no change and run to its deadline.
+        let (store, ticket) = store_and_ticket("dev", "room-secret");
+        let room = crate::config::ChatRoom {
+            name: "dev".to_owned(),
+            secret: Verifier::of_secret("room-secret"),
+        };
+        let old_epoch = ticket.epoch();
+        store.reconcile(&[]);
+        store.reconcile(std::slice::from_ref(&room));
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            chat_fetch_wait(
+                &store,
+                ticket,
+                "room-secret",
+                0,
+                None,
+                10,
+                Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("the wait ran to its deadline instead of returning the reset");
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["reset"], true);
+        assert_ne!(page["epoch"].as_u64(), Some(old_epoch));
+        assert!(page["messages"].as_array().unwrap().is_empty());
     }
 
     #[test]

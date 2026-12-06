@@ -1331,27 +1331,41 @@ async fn room_routes_answer_byte_for_byte_like_chat_routes() {
 
 #[tokio::test]
 async fn room_messages_wait_like_chat_fetch() {
-    // AC2 of #33, the `wait` part: the room alias wakes on a post made on the
-    // chat route, with the same prompt wake as #32 AC2.
+    // AC2 of #33, the `wait` part: a /room waiter and a /chat waiter, woken by
+    // the same post, get the same bytes, and both wake with the same prompt
+    // wake as #32 AC2.
     let sb = start().await;
     let after = sb.post("alice", "first").await;
-    let (http, addr) = (sb.http.clone(), sb.addr);
-    let waiter = tokio::spawn(async move {
-        let answer = get_json(
-            &http,
-            addr,
-            &format!("/room/ops/messages?after={after}&wait=30"),
-            ROOM_SECRET,
-        )
-        .await;
-        (std::time::Instant::now(), answer)
-    });
+    let mut waiters = Vec::new();
+    for path in [
+        format!("/room/ops/messages?after={after}&wait=30"),
+        format!("/chat/ops/fetch?after={after}&wait=30"),
+    ] {
+        let (http, addr) = (sb.http.clone(), sb.addr);
+        waiters.push(tokio::spawn(async move {
+            let response = http
+                .get(format!("http://{addr}{path}"))
+                .bearer_auth(ROOM_SECRET)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let body = response.bytes().await.unwrap().to_vec();
+            (std::time::Instant::now(), status, body)
+        }));
+    }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let posted = sb.post("bob", "second").await;
     let sent = std::time::Instant::now();
-    let (done, (status, page)) = waiter.await.unwrap();
-    assert_eq!(status, 200);
-    assert!(done.duration_since(sent) < PROMPT, "woke late");
+    let mut bodies = Vec::new();
+    for waiter in waiters {
+        let (done, status, body) = waiter.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(done.duration_since(sent) < PROMPT, "woke late");
+        bodies.push(body);
+    }
+    assert_eq!(bodies[0], bodies[1], "room and chat waiters differ");
+    let page: Value = serde_json::from_slice(&bodies[0]).unwrap();
     assert_eq!(page["messages"][0]["id"], posted);
 }
 
