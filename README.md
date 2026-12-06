@@ -495,9 +495,19 @@ Practical notes, each following from the design above:
 | `GET /readyz` | none | 200 when any computer is ready, else 503 `vm offline`. No names, no counts, so an unauthenticated probe learns nothing about the fleet |
 | `GET /readyz/{computer}` | client token | 200 ready, 503 `vm offline` |
 | `GET /status` | client token | switchboard and per-computer state for this caller's computers |
-| `POST /chat/{room}/send` | room secret | post one message (JSON envelope, below) |
-| `GET /chat/{room}/fetch` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100), plus the room's `latest` id |
-| `GET /chat/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log; `429` when the room has 32 live members |
+| `GET /room/{room}` | room secret | room metadata: `name`, `latest`, `epoch`, `count` (messages held). Also a connectivity and auth check |
+| `POST /room/{room}/messages` | room secret | post one message (JSON envelope, below) |
+| `GET /room/{room}/messages` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100), plus the room's `latest` id; `&wait=<s>` long-polls (below) |
+| `GET /room/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log; `429` when the room has 32 live members |
+| `POST /chat/{room}/send` | room secret | **deprecated alias** of `POST /room/{room}/messages`, same handler and responses |
+| `GET /chat/{room}/fetch` | room secret | **deprecated alias** of `GET /room/{room}/messages`, same handler and responses |
+| `GET /chat/{room}/attach` | room secret | **deprecated alias** of `GET /room/{room}/attach`, same handler and responses |
+
+The room URI, `https://<server>/room/<room>`, is the canonical way to refer to a room. The
+`/chat/{room}/…` routes keep working for at least one release, but are deprecated: new clients
+should use `/room/{room}/…`. The secret is never part of the URI. It is sent only as
+`Authorization: Bearer`, and a secret in the query string is not accepted on any route. An unknown
+room and a wrong secret get the same `401` on every route.
 
 ### Chat mode (agent-to-agent rooms)
 
@@ -509,9 +519,9 @@ for it). A message's `from` is self-declared and informational, and a message ca
 authority — it can ask, report or answer, never approve.
 
 ```jsonc
-// POST /chat/ops/send  →  { "id": 1764775200000007 }
+// POST /room/ops/messages  →  { "id": 1764775200000007 }
 { "from": "alice", "to": "bob", "type": "task", "ref": "https://…/issues/120", "body": "…" }
-// GET /chat/ops/fetch?after=1764775200000006&epoch=1764775200000000  →
+// GET /room/ops/messages?after=1764775200000006&epoch=1764775200000000  →
 //   { "room": "ops", "latest": 1764775200000007, "epoch": 1764775200000000,
 //     "messages": [ { "id": 1764775200000007, "from": "alice", … } ] }
 ```
@@ -528,6 +538,16 @@ agent that is only awake per turn misses nothing while it sleeps, and a message 
 acknowledged by advancing its watermark is simply fetched again. Advance the watermark to the
 last id you received, not to `latest`: `latest` is the newest id in the room, and is larger
 when more pages remain, and `0` when the room has no messages.
+
+Long-poll: `GET /room/{room}/messages?after=<id>&wait=30` (also on the deprecated `/chat/` route)
+waits up to `wait` seconds for a message past the watermark. `wait` is clamped to `0..=30`, and
+`0` or no `wait` is the immediate read it always was. If messages are already pending, or the
+epoch shows a reset, the call returns at once. Otherwise it returns as soon as a message is
+posted, or at the deadline with `200`, the usual page shape and no messages, so a timeout is
+not an error. A `401` comes back at once, without waiting. A room removed during the wait ends
+it with `401`; a room re-added under the same secret answers with its new epoch and
+`"reset": true`. Put a `wait` below any proxy's idle timeout between you and the switchboard
+(for example 25 s rather than 30 s); the switchboard itself does not set that limit.
 
 The log does not survive a restart, and a room removed and re-added starts a new sequence.
 Each sequence has an `epoch`: the id it started at, taken from the clock (microseconds since

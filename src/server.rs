@@ -5,6 +5,10 @@
 //!   POST /mcp/{computer}   MCP for one computer                            Bearer <client token>
 //!   GET  /computers        the computers this caller may use, and liveness  Bearer <client token>
 //!   GET  /vm/attach        southbound WebSocket, a computer dials in        Bearer <computer secret>
+//!   GET  /room/{room}           room metadata (issue #33)                   Bearer <room secret>
+//!   POST /room/{room}/messages  post a message (alias of /chat/{room}/send)   Bearer <room secret>
+//!   GET  /room/{room}/messages  messages after a watermark, `wait` long-poll  Bearer <room secret>
+//!   GET  /room/{room}/attach    live room WebSocket (alias of /chat/{room}/attach) Bearer <room secret>
 //!   POST /chat/{room}/send    post a message to a chat room (issue #26)      Bearer <room secret>
 //!   GET  /chat/{room}/fetch   messages after a watermark (`?after=<id>`)     Bearer <room secret>
 //!   GET  /chat/{room}/attach  live room WebSocket: backlog, then new posts   Bearer <room secret>
@@ -110,6 +114,17 @@ impl App {
             )
             .route("/chat/{room}/fetch", get(chat_fetch))
             .route("/chat/{room}/attach", get(chat_attach))
+            // The canonical room URI (issue #33). Same handlers as the
+            // `/chat/{room}/…` routes above; the secret is only ever a bearer
+            // header, never part of the URI.
+            .route("/room/{room}", get(room_info))
+            .route(
+                "/room/{room}/messages",
+                post(chat_send)
+                    .layer(DefaultBodyLimit::max(chat::MAX_POST_BYTES))
+                    .get(chat_fetch),
+            )
+            .route("/room/{room}/attach", get(chat_attach))
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(readyz))
             .route("/readyz/{computer}", get(readyz_for))
@@ -513,6 +528,8 @@ struct FetchParams {
     after: Option<u64>,
     epoch: Option<u64>,
     limit: Option<usize>,
+    /// Seconds to wait for a message (issue #32). Clamped to `0..=30`.
+    wait: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -550,6 +567,21 @@ async fn chat_send(
     Json(json!({ "id": message.id })).into_response()
 }
 
+async fn room_info(
+    State(app): State<App>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Path(room): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
+        return unauthorized();
+    };
+    match app.chat.meta(&ticket) {
+        Some(meta) => Json(meta).into_response(),
+        None => unauthorized(),
+    }
+}
+
 async fn chat_fetch(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
@@ -557,6 +589,7 @@ async fn chat_fetch(
     Query(params): Query<FetchParams>,
     headers: HeaderMap,
 ) -> Response {
+    // Auth first: a wrong secret answers now, never after a wait.
     let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
         return unauthorized();
     };
@@ -564,12 +597,69 @@ async fn chat_fetch(
         .limit
         .unwrap_or(chat::DEFAULT_FETCH_LIMIT)
         .clamp(1, chat::MAX_FETCH_LIMIT);
-    match app
-        .chat
-        .fetch(&ticket, params.after.unwrap_or(0), params.epoch, limit)
-    {
-        Some(page) => Json(page).into_response(),
-        None => unauthorized(),
+    let after = params.after.unwrap_or(0);
+    let wait = chat::clamp_wait(params.wait.unwrap_or(0));
+    if wait.is_zero() {
+        return match app.chat.fetch(&ticket, after, params.epoch, limit) {
+            Some(page) => Json(page).into_response(),
+            None => unauthorized(),
+        };
+    }
+    let Some(token) = authorization(&headers).map(str::to_owned) else {
+        return unauthorized();
+    };
+    chat_fetch_wait(&app.chat, ticket, &token, after, params.epoch, limit, wait).await
+}
+
+/// The ticket that is current for a waiter. A ticket revoked since it was
+/// opened is re-opened with the waiter's own secret: a room re-created under
+/// the same secret answers with its new state, and a secret that no longer
+/// opens any room is `None` (the same 401 as any other refusal).
+fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Option<chat::Ticket> {
+    if store.is_current(ticket) {
+        return Some(ticket.clone());
+    }
+    store.open(ticket.room(), &Verifier::of_secret(token))
+}
+
+/// A fetch that waits up to `wait` for a message past the watermark (issue
+/// #32). It returns at once when there is work: a message to deliver, or a
+/// reset (the watermark is from another sequence). Otherwise it waits for the
+/// next post, a revocation, or the deadline, and at the deadline answers 200
+/// with the room's current state and no messages. A reset during the wait
+/// ends it at once with the new state.
+async fn chat_fetch_wait(
+    store: &ChatStore,
+    mut ticket: chat::Ticket,
+    token: &str,
+    after: u64,
+    epoch: Option<u64>,
+    limit: usize,
+    wait: Duration,
+) -> Response {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let Some(current) = current_ticket(store, &ticket, token) else {
+            return unauthorized();
+        };
+        ticket = current;
+        // Subscribe before reading: a post that lands after the read below
+        // changes `news`, so the wait cannot miss it.
+        let Some(mut news) = store.follow(&ticket) else {
+            continue;
+        };
+        let Some(page) = store.fetch(&ticket, after, epoch, limit) else {
+            continue;
+        };
+        if !page.messages.is_empty() || page.reset || tokio::time::Instant::now() >= deadline {
+            return Json(page).into_response();
+        }
+        tokio::select! {
+            () = ticket.revoked() => {}
+            // An error means the room was removed; the next pass re-opens it or refuses.
+            _ = news.changed() => {}
+            () = tokio::time::sleep_until(deadline) => {}
+        }
     }
 }
 

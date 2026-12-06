@@ -37,6 +37,7 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
 /// Longest message body accepted, in bytes.
@@ -70,6 +71,8 @@ const LIVE_CHANNEL: usize = 64;
 /// Default and maximum page sizes for one fetch.
 pub const DEFAULT_FETCH_LIMIT: usize = 100;
 pub const MAX_FETCH_LIMIT: usize = 500;
+/// Longest a fetch may wait for a new message (`wait`, issue #32), in seconds.
+pub const MAX_FETCH_WAIT_SECS: u64 = 30;
 /// Highest first id a room may start from: leaves 2^32 posts of headroom
 /// below 2^53, so every id is exact as a JSON (double) number.
 const MAX_START_ID: u64 = (1 << 53) - (1 << 32);
@@ -194,6 +197,10 @@ struct Room {
     epoch: u64,
     next_id: u64,
     live: broadcast::Sender<Arc<Message>>,
+    /// Bumped on every post. A waiting fetch subscribes before it reads, so a
+    /// post that lands after its read is seen as a change. Unlike `live`, a
+    /// receiver here does not count toward [`MAX_ROOM_SOCKETS`].
+    posted: watch::Sender<()>,
     /// Dropped with the generation; every ticket of it watches this.
     alive: watch::Sender<()>,
 }
@@ -209,6 +216,7 @@ impl Room {
             epoch,
             next_id: epoch,
             live,
+            posted: watch::channel(()).0,
             alive: watch::channel(()).0,
         }
     }
@@ -220,6 +228,24 @@ impl Room {
         self.live = broadcast::channel(LIVE_CHANNEL).0;
         self.alive = watch::channel(()).0;
     }
+}
+
+/// The room's summary for `GET /room/{room}` (issue #33). `count` is the
+/// number of messages the log holds now, the same messages a fetch from the
+/// start would return up to its limit.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMeta {
+    pub name: String,
+    pub latest: u64,
+    pub epoch: u64,
+    pub count: usize,
+}
+
+/// Clamp a caller's `wait` (seconds) into `0..=MAX_FETCH_WAIT_SECS`. Like
+/// `limit`, an out-of-range value is clamped, not rejected.
+pub fn clamp_wait(seconds: i64) -> Duration {
+    let capped = seconds.clamp(0, MAX_FETCH_WAIT_SECS as i64);
+    Duration::from_secs(capped.unsigned_abs())
 }
 
 /// Every configured room's log and credential.
@@ -370,6 +396,7 @@ impl ChatStore {
                 entry.bytes -= old.content_bytes();
             }
         }
+        entry.posted.send_replace(());
         // No live readers is fine; the log is the delivery mechanism.
         let _ = entry.live.send(message.clone());
         Some((*message).clone())
@@ -406,6 +433,29 @@ impl ChatStore {
             epoch: entry.epoch,
             reset,
         })
+    }
+
+    /// The room's summary, read under the same lock as its log. `None` when
+    /// the ticket was revoked.
+    pub fn meta(&self, ticket: &Ticket) -> Option<RoomMeta> {
+        let inner = self.inner.read();
+        let entry = inner.current(ticket)?;
+        Some(RoomMeta {
+            name: ticket.room.clone(),
+            latest: entry.log.back().map_or(0, |m| m.id),
+            epoch: entry.epoch,
+            count: entry.log.len(),
+        })
+    }
+
+    /// A receiver that changes on every post to the room from now on. Take it
+    /// before reading the log: a post made after the read is then a change the
+    /// waiter sees. The receiver errors when the room is removed. `None` when
+    /// the ticket was revoked.
+    pub fn follow(&self, ticket: &Ticket) -> Option<watch::Receiver<()>> {
+        let inner = self.inner.read();
+        let entry = inner.current(ticket)?;
+        Some(entry.posted.subscribe())
     }
 
     /// Subscribe to messages posted from now on. The backlog is *not*
@@ -520,6 +570,30 @@ mod tests {
             .unwrap()
             .messages
             .is_empty());
+    }
+
+    #[test]
+    fn wait_is_clamped_to_the_cap() {
+        assert_eq!(clamp_wait(0), Duration::ZERO);
+        assert_eq!(clamp_wait(-5), Duration::ZERO);
+        assert_eq!(clamp_wait(30), Duration::from_secs(30));
+        assert_eq!(clamp_wait(31), Duration::from_secs(30));
+        assert_eq!(clamp_wait(i64::MAX), Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_post_changes_a_follower_taken_before_it() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let news = store.follow(&t).unwrap();
+        assert!(!news.has_changed().unwrap(), "nothing posted yet");
+        store.post(&t, post("alice", "one")).unwrap();
+        assert!(news.has_changed().unwrap(), "a post after follow is seen");
+        store.reconcile(&[]);
+        assert!(
+            news.has_changed().is_err(),
+            "a removed room ends the follower"
+        );
     }
 
     #[test]
