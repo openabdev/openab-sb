@@ -617,6 +617,8 @@ async fn chat_fetch(
 /// the same secret answers with its new state, and a secret that no longer
 /// opens any room is `None` (the same 401 as any other refusal).
 fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Option<chat::Ticket> {
+    // A refused waiter writes no `chat_auth_fail` line: the request already
+    // passed authentication, and the wait ends on the same 401 answer.
     if store.is_current(ticket) {
         return Some(ticket.clone());
     }

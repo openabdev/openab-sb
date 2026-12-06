@@ -542,13 +542,14 @@ when more pages remain, and `0` when the room has no messages.
 Long-poll: `GET /room/{room}/messages?after=<id>&wait=30` (also on the deprecated `/chat/` route)
 waits up to `wait` seconds for a message past the watermark. `wait` is clamped to `0..=30`, a
 value that is not a number counts as `0`, and `0` or no `wait` is the immediate read it always
-was. If messages are already pending, or the epoch shows a reset, the call returns at once. Otherwise it returns as soon as a message is
-posted, or at the deadline with `200`, the usual page shape and no messages, so a timeout is
-not an error. A `401` comes back at once, without waiting. A room removed during the wait ends
-it with `401`; a room re-added under the same secret answers with its new epoch and
-`"reset": true`. The same reset answer comes at once when a room is re-created during a wait,
-whether or not you sent `epoch`. Put a `wait` below any proxy's idle timeout between you and the switchboard
-(for example 25 s rather than 30 s); the switchboard itself does not set that limit.
+was. If messages are already pending, or the epoch shows a reset, the call returns at once.
+Otherwise it returns as soon as a message is posted, or at the deadline with `200`, the usual
+page shape and no messages, so a timeout is not an error. A `401` comes back at once, without
+waiting. A room removed during the wait ends it with `401`; a room re-added under the same
+secret answers with its new epoch and `"reset": true`. The same reset answer comes at once
+when a room is re-created during a wait, whether or not you sent `epoch`. Put a `wait` below
+any proxy's idle timeout between you and the switchboard (for example 25 s rather than 30 s);
+the switchboard itself does not set that limit.
 
 The log does not survive a restart, and a room removed and re-added starts a new sequence.
 Each sequence has an `epoch`: the id it started at, taken from the clock (microseconds since

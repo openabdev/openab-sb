@@ -1201,7 +1201,7 @@ async fn a_room_recreated_while_empty_wakes_a_waiter_from_the_start() {
             .await;
             (std::time::Instant::now(), answer)
         });
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
         sb.reload(&config_text(ROOM_SECRET, false));
         sb.reload(&config_text(ROOM_SECRET, true));
         let reloaded = std::time::Instant::now();
