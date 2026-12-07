@@ -1178,6 +1178,7 @@ async fn a_room_recreated_during_a_wait_answers_with_the_new_epoch() {
         (std::time::Instant::now(), answer)
     });
     until_parked(&sb, 1).await;
+    // The two back-to-back reloads are atomic for the waiter only because #[tokio::test] runs a current-thread runtime.
     sb.reload(&config_text(ROOM_SECRET, false));
     sb.reload(&config_text(ROOM_SECRET, true));
     let reloaded = std::time::Instant::now();
@@ -1215,6 +1216,7 @@ async fn a_room_recreated_while_empty_wakes_a_waiter_from_the_start() {
             (std::time::Instant::now(), answer)
         });
         until_parked(&sb, 1).await;
+        // The two back-to-back reloads are atomic for the waiter only because #[tokio::test] runs a current-thread runtime.
         sb.reload(&config_text(ROOM_SECRET, false));
         sb.reload(&config_text(ROOM_SECRET, true));
         let reloaded = std::time::Instant::now();
@@ -1232,7 +1234,7 @@ async fn a_room_recreated_while_empty_wakes_a_waiter_from_the_start() {
 
 #[tokio::test]
 async fn a_room_removed_during_a_wait_ends_it_with_401() {
-    // AC6 of #32, the removal half: the waiter ends at once and the answer is
+    // AC9 of #32, the removal half: the waiter ends at once and the answer is
     // the same 401 as an unknown room.
     let sb = start().await;
     let last = sb
