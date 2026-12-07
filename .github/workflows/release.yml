@@ -15,6 +15,8 @@ jobs:
     name: build (${{ matrix.asset }})
     strategy:
       fail-fast: false
+      # The matrix is the single source of asset names: the publish job
+      # expects exactly the tarballs it downloads, plus SHA256SUMS.
       matrix:
         include:
           - asset: linux-amd64
@@ -88,6 +90,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -98,11 +103,7 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          NOTE="Container image: ghcr.io/openabdev/openab-sb:${GITHUB_REF_NAME#v} is pushed after this release is created. A new GHCR package is private by default. Set it to Public once under Package settings before anonymous docker pull works. Stable tags also move :latest."
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --title "openab-sb ${GITHUB_REF_NAME#v}" --generate-notes --notes "$NOTE" \
-            dist/openab-sb-*.tar.gz dist/SHA256SUMS
+        run: bash .github/scripts/publish-release.sh
 
   image:
     name: container image (ghcr.io)
