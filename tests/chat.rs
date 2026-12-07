@@ -907,3 +907,694 @@ async fn a_full_room_refuses_another_live_member_with_429() {
     }
     assert!(joined.is_some(), "slot freed after a member left");
 }
+
+// ---- long-poll `wait` (issue #32) and the /room/{room} aliases (issue #33) ----
+
+/// GET `path` with an optional bearer secret; the status and the raw body.
+async fn get_raw(sb: &Sb, path: &str, secret: Option<&str>) -> (u16, Vec<u8>) {
+    let mut request = sb.http.get(format!("http://{}{path}", sb.addr));
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.bytes().await.unwrap().to_vec())
+}
+
+/// POST a JSON body to `path` with an optional bearer secret; status and raw body.
+async fn post_raw(sb: &Sb, path: &str, secret: Option<&str>, body: Value) -> (u16, Vec<u8>) {
+    let mut request = sb
+        .http
+        .post(format!("http://{}{path}", sb.addr))
+        .json(&body);
+    if let Some(secret) = secret {
+        request = request.bearer_auth(secret);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (status, response.bytes().await.unwrap().to_vec())
+}
+
+/// GET with a bearer secret, from a spawned task that owns its own client.
+async fn get_json(
+    http: &reqwest::Client,
+    addr: SocketAddr,
+    path: &str,
+    secret: &str,
+) -> (u16, Value) {
+    let response = http
+        .get(format!("http://{addr}{path}"))
+        .bearer_auth(secret)
+        .send()
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    (status, response.json().await.unwrap_or(Value::Null))
+}
+
+/// Dial a room WebSocket at `path`, with an optional bearer secret, and read
+/// its hello frame. A refused upgrade gives the status and body it carried.
+async fn dial(
+    addr: SocketAddr,
+    path: &str,
+    secret: Option<&str>,
+) -> Result<(Ws, Value), (u16, Vec<u8>)> {
+    let mut request = format!("ws://{addr}{path}").into_client_request().unwrap();
+    if let Some(secret) = secret {
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {secret}")).unwrap(),
+        );
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((mut socket, _)) => {
+            let hello = next_json(&mut socket).await;
+            Ok((socket, hello))
+        }
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => Err((
+            response.status().as_u16(),
+            response.body().clone().unwrap_or_default(),
+        )),
+        Err(error) => panic!("dial failed: {error}"),
+    }
+}
+
+/// Wait budget a test allows for an answer that must not block.
+const PROMPT: Duration = Duration::from_secs(1);
+
+/// Wait until `count` fetch waits are parked in their wait. A test posts or
+/// reloads only after this, so the waiter is blocked on the trigger and not
+/// still admitting; the outer timeout catches a waiter that never parks.
+async fn until_parked(sb: &Sb, count: usize) {
+    tokio::time::timeout(PROMPT * 5, async {
+        while sb.app.parked_waiters() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} waiter(s) never parked"));
+}
+
+#[tokio::test]
+async fn wait_with_nothing_pending_returns_empty_after_the_wait() {
+    // AC1 of #32: blocks for the wait, then 200 with no messages and the
+    // room's current latest and epoch. Asked for 600 s, so this also runs the
+    // AC4 clamp through the handler: the answer comes at the 30 s cap.
+    let sb = start().await;
+    let id = sb.post("alice", "one").await;
+    let (_, before) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    let started = std::time::Instant::now();
+    let (status, page) = sb
+        .fetch_page("ops", ROOM_SECRET, &format!("after={id}&wait=600"))
+        .await;
+    let waited = started.elapsed();
+    assert_eq!(status, 200);
+    assert!(
+        waited >= Duration::from_secs(29) && waited < Duration::from_secs(35),
+        "waited {waited:?}"
+    );
+    assert!(page["messages"].as_array().unwrap().is_empty());
+    assert_eq!(page["latest"], id);
+    assert_eq!(page["epoch"], before["epoch"]);
+    assert!(page.get("reset").is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_wait_is_read_at_once_as_zero() {
+    // AC4 of #32 for values that are not numbers: like `limit`, they are not
+    // rejected, and the fetch does not block.
+    let sb = start().await;
+    let id = sb.post("alice", "one").await;
+    let started = std::time::Instant::now();
+    let (status, page) = sb
+        .fetch_page("ops", ROOM_SECRET, &format!("after={id}&wait=abc"))
+        .await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < PROMPT, "blocked");
+    assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_post_wakes_a_waiting_fetch_promptly_with_the_message() {
+    // AC2 of #32.
+    let sb = start().await;
+    let after = sb.post("alice", "first").await;
+    let (http, addr) = (sb.http.clone(), sb.addr);
+    let waiter = tokio::spawn(async move {
+        let answer = get_json(
+            &http,
+            addr,
+            &format!("/chat/ops/fetch?after={after}&wait=30"),
+            ROOM_SECRET,
+        )
+        .await;
+        (std::time::Instant::now(), answer)
+    });
+    until_parked(&sb, 1).await;
+    let posted = sb.post("bob", "second").await;
+    let sent = std::time::Instant::now();
+    let (done, (status, page)) = waiter.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(done.duration_since(sent) < PROMPT, "woke late");
+    let messages = page["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["id"], posted);
+    assert_eq!(messages[0]["body"], "second");
+    assert_eq!(page["latest"], posted);
+}
+
+#[tokio::test]
+async fn fetch_without_wait_is_byte_identical_to_wait_zero() {
+    // AC3 of #32: without `wait` the answer is the same bytes as before, and
+    // it does not block.
+    let sb = start().await;
+    sb.post("alice", "one").await;
+    sb.post("alice", "two").await;
+    let (plain_status, plain) = get_raw(&sb, "/chat/ops/fetch?after=0", Some(ROOM_SECRET)).await;
+    let (zero_status, zero) =
+        get_raw(&sb, "/chat/ops/fetch?after=0&wait=0", Some(ROOM_SECRET)).await;
+    assert_eq!((plain_status, zero_status), (200, 200));
+    assert_eq!(plain, zero);
+    let started = std::time::Instant::now();
+    let (status, empty) = get_raw(&sb, "/chat/dev/fetch?after=0", Some(ROOM2_SECRET)).await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < PROMPT);
+    let empty: Value = serde_json::from_slice(&empty).unwrap();
+    assert!(empty["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn wait_zero_never_blocks() {
+    // AC4 of #32, the `wait=0` half. A negative wait clamps to 0.
+    let sb = start().await;
+    for query in ["after=0&wait=0", "after=0&wait=-5"] {
+        let started = std::time::Instant::now();
+        let (status, page) = sb.fetch_page("dev", ROOM2_SECRET, query).await;
+        assert_eq!(status, 200, "{query}");
+        assert!(started.elapsed() < PROMPT, "{query}");
+        assert!(page["messages"].as_array().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn two_concurrent_waiters_both_wake_on_one_post() {
+    // AC5 of #32.
+    let sb = start().await;
+    let after = sb.post("alice", "first").await;
+    let mut waiters = Vec::new();
+    for _ in 0..2 {
+        let (http, addr) = (sb.http.clone(), sb.addr);
+        waiters.push(tokio::spawn(async move {
+            let answer = get_json(
+                &http,
+                addr,
+                &format!("/chat/ops/fetch?after={after}&wait=30"),
+                ROOM_SECRET,
+            )
+            .await;
+            (std::time::Instant::now(), answer)
+        }));
+    }
+    until_parked(&sb, 2).await;
+    let posted = sb.post("bob", "second").await;
+    let sent = std::time::Instant::now();
+    for waiter in waiters {
+        let (done, (status, page)) = waiter.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(done.duration_since(sent) < PROMPT, "woke late");
+        assert_eq!(page["messages"][0]["id"], posted);
+    }
+}
+
+#[tokio::test]
+async fn a_stale_epoch_with_wait_returns_the_new_state_at_once() {
+    // AC6 of #32, the reset half: a watermark from another sequence is
+    // answered at once with the room's epoch, not after the wait.
+    let sb = start().await;
+    let first = sb.post("alice", "one").await;
+    let (_, now) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    let current = now["epoch"].as_u64().unwrap();
+    let started = std::time::Instant::now();
+    let (status, page) = sb
+        .fetch_page(
+            "ops",
+            ROOM_SECRET,
+            &format!("after={first}&epoch={}&wait=30", current + 1),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert!(started.elapsed() < PROMPT);
+    assert_eq!(page["reset"], true);
+    assert_eq!(page["epoch"], current);
+    assert_eq!(page["messages"][0]["id"], first);
+}
+
+#[tokio::test]
+async fn a_room_recreated_during_a_wait_answers_with_the_new_epoch() {
+    // AC6 of #32: the room is removed and re-added under the same secret while
+    // a fetch waits. The waiter answers at once with the new epoch and a reset.
+    let sb = start().await;
+    let last = sb
+        .send(
+            "dev",
+            ROOM2_SECRET,
+            json!({ "from": "alice", "body": "one" }),
+        )
+        .await
+        .1["id"]
+        .as_u64()
+        .unwrap();
+    let (_, before) = sb.fetch("dev", ROOM2_SECRET, 0).await;
+    let old_epoch = before["epoch"].as_u64().unwrap();
+    let (http, addr) = (sb.http.clone(), sb.addr);
+    let waiter = tokio::spawn(async move {
+        let answer = get_json(
+            &http,
+            addr,
+            &format!("/room/dev/messages?after={last}&epoch={old_epoch}&wait=30"),
+            ROOM2_SECRET,
+        )
+        .await;
+        (std::time::Instant::now(), answer)
+    });
+    until_parked(&sb, 1).await;
+    sb.reload(&config_text(ROOM_SECRET, false));
+    sb.reload(&config_text(ROOM_SECRET, true));
+    let reloaded = std::time::Instant::now();
+    let (done, (status, page)) = waiter.await.unwrap();
+    assert_eq!(status, 200);
+    assert!(done.duration_since(reloaded) < PROMPT, "hung");
+    assert_eq!(page["reset"], true);
+    assert_ne!(page["epoch"].as_u64(), Some(old_epoch));
+    assert_eq!(page["latest"], 0);
+    assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_room_recreated_while_empty_wakes_a_waiter_from_the_start() {
+    // AC6 of #32 on a room with no messages, from the start. The watermark is 0,
+    // so only the epoch change can end the wait. Run with and without `epoch`.
+    for with_epoch in [false, true] {
+        let sb = start().await;
+        let (_, before) = sb.fetch("dev", ROOM2_SECRET, 0).await;
+        let old_epoch = before["epoch"].as_u64().unwrap();
+        let query = if with_epoch {
+            format!("after=0&epoch={old_epoch}&wait=30")
+        } else {
+            "after=0&wait=30".to_owned()
+        };
+        let (http, addr) = (sb.http.clone(), sb.addr);
+        let waiter = tokio::spawn(async move {
+            let answer = get_json(
+                &http,
+                addr,
+                &format!("/room/dev/messages?{query}"),
+                ROOM2_SECRET,
+            )
+            .await;
+            (std::time::Instant::now(), answer)
+        });
+        until_parked(&sb, 1).await;
+        sb.reload(&config_text(ROOM_SECRET, false));
+        sb.reload(&config_text(ROOM_SECRET, true));
+        let reloaded = std::time::Instant::now();
+        let (done, (status, page)) = waiter.await.unwrap();
+        assert_eq!(status, 200, "with_epoch={with_epoch}");
+        assert!(
+            done.duration_since(reloaded) < PROMPT,
+            "hung, with_epoch={with_epoch}"
+        );
+        assert_eq!(page["reset"], true);
+        assert_ne!(page["epoch"].as_u64(), Some(old_epoch));
+        assert!(page["messages"].as_array().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_room_removed_during_a_wait_ends_it_with_401() {
+    // AC6 of #32, the removal half: the waiter ends at once and the answer is
+    // the same 401 as an unknown room.
+    let sb = start().await;
+    let last = sb
+        .send(
+            "dev",
+            ROOM2_SECRET,
+            json!({ "from": "alice", "body": "one" }),
+        )
+        .await
+        .1["id"]
+        .as_u64()
+        .unwrap();
+    let (http, addr) = (sb.http.clone(), sb.addr);
+    let waiter = tokio::spawn(async move {
+        let response = http
+            .get(format!("http://{addr}/chat/dev/fetch?after={last}&wait=30"))
+            .bearer_auth(ROOM2_SECRET)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (
+            std::time::Instant::now(),
+            status,
+            response.text().await.unwrap(),
+        )
+    });
+    until_parked(&sb, 1).await;
+    sb.reload(&config_text(ROOM_SECRET, false));
+    let reloaded = std::time::Instant::now();
+    let (done, status, body) = waiter.await.unwrap();
+    assert_eq!(status, 401);
+    assert_eq!(body, "unauthorized");
+    assert!(done.duration_since(reloaded) < PROMPT, "hung");
+}
+
+#[tokio::test]
+async fn a_wrong_secret_with_wait_is_401_at_once() {
+    // AC7 of #32, on both the chat and the room route.
+    let sb = start().await;
+    let started = std::time::Instant::now();
+    let (status, _) = get_raw(&sb, "/chat/ops/fetch?after=0&wait=30", Some("wrong-secret")).await;
+    assert_eq!(status, 401);
+    let (status, _) = get_raw(
+        &sb,
+        "/room/ops/messages?after=0&wait=30",
+        Some("wrong-secret"),
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert!(started.elapsed() < PROMPT, "a refused caller waited");
+}
+
+/// Start a `wait` fetch on a spawned task. The task reports when the answer
+/// came, the status, and the raw body.
+fn spawn_wait(
+    sb: &Sb,
+    path: String,
+    secret: &'static str,
+) -> tokio::task::JoinHandle<(std::time::Instant, u16, String)> {
+    let (http, addr) = (sb.http.clone(), sb.addr);
+    tokio::spawn(async move {
+        let response = http
+            .get(format!("http://{addr}{path}"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        (std::time::Instant::now(), status, body)
+    })
+}
+
+#[tokio::test]
+async fn a_wait_at_the_receiver_cap_answers_at_once_without_429() {
+    // AC8 of #32: the room is at its receiver cap, so the wait cannot
+    // subscribe. It degrades to an immediate fetch with the usual shape.
+    let sb = start().await;
+    let after = sb.post("alice", "one").await;
+    let mut members = Vec::new();
+    for _ in 0..32 {
+        members.push(sb.attach("ops", ROOM_SECRET, 0).await.unwrap());
+    }
+    let started = std::time::Instant::now();
+    let (status, page) = sb
+        .fetch_page("ops", ROOM_SECRET, &format!("after={after}&wait=30"))
+        .await;
+    assert_eq!(status, 200, "a capped wait is not a 429");
+    assert!(started.elapsed() < PROMPT, "a capped wait blocked");
+    assert!(page["messages"].as_array().unwrap().is_empty());
+    assert_eq!(page["latest"], after);
+    assert!(page["epoch"].is_u64());
+    assert!(page.get("reset").is_none());
+}
+
+#[tokio::test]
+async fn rotating_the_secret_during_a_wait_ends_it_with_401() {
+    // AC9 of #32, rotation: the waiter ends at once with the same 401 a stale
+    // secret gets.
+    let sb = start().await;
+    let after = sb.post("alice", "one").await;
+    let waiter = spawn_wait(
+        &sb,
+        format!("/chat/ops/fetch?after={after}&wait=30"),
+        ROOM_SECRET,
+    );
+    until_parked(&sb, 1).await;
+    sb.reload(&config_text(ROTATED_SECRET, true));
+    let rotated = std::time::Instant::now();
+    let (done, status, body) = waiter.await.unwrap();
+    assert_eq!(status, 401);
+    assert_eq!(body, "unauthorized");
+    assert!(done.duration_since(rotated) < PROMPT, "hung");
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_waiting_fetch_promptly() {
+    // AC9 of #32, shutdown: the wait ends at once and does not run to its
+    // 30 s deadline. The answer is the same 401 as any refused caller.
+    let sb = start().await;
+    let after = sb.post("alice", "one").await;
+    let waiter = spawn_wait(
+        &sb,
+        format!("/room/ops/messages?after={after}&wait=30"),
+        ROOM_SECRET,
+    );
+    until_parked(&sb, 1).await;
+    sb.app.shut_down();
+    let shut = std::time::Instant::now();
+    let (done, status, body) = waiter.await.unwrap();
+    assert_eq!(status, 401);
+    assert_eq!(body, "unauthorized");
+    assert!(done.duration_since(shut) < PROMPT, "hung");
+}
+
+#[tokio::test]
+async fn room_metadata_matches_the_fetch_state() {
+    // AC1 of #33.
+    let sb = start().await;
+    sb.post("alice", "one").await;
+    let second = sb.post("bob", "two").await;
+    let (status, meta) = get_json(&sb.http, sb.addr, "/room/ops", ROOM_SECRET).await;
+    assert_eq!(status, 200);
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    assert_eq!(meta["name"], "ops");
+    assert_eq!(meta["latest"], second);
+    assert_eq!(meta["latest"], page["latest"]);
+    assert_eq!(meta["epoch"], page["epoch"]);
+    assert_eq!(meta["count"], page["messages"].as_array().unwrap().len());
+    assert_eq!(meta["count"], 2);
+    let (_, empty) = get_json(&sb.http, sb.addr, "/room/dev", ROOM2_SECRET).await;
+    assert_eq!(empty["count"], 0);
+    assert_eq!(empty["latest"], 0);
+}
+
+#[tokio::test]
+async fn room_routes_answer_byte_for_byte_like_chat_routes() {
+    // AC2 of #33: the same bytes for the same inputs, on post and on fetch.
+    let sb = start().await;
+    let invalid = json!({ "from": "", "body": "x" });
+    let chat_bad = post_raw(&sb, "/chat/ops/send", Some(ROOM_SECRET), invalid.clone()).await;
+    let room_bad = post_raw(&sb, "/room/ops/messages", Some(ROOM_SECRET), invalid).await;
+    assert_eq!(chat_bad.0, 400);
+    assert_eq!(chat_bad, room_bad);
+
+    let (status, posted) = post_raw(
+        &sb,
+        "/room/ops/messages",
+        Some(ROOM_SECRET),
+        json!({ "from": "alice", "body": "hello" }),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let posted: Value = serde_json::from_slice(&posted).unwrap();
+    assert_eq!(posted.as_object().unwrap().len(), 1, "{posted}");
+    assert!(posted["id"].is_u64());
+
+    for query in ["after=0", "after=0&limit=1", "after=0&wait=0"] {
+        let (chat_status, chat) =
+            get_raw(&sb, &format!("/chat/ops/fetch?{query}"), Some(ROOM_SECRET)).await;
+        let (room_status, room) = get_raw(
+            &sb,
+            &format!("/room/ops/messages?{query}"),
+            Some(ROOM_SECRET),
+        )
+        .await;
+        assert_eq!((chat_status, room_status), (200, 200), "{query}");
+        assert_eq!(chat, room, "{query}");
+    }
+}
+
+#[tokio::test]
+async fn room_messages_wait_like_chat_fetch() {
+    // AC2 of #33, the `wait` part: a /room waiter and a /chat waiter, woken by
+    // the same post, get the same bytes, and both wake with the same prompt
+    // wake as #32 AC2.
+    let sb = start().await;
+    let after = sb.post("alice", "first").await;
+    let mut waiters = Vec::new();
+    for path in [
+        format!("/room/ops/messages?after={after}&wait=30"),
+        format!("/chat/ops/fetch?after={after}&wait=30"),
+    ] {
+        let (http, addr) = (sb.http.clone(), sb.addr);
+        waiters.push(tokio::spawn(async move {
+            let response = http
+                .get(format!("http://{addr}{path}"))
+                .bearer_auth(ROOM_SECRET)
+                .send()
+                .await
+                .unwrap();
+            let status = response.status().as_u16();
+            let body = response.bytes().await.unwrap().to_vec();
+            (std::time::Instant::now(), status, body)
+        }));
+    }
+    until_parked(&sb, 2).await;
+    let posted = sb.post("bob", "second").await;
+    let sent = std::time::Instant::now();
+    let mut bodies = Vec::new();
+    for waiter in waiters {
+        let (done, status, body) = waiter.await.unwrap();
+        assert_eq!(status, 200);
+        assert!(done.duration_since(sent) < PROMPT, "woke late");
+        bodies.push(body);
+    }
+    assert_eq!(bodies[0], bodies[1], "room and chat waiters differ");
+    let page: Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(page["messages"][0]["id"], posted);
+}
+
+#[tokio::test]
+async fn room_attach_has_the_same_hello_backlog_and_live_push_as_chat_attach() {
+    // AC3 of #33.
+    let sb = start().await;
+    let first = sb.post("alice", "backlog").await;
+    let (mut via_room, room_hello) = dial(sb.addr, "/room/ops/attach?after=0", Some(ROOM_SECRET))
+        .await
+        .unwrap();
+    let (_via_chat, chat_hello) = dial(sb.addr, "/chat/ops/attach?after=0", Some(ROOM_SECRET))
+        .await
+        .unwrap();
+    assert_eq!(room_hello, chat_hello);
+    let backlog = next_json(&mut via_room).await;
+    assert_eq!(backlog["id"], first);
+    assert_eq!(backlog["body"], "backlog");
+
+    sb.send("ops", ROOM_SECRET, json!({ "from": "bob", "body": "live" }))
+        .await;
+    assert_eq!(next_json(&mut via_room).await["body"], "live");
+
+    ws_post(&mut via_room, "carol", "from the socket").await;
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, first).await;
+    let bodies: Vec<&str> = page["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(bodies, ["live", "from the socket"]);
+}
+
+#[tokio::test]
+async fn unknown_room_and_wrong_secret_are_the_same_401_on_room_routes() {
+    // AC4 of #33: every new route, including metadata and attach, answers an
+    // unknown room, a wrong secret and no credential with the same 401.
+    let sb = start().await;
+    let body = json!({ "from": "alice", "body": "x" });
+    let cases: [(&str, Option<&str>); 4] = [
+        ("ops", Some("wrong-secret")),
+        ("nope", Some(ROOM_SECRET)),
+        ("nope", Some("wrong-secret")),
+        ("ops", None),
+    ];
+    let mut answers = Vec::new();
+    for (room, secret) in cases {
+        let meta = get_raw(&sb, &format!("/room/{room}"), secret).await;
+        let post = post_raw(&sb, &format!("/room/{room}/messages"), secret, body.clone()).await;
+        let fetch = get_raw(
+            &sb,
+            &format!("/room/{room}/messages?after=0&wait=30"),
+            secret,
+        )
+        .await;
+        let attach = dial(sb.addr, &format!("/room/{room}/attach"), secret)
+            .await
+            .unwrap_err();
+        answers.push((meta, post, fetch, attach));
+    }
+    for answer in &answers {
+        assert_eq!(answer.0 .0, 401);
+        assert_eq!(answer.0 .1, b"unauthorized");
+    }
+    assert!(answers.iter().all(|answer| answer == &answers[0]));
+}
+
+#[tokio::test]
+async fn a_secret_in_the_query_string_is_not_accepted_on_room_routes() {
+    // AC4 of #33: the secret never travels in the URI.
+    let sb = start().await;
+    sb.post("alice", "private").await;
+    let paths = [
+        format!("/room/ops?secret={ROOM_SECRET}"),
+        format!("/room/ops?token={ROOM_SECRET}"),
+        format!("/room/ops/messages?after=0&secret={ROOM_SECRET}"),
+        format!("/room/ops/messages?after=0&access_token={ROOM_SECRET}"),
+        format!("/chat/ops/fetch?after=0&secret={ROOM_SECRET}"),
+        format!("/chat/ops/fetch?after=0&wait=1&secret={ROOM_SECRET}"),
+    ];
+    for path in &paths {
+        let (status, body) = get_raw(&sb, path, None).await;
+        assert_eq!(status, 401, "{path}");
+        assert_eq!(body, b"unauthorized", "{path}");
+    }
+    for path in [
+        format!("/room/ops/attach?secret={ROOM_SECRET}"),
+        format!("/chat/ops/attach?secret={ROOM_SECRET}"),
+    ] {
+        let refused = dial(sb.addr, &path, None).await.unwrap_err();
+        assert_eq!(refused.0, 401, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_secret_in_the_query_string_is_refused_on_post_routes() {
+    // AC4 of #33 for the send routes: a secret in the query string is not a
+    // credential, and nothing is posted.
+    let sb = start().await;
+    let body = json!({ "from": "alice", "body": "private" });
+    for path in [
+        format!("/room/ops/messages?secret={ROOM_SECRET}"),
+        format!("/chat/ops/send?secret={ROOM_SECRET}"),
+        format!("/chat/ops/send?token={ROOM_SECRET}"),
+    ] {
+        let (status, answer) = post_raw(&sb, &path, None, body.clone()).await;
+        assert_eq!(status, 401, "{path}");
+        assert_eq!(answer, b"unauthorized", "{path}");
+    }
+    let (_, page) = sb.fetch("ops", ROOM_SECRET, 0).await;
+    assert!(page["messages"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn the_docs_name_the_room_uri_and_deprecate_the_chat_routes() {
+    // AC6 of #33: the README names the room URI as canonical and marks the
+    // verb-shaped routes deprecated.
+    let readme = include_str!("../README.md");
+    assert!(
+        readme.contains("canonical"),
+        "room URI is not named canonical"
+    );
+    assert!(
+        readme.contains("/room/{room}"),
+        "room routes are not documented"
+    );
+    assert!(
+        readme.contains("deprecated"),
+        "chat routes are not marked deprecated"
+    );
+    assert!(
+        readme.contains("wait="),
+        "the wait parameter is not documented"
+    );
+}

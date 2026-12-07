@@ -36,7 +36,9 @@ use crate::config::ChatRoom;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{broadcast, watch};
 
 /// Longest message body accepted, in bytes.
@@ -70,6 +72,8 @@ const LIVE_CHANNEL: usize = 64;
 /// Default and maximum page sizes for one fetch.
 pub const DEFAULT_FETCH_LIMIT: usize = 100;
 pub const MAX_FETCH_LIMIT: usize = 500;
+/// Longest a fetch may wait for a new message (`wait`, issue #32), in seconds.
+pub const MAX_FETCH_WAIT_SECS: u64 = 30;
 /// Highest first id a room may start from: leaves 2^32 posts of headroom
 /// below 2^53, so every id is exact as a JSON (double) number.
 const MAX_START_ID: u64 = (1 << 53) - (1 << 32);
@@ -121,6 +125,9 @@ pub struct Post {
 pub struct Ticket {
     room: String,
     generation: u64,
+    /// The room epoch when the ticket was opened. A waiter compares it with
+    /// its first read, so a re-creation between admission and that read is seen.
+    epoch: u64,
     /// Ends (the sender is dropped) when this generation is revoked: a
     /// rotation, a removal or shutdown. Lets a socket stop a blocked send.
     alive: watch::Receiver<()>,
@@ -129,6 +136,11 @@ pub struct Ticket {
 impl Ticket {
     pub fn room(&self) -> &str {
         &self.room
+    }
+
+    /// The room epoch this ticket was opened under (see [`Page::epoch`]).
+    pub fn epoch(&self) -> u64 {
+        self.epoch
     }
 
     /// Resolves once this ticket is revoked; pending forever otherwise.
@@ -178,8 +190,9 @@ pub struct Page {
     /// The watermark asked for belongs to another sequence (its `epoch`
     /// differs, or `after` is beyond `latest`), so this page starts from the
     /// oldest message instead. Replace the stored watermark; do not keep the
-    /// larger of the two. Never set for `after = 0`, which already reads from
-    /// the start.
+    /// larger of the two. A plain fetch never sets it for `after = 0`, which
+    /// already reads from the start. A waiting fetch (`wait`, issue #32) does
+    /// set it at `after = 0` when the room's epoch changed during the wait.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
 }
@@ -222,10 +235,42 @@ impl Room {
     }
 }
 
+/// The room's summary for `GET /room/{room}` (issue #33). `count` is the
+/// number of messages the log holds now, the same messages a fetch from the
+/// start would return up to its limit.
+#[derive(Debug, Clone, Serialize)]
+pub struct RoomMeta {
+    pub name: String,
+    pub latest: u64,
+    pub epoch: u64,
+    pub count: usize,
+}
+
+/// The `wait` query value (seconds) as a wait. Like `limit`, an invalid value
+/// is not rejected: text that is not a number means 0, and a number is clamped
+/// into `0..=MAX_FETCH_WAIT_SECS`. Fractions are truncated.
+pub fn parse_wait(raw: Option<&str>) -> Duration {
+    let seconds = raw
+        .and_then(|text| text.trim().parse::<f64>().ok())
+        .map_or(0, |value| value as i64);
+    Duration::from_secs(seconds.clamp(0, MAX_FETCH_WAIT_SECS as i64) as u64)
+}
+
 /// Every configured room's log and credential.
 #[derive(Clone, Default)]
 pub struct ChatStore {
     inner: Arc<RwLock<Inner>>,
+    /// Fetch waits currently parked (see [`Self::park`]).
+    parked: Arc<AtomicUsize>,
+}
+
+/// Marks one fetch wait as parked. Dropping it ends the mark.
+pub struct Parked(Arc<AtomicUsize>);
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -332,6 +377,7 @@ impl ChatStore {
         entry.secret.matches(presented).then(|| Ticket {
             room: room.to_owned(),
             generation: entry.generation,
+            epoch: entry.epoch,
             alive: entry.alive.subscribe(),
         })
     }
@@ -406,6 +452,31 @@ impl ChatStore {
             epoch: entry.epoch,
             reset,
         })
+    }
+
+    /// The room's summary, read under the same lock as its log. `None` when
+    /// the ticket was revoked.
+    pub fn meta(&self, ticket: &Ticket) -> Option<RoomMeta> {
+        let inner = self.inner.read();
+        let entry = inner.current(ticket)?;
+        Some(RoomMeta {
+            name: ticket.room.clone(),
+            latest: entry.log.back().map_or(0, |m| m.id),
+            epoch: entry.epoch,
+            count: entry.log.len(),
+        })
+    }
+
+    /// Mark a fetch as parked in its wait. Tests use the count to post or
+    /// reload only once a waiter is blocked, not while it is still admitting.
+    pub fn park(&self) -> Parked {
+        self.parked.fetch_add(1, Ordering::SeqCst);
+        Parked(self.parked.clone())
+    }
+
+    /// How many fetch waits are parked now.
+    pub fn parked_waiters(&self) -> usize {
+        self.parked.load(Ordering::SeqCst)
     }
 
     /// Subscribe to messages posted from now on. The backlog is *not*
@@ -520,6 +591,23 @@ mod tests {
             .unwrap()
             .messages
             .is_empty());
+    }
+
+    #[test]
+    fn wait_is_clamped_to_the_cap() {
+        assert_eq!(parse_wait(None), Duration::ZERO);
+        assert_eq!(parse_wait(Some("0")), Duration::ZERO);
+        assert_eq!(parse_wait(Some("-5")), Duration::ZERO);
+        assert_eq!(parse_wait(Some("30")), Duration::from_secs(30));
+        assert_eq!(parse_wait(Some("31")), Duration::from_secs(30));
+        assert_eq!(
+            parse_wait(Some("99999999999999999999")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(parse_wait(Some("1e9")), Duration::from_secs(30));
+        assert_eq!(parse_wait(Some("1.5")), Duration::from_secs(1));
+        assert_eq!(parse_wait(Some("abc")), Duration::ZERO);
+        assert_eq!(parse_wait(Some("NaN")), Duration::ZERO);
     }
 
     #[test]
