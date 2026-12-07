@@ -38,9 +38,11 @@ if ! all=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>
   cat "$TMP/gh-err" >&2
   fail "Could not list Releases; not creating or uploading."
 fi
-# Tolerate any number of paginated arrays; garbage JSON makes jq fail the step.
-if ! rels=$(printf '%s' "$all" | jq -ce --arg t "$GITHUB_REF_NAME" \
-    '[.[] | select(.tag_name == $t) | {draft, assets: [.assets[] | {name, size, digest}]}]'); then
+# `gh api --paginate` prints one JSON array per page. Slurp and flatten them;
+# empty output, garbage JSON or a non-array makes jq fail the step.
+if ! rels=$(printf '%s' "$all" | jq -sce --arg t "$GITHUB_REF_NAME" \
+    'if length == 0 then error("empty output") else . end
+     | [.[] | if type == "array" then .[] else error("not an array") end | select(.tag_name == $t) | {draft, assets: [.assets[] | {name, size, digest}]}]'); then
   fail "Could not parse the Releases list; not creating or uploading."
 fi
 count=$(printf '%s' "$rels" | jq -e 'length') || fail "Could not count matching Releases."

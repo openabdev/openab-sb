@@ -54,4 +54,7 @@ run "empty API output" 1 "" ''
 run "JSON that is not an array" 1 "" '{"message":"Bad credentials"}'
 STUB_FAIL=1 run "lookup error" 1 "Could not list Releases" '[]'
 run "multiple matches" 1 "More than one Release" "$(jq -c '. + .' <<<"$(rels false)")"
+run "two pages, release on page 2: skip" 0 "complete asset set" "$(printf '%s\n%s' '[{"tag_name":"v0.0.1","draft":false,"assets":[]}]' "$(all4)")"
+run "two pages, new tag: create" 0 "" '[{"tag_name":"v0.0.1","draft":false,"assets":[]}]
+[{"tag_name":"v0.0.2","draft":false,"assets":[]}]'
 exit $fail
