@@ -15,8 +15,8 @@ jobs:
     name: build (${{ matrix.asset }})
     strategy:
       fail-fast: false
-      # The asset names here and in the Package step must change together
-      # with EXPECTED in the publish job's Release step.
+      # The matrix is the single source of asset names: the publish job
+      # expects exactly the tarballs it downloads, plus SHA256SUMS.
       matrix:
         include:
           - asset: linux-amd64
@@ -68,7 +68,6 @@ jobs:
             file "$BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           fi
       - name: Package
-        # Tarball names must match EXPECTED in the publish job.
         shell: bash
         run: |
           set -euo pipefail
@@ -91,6 +90,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -101,77 +103,7 @@ jobs:
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          NOTE="Container image: ghcr.io/openabdev/openab-sb:${GITHUB_REF_NAME#v} is pushed after this release is created. A new GHCR package is private by default. Set it to Public once under Package settings before anonymous docker pull works. Stable tags also move :latest."
-          # Look the Release up in the releases list, which also returns
-          # drafts. An empty result means absent; any lookup error fails closed.
-          # An existing asset counts as present only when its sha256 digest
-          # matches the local file. Uploads never use --clobber.
-          VER="${GITHUB_REF_NAME#v}"
-          # Keep in sync with the build matrix and the Package step above.
-          EXPECTED="openab-sb-$VER-darwin-arm64.tar.gz openab-sb-$VER-linux-amd64.tar.gz openab-sb-$VER-linux-arm64.tar.gz SHA256SUMS"
-          for n in $EXPECTED; do
-            [ -f "dist/$n" ] || { echo "::error::Local file dist/$n is missing." >&2; exit 1; }
-          done
-          if ! all=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" 2>"$RUNNER_TEMP/gh-err"); then
-            cat "$RUNNER_TEMP/gh-err" >&2
-            echo "::error::Could not list Releases; not creating or uploading." >&2
-            exit 1
-          fi
-          rel=$(printf '%s' "$all" | jq -c --arg t "$GITHUB_REF_NAME" \
-            '.[] | select(.tag_name == $t) | {draft, assets: [.assets[] | {name, size, digest}]}')
-          if [ -z "$rel" ]; then
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-              --title "openab-sb $VER" --generate-notes --notes "$NOTE" \
-              $(for n in $EXPECTED; do echo "dist/$n"; done)
-            exit 0
-          fi
-          count=$(printf '%s\n' "$rel" | jq -s 'length')
-          if [ "$count" -ne 1 ]; then
-            echo "::error::More than one Release matches tag $GITHUB_REF_NAME; a human must resolve this." >&2
-            exit 1
-          fi
-          if [ "$(printf '%s' "$rel" | jq -r .draft)" = "true" ]; then
-            echo "::error::A draft Release exists for $GITHUB_REF_NAME. Publish or delete the draft by hand, then re-run." >&2
-            exit 1
-          fi
-          extra=$(printf '%s' "$rel" | jq -r --arg e "$EXPECTED" \
-            '($e | split(" ")) as $want | [.assets[].name | select(. as $n | $want | index($n) | not)] | join(", ")')
-          if [ -n "$extra" ]; then
-            echo "::error::Unexpected assets on Release $GITHUB_REF_NAME: $extra. Not touching them; a human must decide." >&2
-            exit 1
-          fi
-          missing=""
-          for n in $EXPECTED; do
-            info=$(printf '%s' "$rel" | jq -r --arg n "$n" \
-              '[.assets[] | select(.name == $n)] | if length == 0 then "absent" else "\(.[0].size) \(.[0].digest // "")" end')
-            if [ "$info" = "absent" ]; then
-              missing="$missing dist/$n"
-              continue
-            fi
-            size=${info%% *}
-            digest=${info#* }
-            if [ -z "$digest" ] || [ "$digest" = "$info" ]; then
-              echo "::error::Asset $n on Release $GITHUB_REF_NAME has no digest, so it cannot be verified. Not overwriting; a human must decide." >&2
-              exit 1
-            fi
-            if [ "$size" != "$(wc -c < "dist/$n" | tr -d ' ')" ]; then
-              echo "::error::Asset $n on Release $GITHUB_REF_NAME has size $size, which differs from the local build. Not overwriting; a human must decide." >&2
-              exit 1
-            fi
-            local_digest="sha256:$(sha256sum "dist/$n" | cut -d' ' -f1)"
-            if [ "$digest" != "$local_digest" ]; then
-              echo "::error::Asset $n on Release $GITHUB_REF_NAME has digest $digest, but the local build is $local_digest. A full rerun rebuilds; use 'Re-run failed jobs' instead, or have a human decide." >&2
-              exit 1
-            fi
-          done
-          if [ -z "$missing" ]; then
-            echo "Release $GITHUB_REF_NAME already has the complete asset set; nothing to upload."
-          else
-            echo "Uploading missing assets:$missing"
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" $missing
-          fi
+        run: bash .github/scripts/publish-release.sh
 
   image:
     name: container image (ghcr.io)
