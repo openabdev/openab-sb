@@ -635,12 +635,6 @@ fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Opti
 /// reset (the watermark is from another sequence). Otherwise it waits for the
 /// next post, a revocation, or the deadline, and at the deadline answers 200
 /// with the room's current state and no messages. A reset during the wait
-/// ends it at once with the new state.
-/// A fetch that waits up to `wait` for a message past the watermark (issue
-/// #32). It returns at once when there is work: a message to deliver, or a
-/// reset (the watermark is from another sequence). Otherwise it waits for the
-/// next post, a revocation, or the deadline, and at the deadline answers 200
-/// with the room's current state and no messages. A reset during the wait
 /// ends it at once with the new state. A room at its receiver cap has no
 /// receiver left for the wait, so the fetch answers at once as an immediate
 /// read (issue #32 AC8).
