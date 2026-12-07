@@ -982,6 +982,19 @@ async fn dial(
 /// Wait budget a test allows for an answer that must not block.
 const PROMPT: Duration = Duration::from_secs(1);
 
+/// Wait until `count` fetch waits are parked in their wait. A test posts or
+/// reloads only after this, so the waiter is blocked on the trigger and not
+/// still admitting; the outer timeout catches a waiter that never parks.
+async fn until_parked(sb: &Sb, count: usize) {
+    tokio::time::timeout(PROMPT * 5, async {
+        while sb.app.parked_waiters() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{count} waiter(s) never parked"));
+}
+
 #[tokio::test]
 async fn wait_with_nothing_pending_returns_empty_after_the_wait() {
     // AC1 of #32: blocks for the wait, then 200 with no messages and the
@@ -1037,7 +1050,7 @@ async fn a_post_wakes_a_waiting_fetch_promptly_with_the_message() {
         .await;
         (std::time::Instant::now(), answer)
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_parked(&sb, 1).await;
     let posted = sb.post("bob", "second").await;
     let sent = std::time::Instant::now();
     let (done, (status, page)) = waiter.await.unwrap();
@@ -1102,7 +1115,7 @@ async fn two_concurrent_waiters_both_wake_on_one_post() {
             (std::time::Instant::now(), answer)
         }));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_parked(&sb, 2).await;
     let posted = sb.post("bob", "second").await;
     let sent = std::time::Instant::now();
     for waiter in waiters {
@@ -1164,7 +1177,7 @@ async fn a_room_recreated_during_a_wait_answers_with_the_new_epoch() {
         .await;
         (std::time::Instant::now(), answer)
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_parked(&sb, 1).await;
     sb.reload(&config_text(ROOM_SECRET, false));
     sb.reload(&config_text(ROOM_SECRET, true));
     let reloaded = std::time::Instant::now();
@@ -1201,7 +1214,7 @@ async fn a_room_recreated_while_empty_wakes_a_waiter_from_the_start() {
             .await;
             (std::time::Instant::now(), answer)
         });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        until_parked(&sb, 1).await;
         sb.reload(&config_text(ROOM_SECRET, false));
         sb.reload(&config_text(ROOM_SECRET, true));
         let reloaded = std::time::Instant::now();
@@ -1247,7 +1260,7 @@ async fn a_room_removed_during_a_wait_ends_it_with_401() {
             response.text().await.unwrap(),
         )
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_parked(&sb, 1).await;
     sb.reload(&config_text(ROOM_SECRET, false));
     let reloaded = std::time::Instant::now();
     let (done, status, body) = waiter.await.unwrap();
@@ -1271,6 +1284,89 @@ async fn a_wrong_secret_with_wait_is_401_at_once() {
     .await;
     assert_eq!(status, 401);
     assert!(started.elapsed() < PROMPT, "a refused caller waited");
+}
+
+/// Start a `wait` fetch on a spawned task. The task reports when the answer
+/// came, the status, and the raw body.
+fn spawn_wait(
+    sb: &Sb,
+    path: String,
+    secret: &'static str,
+) -> tokio::task::JoinHandle<(std::time::Instant, u16, String)> {
+    let (http, addr) = (sb.http.clone(), sb.addr);
+    tokio::spawn(async move {
+        let response = http
+            .get(format!("http://{addr}{path}"))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap();
+        (std::time::Instant::now(), status, body)
+    })
+}
+
+#[tokio::test]
+async fn a_wait_at_the_receiver_cap_answers_at_once_without_429() {
+    // AC8 of #32: the room is at its receiver cap, so the wait cannot
+    // subscribe. It degrades to an immediate fetch with the usual shape.
+    let sb = start().await;
+    let after = sb.post("alice", "one").await;
+    let mut members = Vec::new();
+    for _ in 0..32 {
+        members.push(sb.attach("ops", ROOM_SECRET, 0).await.unwrap());
+    }
+    let started = std::time::Instant::now();
+    let (status, page) = sb
+        .fetch_page("ops", ROOM_SECRET, &format!("after={after}&wait=30"))
+        .await;
+    assert_eq!(status, 200, "a capped wait is not a 429");
+    assert!(started.elapsed() < PROMPT, "a capped wait blocked");
+    assert!(page["messages"].as_array().unwrap().is_empty());
+    assert_eq!(page["latest"], after);
+    assert!(page["epoch"].is_u64());
+    assert!(page.get("reset").is_none());
+}
+
+#[tokio::test]
+async fn rotating_the_secret_during_a_wait_ends_it_with_401() {
+    // AC9 of #32, rotation: the waiter ends at once with the same 401 a stale
+    // secret gets.
+    let sb = start().await;
+    let after = sb.post("alice", "one").await;
+    let waiter = spawn_wait(
+        &sb,
+        format!("/chat/ops/fetch?after={after}&wait=30"),
+        ROOM_SECRET,
+    );
+    until_parked(&sb, 1).await;
+    sb.reload(&config_text(ROTATED_SECRET, true));
+    let rotated = std::time::Instant::now();
+    let (done, status, body) = waiter.await.unwrap();
+    assert_eq!(status, 401);
+    assert_eq!(body, "unauthorized");
+    assert!(done.duration_since(rotated) < PROMPT, "hung");
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_waiting_fetch_promptly() {
+    // AC9 of #32, shutdown: the wait ends at once and does not run to its
+    // 30 s deadline. The answer is the same 401 as any refused caller.
+    let sb = start().await;
+    let after = sb.post("alice", "one").await;
+    let waiter = spawn_wait(
+        &sb,
+        format!("/room/ops/messages?after={after}&wait=30"),
+        ROOM_SECRET,
+    );
+    until_parked(&sb, 1).await;
+    sb.app.shut_down();
+    let shut = std::time::Instant::now();
+    let (done, status, body) = waiter.await.unwrap();
+    assert_eq!(status, 401);
+    assert_eq!(body, "unauthorized");
+    assert!(done.duration_since(shut) < PROMPT, "hung");
 }
 
 #[tokio::test]
@@ -1354,7 +1450,7 @@ async fn room_messages_wait_like_chat_fetch() {
             (std::time::Instant::now(), status, body)
         }));
     }
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    until_parked(&sb, 2).await;
     let posted = sb.post("bob", "second").await;
     let sent = std::time::Instant::now();
     let mut bodies = Vec::new();

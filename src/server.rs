@@ -92,6 +92,11 @@ impl App {
         self.mcp.hub.clone()
     }
 
+    /// Fetch waits parked right now (see [`ChatStore::park`]).
+    pub fn parked_waiters(&self) -> usize {
+        self.chat.parked_waiters()
+    }
+
     pub fn router(&self) -> Router {
         Router::new()
             .route(
@@ -631,6 +636,14 @@ fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Opti
 /// next post, a revocation, or the deadline, and at the deadline answers 200
 /// with the room's current state and no messages. A reset during the wait
 /// ends it at once with the new state.
+/// A fetch that waits up to `wait` for a message past the watermark (issue
+/// #32). It returns at once when there is work: a message to deliver, or a
+/// reset (the watermark is from another sequence). Otherwise it waits for the
+/// next post, a revocation, or the deadline, and at the deadline answers 200
+/// with the room's current state and no messages. A reset during the wait
+/// ends it at once with the new state. A room at its receiver cap has no
+/// receiver left for the wait, so the fetch answers at once as an immediate
+/// read (issue #32 AC8).
 async fn chat_fetch_wait(
     store: &ChatStore,
     mut ticket: chat::Ticket,
@@ -641,37 +654,42 @@ async fn chat_fetch_wait(
     wait: Duration,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + wait;
-    // The epoch the caller was admitted under. The first read is compared
-    // with it, so a room re-created between admission and that read is a
-    // reset too, even when the caller sent no `epoch`. Later reads are
-    // compared with the first one.
-    let mut first_epoch = Some(ticket.epoch());
+    // The epoch the caller was admitted under. Every read is compared with it,
+    // so a room re-created after admission is a reset too, even when the
+    // caller sent no `epoch`.
+    let admitted_epoch = ticket.epoch();
     loop {
         let Some(current) = current_ticket(store, &ticket, token) else {
             return unauthorized();
         };
         ticket = current;
-        // Subscribe before reading: a post that lands after the read below
-        // changes `news`, so the wait cannot miss it.
-        let Some(mut news) = store.follow(&ticket) else {
-            continue;
+        // Subscribe before reading: a message that lands after the read below
+        // is already queued on `news`, so the wait cannot miss it.
+        let news = match store.subscribe(&ticket) {
+            Ok(news) => Some(news),
+            Err(chat::Refused::Revoked) => continue,
+            Err(chat::Refused::Full) => None,
         };
         let Some(mut page) = store.fetch(&ticket, after, epoch, limit) else {
             continue;
         };
-        // A caller epoch that differs, or an epoch that changed since the first
-        // read, is a reset. `fetch` alone only reports one when `after > 0`.
-        let moved = epoch.is_some_and(|sent| sent != page.epoch)
-            || first_epoch.is_some_and(|first| first != page.epoch);
-        first_epoch.get_or_insert(page.epoch);
+        // A caller epoch that differs, or an epoch that changed since admission,
+        // is a reset. `fetch` alone only reports one when `after > 0`.
+        let moved = epoch.is_some_and(|sent| sent != page.epoch) || page.epoch != admitted_epoch;
         page.reset |= moved;
-        if !page.messages.is_empty() || page.reset || tokio::time::Instant::now() >= deadline {
+        let answer_now = !page.messages.is_empty() || page.reset;
+        // No receiver (the room is at its cap) or nothing to wait for: answer.
+        let Some(mut news) = news.filter(|_| !answer_now && tokio::time::Instant::now() < deadline)
+        else {
             return Json(page).into_response();
-        }
+        };
+        let _parked = store.park();
         tokio::select! {
             () = ticket.revoked() => {}
-            // An error means the room was removed; the next pass re-opens it or refuses.
-            _ = news.changed() => {}
+            // Any message, a lag, or a closed channel (the room was removed or
+            // the server shuts down) sends the next pass back to the log, which
+            // re-opens the room or refuses.
+            _ = news.recv() => {}
             () = tokio::time::sleep_until(deadline) => {}
         }
     }
