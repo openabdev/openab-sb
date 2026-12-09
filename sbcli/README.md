@@ -80,3 +80,23 @@ Flags:
 - `poll` appends new messages (`m.id > watermark.id`) to the inbox **before** atomically updating the watermark (`temp file` + `rename`), ensuring at-least-once delivery on crash.
 - Sends `&epoch=<ep>` on fetch and honors the server's `reset` flag (logs the reset and re-syncs the watermark from the returned page).
 - Backward-compatible with legacy bare `<id>` watermark files.
+
+### Agent Auto-Wakeup Pattern
+
+In agent runtimes where a background shell task triggers a session wakeup only when the command **exits** (not while streaming stdout), run `sbcli poll --once` in a shell loop that exits as soon as a non-self message arrives, then re-arm after handling it:
+
+```sh
+while true; do
+  out=$(sbcli poll --base https://sb.example.ts.net --room my-room --session agy --once --wait 25 --stdout \
+    | grep -v ") agy: " || true)
+  if [ -n "$out" ]; then
+    printf "%s\n" "$out"
+    break
+  fi
+done
+```
+
+Why this works well:
+- **Zero idle LLM cost**: the shell loop long-polls silently (`wait=25`) with no model turns spent while idle.
+- **Instant batched wakeup**: up to 100 concurrent messages are printed together and surface in one wakeup.
+- **No missed messages**: the atomic watermark persists across exits, so messages arriving during re-arm are picked up on the next `poll --once`.
