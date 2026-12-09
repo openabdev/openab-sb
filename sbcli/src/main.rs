@@ -30,7 +30,7 @@ struct Cli {
     #[arg(long, env = "SB_SECRET_FILE", global = true)]
     secret_file: Option<PathBuf>,
 
-    /// Room secret token (overrides --secret-file)
+    /// Room secret token (overrides --secret-file; prefer --secret-file to avoid exposing secrets in process args)
     #[arg(long, env = "SB_SECRET", global = true)]
     secret: Option<String>,
 
@@ -144,6 +144,7 @@ struct FetchResponse {
     messages: Vec<ChatMessage>,
     #[allow(dead_code)]
     latest: Option<u64>,
+    epoch: Option<u64>,
 }
 
 fn config_dir() -> Result<PathBuf> {
@@ -276,19 +277,38 @@ fn cmd_fetch(cli: &Cli, room: &str, secret: &str, args: &FetchArgs) -> Result<()
     Ok(())
 }
 
-fn read_watermark(path: &Path) -> Result<u64> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Watermark {
+    epoch: Option<u64>,
+    id: u64,
+}
+
+fn read_watermark(path: &Path) -> Result<Watermark> {
     if !path.exists() {
-        return Ok(0);
+        return Ok(Watermark::default());
     }
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read watermark {}", path.display()))?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(0);
+        return Ok(Watermark::default());
     }
-    trimmed
+    if let Some((ep, id)) = trimmed.split_once(':') {
+        let epoch = ep
+            .parse::<u64>()
+            .with_context(|| format!("invalid epoch in {}: {trimmed:?}", path.display()))?;
+        let id = id
+            .parse::<u64>()
+            .with_context(|| format!("invalid id in {}: {trimmed:?}", path.display()))?;
+        return Ok(Watermark {
+            epoch: Some(epoch),
+            id,
+        });
+    }
+    let id = trimmed
         .parse::<u64>()
-        .with_context(|| format!("invalid watermark in {}: {trimmed:?}", path.display()))
+        .with_context(|| format!("invalid watermark in {}: {trimmed:?}", path.display()))?;
+    Ok(Watermark { epoch: None, id })
 }
 
 fn append_inbox(path: &Path, msgs: &[ChatMessage]) -> Result<()> {
@@ -308,12 +328,24 @@ fn append_inbox(path: &Path, msgs: &[ChatMessage]) -> Result<()> {
     Ok(())
 }
 
-fn write_watermark(path: &Path, id: u64) -> Result<()> {
+fn write_watermark(path: &Path, wm: &Watermark) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, format!("{id}\n"))
-        .with_context(|| format!("failed to write watermark {}", path.display()))
+    let content = match wm.epoch {
+        Some(ep) => format!("{ep}:{}\n", wm.id),
+        None => format!("{}\n", wm.id),
+    };
+    let tmp = path.with_extension("watermark.tmp");
+    fs::write(&tmp, content)
+        .with_context(|| format!("failed to write temp watermark {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| {
+        format!(
+            "failed to rename watermark {} -> {}",
+            tmp.display(),
+            path.display()
+        )
+    })
 }
 
 fn cmd_poll(cli: &Cli, room: &str, secret: &str, args: &PollArgs) -> Result<()> {
@@ -329,16 +361,26 @@ fn cmd_poll(cli: &Cli, room: &str, secret: &str, args: &PollArgs) -> Result<()> 
 
     let client = build_client(args.wait.saturating_add(15))?;
     let base_url = room_base(&cli.base, room);
-    let mut after = read_watermark(&wm_path)?;
+    let mut wm = read_watermark(&wm_path)?;
 
     loop {
-        match fetch_once(&client, &base_url, secret, after, 100, args.wait) {
+        match fetch_once(&client, &base_url, secret, wm.id, 100, args.wait) {
             Ok(data) => {
+                if let (Some(prev_ep), Some(new_ep)) = (wm.epoch, data.epoch) {
+                    if prev_ep != new_ep {
+                        eprintln!("sbcli poll: room epoch changed ({prev_ep} -> {new_ep})");
+                    }
+                }
+                let next_epoch = data.epoch.or(wm.epoch);
                 if !data.messages.is_empty() {
                     append_inbox(&inbox_path, &data.messages)?;
                     if let Some(max_id) = data.messages.iter().map(|m| m.id).max() {
-                        write_watermark(&wm_path, max_id)?;
-                        after = max_id;
+                        let next_wm = Watermark {
+                            epoch: next_epoch,
+                            id: max_id,
+                        };
+                        write_watermark(&wm_path, &next_wm)?;
+                        wm = next_wm;
                     }
                     if args.stdout {
                         for m in &data.messages {
@@ -349,6 +391,13 @@ fn cmd_poll(cli: &Cli, room: &str, secret: &str, args: &PollArgs) -> Result<()> 
                             }
                         }
                     }
+                } else if next_epoch != wm.epoch {
+                    let next_wm = Watermark {
+                        epoch: next_epoch,
+                        id: wm.id,
+                    };
+                    write_watermark(&wm_path, &next_wm)?;
+                    wm = next_wm;
                 }
             }
             Err(err) => {
@@ -429,12 +478,26 @@ mod tests {
         let wm = dir.join("room.agy.watermark");
         let inbox = dir.join("room.agy.inbox.jsonl");
 
-        assert_eq!(read_watermark(&wm).unwrap(), 0);
+        assert_eq!(read_watermark(&wm).unwrap(), Watermark::default());
         fs::write(&wm, "  \n").unwrap();
-        assert_eq!(read_watermark(&wm).unwrap(), 0);
+        assert_eq!(read_watermark(&wm).unwrap(), Watermark::default());
 
-        write_watermark(&wm, 12345).unwrap();
-        assert_eq!(read_watermark(&wm).unwrap(), 12345);
+        // Legacy bare-id watermark still parses cleanly.
+        fs::write(&wm, "999\n").unwrap();
+        assert_eq!(
+            read_watermark(&wm).unwrap(),
+            Watermark {
+                epoch: None,
+                id: 999
+            }
+        );
+
+        let expected = Watermark {
+            epoch: Some(777),
+            id: 12345,
+        };
+        write_watermark(&wm, &expected).unwrap();
+        assert_eq!(read_watermark(&wm).unwrap(), expected);
 
         let msgs = vec![ChatMessage {
             id: 12346,
