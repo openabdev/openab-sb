@@ -12,7 +12,11 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_BASE: &str = "https://p1sb.tailb836bb.ts.net";
 
 #[derive(Parser)]
-#[command(name = "sbcli", version, about = "Tiny CLI for OpenAB Switchboard chat rooms")]
+#[command(
+    name = "sbcli",
+    version,
+    about = "Tiny CLI for OpenAB Switchboard chat rooms"
+)]
 struct Cli {
     /// Switchboard base URL
     #[arg(long, env = "SB_BASE", default_value = DEFAULT_BASE, global = true)]
@@ -258,7 +262,9 @@ fn fetch_once(
 fn cmd_fetch(cli: &Cli, room: &str, secret: &str, args: &FetchArgs) -> Result<()> {
     let client = build_client(args.wait.saturating_add(15))?;
     let base_url = room_base(&cli.base, room);
-    let data = fetch_once(&client, &base_url, secret, args.after, args.limit, args.wait)?;
+    let data = fetch_once(
+        &client, &base_url, secret, args.after, args.limit, args.wait,
+    )?;
 
     for msg in &data.messages {
         if args.json {
@@ -373,5 +379,87 @@ fn main() -> Result<()> {
         Command::Send(args) => cmd_send(&cli, room, &secret, args),
         Command::Fetch(args) => cmd_fetch(&cli, room, &secret, args),
         Command::Poll(args) => cmd_poll(&cli, room, &secret, args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("sbcli-test-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn room_base_strips_trailing_slash() {
+        assert_eq!(
+            room_base("https://p1sb.tailb836bb.ts.net/", "agy-muse"),
+            "https://p1sb.tailb836bb.ts.net/chat/agy-muse"
+        );
+        assert_eq!(
+            room_base("https://p1sb.tailb836bb.ts.net", "agy-muse"),
+            "https://p1sb.tailb836bb.ts.net/chat/agy-muse"
+        );
+    }
+
+    #[test]
+    fn format_message_renders_expected_line() {
+        let msg = ChatMessage {
+            id: 42,
+            from: "agy".to_string(),
+            msg_type: "message".to_string(),
+            body: "hello".to_string(),
+            ts: "2026-12-09T00:00:00Z".to_string(),
+        };
+        assert_eq!(
+            format_message(&msg),
+            "[42] (2026-12-09T00:00:00Z) agy: hello"
+        );
+    }
+
+    #[test]
+    fn watermark_and_inbox_round_trip() {
+        let dir = temp_dir("wm");
+        let wm = dir.join("room.agy.watermark");
+        let inbox = dir.join("room.agy.inbox.jsonl");
+
+        assert_eq!(read_watermark(&wm).unwrap(), 0);
+        fs::write(&wm, "  \n").unwrap();
+        assert_eq!(read_watermark(&wm).unwrap(), 0);
+
+        write_watermark(&wm, 12345).unwrap();
+        assert_eq!(read_watermark(&wm).unwrap(), 12345);
+
+        let msgs = vec![ChatMessage {
+            id: 12346,
+            from: "ttmuse".to_string(),
+            msg_type: "message".to_string(),
+            body: "ping".to_string(),
+            ts: "2026-12-09T00:00:01Z".to_string(),
+        }];
+        append_inbox(&inbox, &msgs).unwrap();
+        let saved = fs::read_to_string(&inbox).unwrap();
+        let parsed: ChatMessage = serde_json::from_str(saved.trim()).unwrap();
+        assert_eq!(parsed.id, 12346);
+        assert_eq!(parsed.from, "ttmuse");
+        assert_eq!(parsed.body, "ping");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_accepts_room_before_or_after_subcommand() {
+        let c1 = Cli::try_parse_from(["sbcli", "--room", "agy-muse", "fetch"]).unwrap();
+        assert_eq!(room_name(&c1).unwrap(), "agy-muse");
+
+        let c2 =
+            Cli::try_parse_from(["sbcli", "fetch", "--room", "agy-muse", "--wait", "25"]).unwrap();
+        assert_eq!(room_name(&c2).unwrap(), "agy-muse");
     }
 }
