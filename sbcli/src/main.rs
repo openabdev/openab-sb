@@ -243,6 +243,9 @@ fn build_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client> {
             fs::read(path).with_context(|| format!("failed to read CA cert {}", path.display()))?;
         let certs = Certificate::from_pem_bundle(&pem)
             .with_context(|| format!("failed to parse PEM CA cert(s) in {}", path.display()))?;
+        if certs.is_empty() {
+            bail!("no valid PEM certificates found in {}", path.display());
+        }
         for cert in certs {
             builder = builder.add_root_certificate(cert);
         }
@@ -760,5 +763,64 @@ mod tests {
         let missing = Path::new("/nonexistent/sbcli-ca-cert.pem");
         assert!(build_client(5, Some(missing)).is_err());
         assert!(build_client(5, None).is_ok());
+    }
+
+    #[test]
+    fn build_client_errors_on_invalid_pem() {
+        let dir = temp_dir("invalid-pem");
+
+        let plain_path = dir.join("not-a-cert.pem");
+        fs::write(&plain_path, "not a pem certificate\n").unwrap();
+        let err = build_client(5, Some(&plain_path)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("no valid PEM certificates found")
+                && msg.contains(&plain_path.display().to_string()),
+            "unexpected error message: {msg}"
+        );
+
+        let bad_b64_path = dir.join("corrupt.pem");
+        fs::write(
+            &bad_b64_path,
+            "-----BEGIN CERTIFICATE-----\n!!!not-base64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let err2 = build_client(5, Some(&bad_b64_path)).unwrap_err();
+        let msg2 = format!("{err2:#}");
+        assert!(
+            msg2.contains("failed to parse PEM CA cert(s)")
+                && msg2.contains(&bad_b64_path.display().to_string()),
+            "unexpected error message: {msg2}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_client_accepts_valid_pem_bundle() {
+        // Self-signed ECDSA P-256 test certificate (CN=sbcli-test-ca).
+        const TEST_CA_PEM: &str = "\
+-----BEGIN CERTIFICATE-----
+MIICEzCCAboCCQCdAf6a4Ai5gzAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1zYmNs
+aS10ZXN0LWNhMB4XDTI2MTIwOTE3MDkzNFoXDTM2MTIwNjE3MDkzNFowGDEWMBQG
+A1UEAwwNc2JjbGktdGVzdC1jYTCCAUswggEDBgcqhkjOPQIBMIH3AgEBMCwGByqG
+SM49AQECIQD/////AAAAAQAAAAAAAAAAAAAAAP///////////////zBbBCD/////
+AAAAAQAAAAAAAAAAAAAAAP///////////////AQgWsY12Ko6k+ez671VdpiGvGUd
+BrDMU7D2O848PifSYEsDFQDEnTYIhucEk2pmeOETnSa3gZ9+kARBBGsX0fLhLEJH
++Lzm5WOkQPJ3A32BLeszoPShOUXYmMKWT+NC4v4af5uO5+tKfA+eFivOM1drMV7O
+y7ZAaDe/UfUCIQD/////AAAAAP//////////vOb6racXnoTzucrC/GMlUQIBAQNC
+AATtQV8VmL7rp/sV4boKGZhHBF78XuX94Nl/E0WUcJbMvduc62U5PG/qJ7DH7Ol7
+VhdRmICI17pTTGdAlhNygIYqMAoGCCqGSM49BAMCA0cAMEQCIE4RjL4h0D6TTW4x
+fWDkkM9oa1iSTN/jDpfSchLSAgjpAiBNl3RWiEqtIN6tng1Tiz6A9T3EydsNTVww
+weIcCh7HAg==
+-----END CERTIFICATE-----
+";
+        let dir = temp_dir("valid-pem");
+        let pem_path = dir.join("test-ca.pem");
+        fs::write(&pem_path, TEST_CA_PEM).unwrap();
+
+        assert!(build_client(5, Some(&pem_path)).is_ok());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
