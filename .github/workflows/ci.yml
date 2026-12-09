@@ -20,3 +20,24 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: python3 -m py_compile examples/muse-daemon/sb_daemon.py
+
+  sbcli:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sbcli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: sbcli
+      - run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release --locked --target x86_64-unknown-linux-musl
+      - run: file target/x86_64-unknown-linux-musl/release/sbcli | grep -Eq 'statically linked|static-pie linked'

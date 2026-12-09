@@ -1,0 +1,723 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
+use reqwest::blocking::Client;
+use serde::{Deserialize, Serialize};
+
+const MAX_WAIT_SECS: u64 = 30;
+
+#[derive(Parser)]
+#[command(
+    name = "sbcli",
+    version,
+    about = "Tiny CLI for OpenAB Switchboard chat rooms"
+)]
+struct Cli {
+    /// Switchboard base URL (required via --base or SB_BASE)
+    #[arg(long, env = "SB_BASE", global = true)]
+    base: Option<String>,
+
+    /// Chat room name
+    #[arg(short, long, env = "SB_ROOM", global = true)]
+    room: Option<String>,
+
+    /// Path to room secret file (defaults to ~/.config/openab-sb/<room>.secret)
+    #[arg(long, env = "SB_SECRET_FILE", global = true)]
+    secret_file: Option<PathBuf>,
+
+    /// Room secret token (overrides --secret-file; prefer --secret-file to avoid exposing secrets in process args)
+    #[arg(long, env = "SB_SECRET", global = true)]
+    secret: Option<String>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Publish a message to a chat room
+    Send(SendArgs),
+    /// Fetch messages once (supports long-polling with --wait)
+    Fetch(FetchArgs),
+    /// Continuously long-poll a chat room and persist inbox + watermark
+    Poll(PollArgs),
+}
+
+#[derive(Args)]
+struct SendArgs {
+    /// Sender identifier
+    #[arg(short, long, env = "SB_FROM", default_value = "agy")]
+    from: String,
+
+    /// Message type
+    #[arg(long = "type", default_value = "message")]
+    msg_type: String,
+
+    /// Optional recipient identifier
+    #[arg(long)]
+    to: Option<String>,
+
+    /// Optional reference / reply-to message ID
+    #[arg(long = "ref")]
+    ref_id: Option<String>,
+
+    /// Message body (reads from stdin if omitted or "-")
+    body: Option<String>,
+}
+
+#[derive(Args)]
+struct FetchArgs {
+    /// Fetch messages after this ID
+    #[arg(long, default_value_t = 0)]
+    after: u64,
+
+    /// Optional room epoch to pass to the server
+    #[arg(long)]
+    epoch: Option<u64>,
+
+    /// Maximum number of messages per request
+    #[arg(long, default_value_t = 100)]
+    limit: u32,
+
+    /// Long-poll wait timeout in seconds (clamped to 30)
+    #[arg(short, long, default_value_t = 0)]
+    wait: u64,
+
+    /// Output each message as JSONL
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct PollArgs {
+    /// Session name for watermark/inbox filenames
+    #[arg(short, long, env = "SB_SESSION", default_value = "agy")]
+    session: String,
+
+    /// Long-poll wait timeout in seconds (clamped to 30)
+    #[arg(short, long, default_value_t = 25)]
+    wait: u64,
+
+    /// Maximum number of messages per poll request
+    #[arg(long, default_value_t = 100)]
+    limit: u32,
+
+    /// Sleep seconds between poll requests
+    #[arg(long, default_value_t = 1)]
+    interval: u64,
+
+    /// Watermark file path (defaults to ~/.config/openab-sb/<room>.<session>.watermark)
+    #[arg(long)]
+    watermark: Option<PathBuf>,
+
+    /// Inbox JSONL file path (defaults to ~/.config/openab-sb/<room>.<session>.inbox.jsonl)
+    #[arg(long)]
+    inbox: Option<PathBuf>,
+
+    /// Also print new messages to stdout
+    #[arg(long)]
+    stdout: bool,
+
+    /// When --stdout is set, print raw JSONL instead of formatted lines
+    #[arg(long)]
+    json: bool,
+
+    /// Run a single poll iteration and exit
+    #[arg(long)]
+    once: bool,
+}
+
+#[derive(Serialize)]
+struct SendRequest<'a> {
+    from: &'a str,
+    #[serde(rename = "type")]
+    msg_type: &'a str,
+    body: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<&'a str>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    ref_id: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct SendResponse {
+    id: u64,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct ChatMessage {
+    id: u64,
+    from: String,
+    #[serde(rename = "type")]
+    msg_type: String,
+    body: String,
+    ts: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    to: Option<String>,
+    #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
+    ref_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FetchResponse {
+    messages: Vec<ChatMessage>,
+    #[allow(dead_code)]
+    latest: Option<u64>,
+    epoch: Option<u64>,
+    #[serde(default)]
+    reset: bool,
+}
+
+fn validate_identifier<'a>(kind: &str, value: &'a str) -> Result<&'a str> {
+    if value.is_empty()
+        || value.starts_with('.')
+        || value.contains("..")
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    {
+        bail!(
+            "invalid {kind} {value:?}: must be non-empty, not start with '.', not contain '..', and use only [A-Za-z0-9._-]"
+        );
+    }
+    Ok(value)
+}
+
+fn base_url(cli: &Cli) -> Result<&str> {
+    cli.base
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .context("--base <URL> (or SB_BASE) is required")
+}
+
+fn room_name(cli: &Cli) -> Result<&str> {
+    let raw = cli
+        .room
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .context("--room <ROOM> (or SB_ROOM) is required")?;
+    validate_identifier("room", raw)
+}
+
+fn config_dir() -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".config").join("openab-sb"))
+}
+
+fn load_secret(cli: &Cli, room: &str) -> Result<String> {
+    if let Some(s) = &cli.secret {
+        let trimmed = s.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("SB_SECRET / --secret is empty");
+        }
+        return Ok(trimmed);
+    }
+    let path = match &cli.secret_file {
+        Some(p) => p.clone(),
+        None => config_dir()?.join(format!("{room}.secret")),
+    };
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read secret file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("secret file {} is empty", path.display());
+    }
+    Ok(trimmed)
+}
+
+fn build_client(timeout_secs: u64) -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(timeout_secs))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+fn room_base(base: &str, room: &str) -> String {
+    format!("{}/chat/{}", base.trim_end_matches('/'), room)
+}
+
+fn format_message(m: &ChatMessage) -> String {
+    format!("[{}] ({}) {}: {}", m.id, m.ts, m.from, m.body)
+}
+
+fn cmd_send(base: &str, room: &str, secret: &str, args: &SendArgs) -> Result<()> {
+    let body = match args.body.as_deref() {
+        Some("-") | None => {
+            let mut buf = String::new();
+            io::stdin()
+                .read_to_string(&mut buf)
+                .context("failed to read message body from stdin")?;
+            buf.trim_end_matches(['\r', '\n']).to_string()
+        }
+        Some(b) => b.to_string(),
+    };
+    if body.trim().is_empty() {
+        bail!("message body is empty");
+    }
+
+    let client = build_client(15)?;
+    let url = format!("{}/send", room_base(base, room));
+    let payload = SendRequest {
+        from: &args.from,
+        msg_type: &args.msg_type,
+        body: &body,
+        to: args.to.as_deref(),
+        ref_id: args.ref_id.as_deref(),
+    };
+
+    let resp = client
+        .post(&url)
+        .bearer_auth(secret)
+        .json(&payload)
+        .send()
+        .with_context(|| format!("POST {url} failed"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("POST {url} returned {status}: {text}");
+    }
+
+    let parsed: SendResponse = resp.json().context("invalid JSON response from /send")?;
+    println!("{}", parsed.id);
+    Ok(())
+}
+
+fn fetch_once(
+    client: &Client,
+    base_url: &str,
+    secret: &str,
+    after: u64,
+    epoch: Option<u64>,
+    limit: u32,
+    wait: u64,
+) -> Result<FetchResponse> {
+    let mut url = format!("{base_url}/fetch?after={after}&limit={limit}&wait={wait}");
+    if let Some(ep) = epoch {
+        url.push_str(&format!("&epoch={ep}"));
+    }
+    let resp = client
+        .get(&url)
+        .bearer_auth(secret)
+        .send()
+        .with_context(|| format!("GET {url} failed"))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("GET {url} returned {status}: {text}");
+    }
+
+    resp.json().context("invalid JSON response from /fetch")
+}
+
+fn cmd_fetch(base: &str, room: &str, secret: &str, args: &FetchArgs) -> Result<()> {
+    let wait = args.wait.min(MAX_WAIT_SECS);
+    let client = build_client(wait.saturating_add(15))?;
+    let url_base = room_base(base, room);
+    let data = fetch_once(
+        &client, &url_base, secret, args.after, args.epoch, args.limit, wait,
+    )?;
+
+    for msg in &data.messages {
+        if args.json {
+            println!("{}", serde_json::to_string(msg)?);
+        } else {
+            println!("{}", format_message(msg));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Watermark {
+    epoch: Option<u64>,
+    id: u64,
+}
+
+fn read_watermark(path: &Path) -> Result<Watermark> {
+    if !path.exists() {
+        return Ok(Watermark::default());
+    }
+    let raw = fs::read_to_string(path)
+        .with_context(|| format!("failed to read watermark {}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Watermark::default());
+    }
+    if let Some((ep, id)) = trimmed.split_once(':') {
+        let epoch = ep
+            .parse::<u64>()
+            .with_context(|| format!("invalid epoch in {}: {trimmed:?}", path.display()))?;
+        let id = id
+            .parse::<u64>()
+            .with_context(|| format!("invalid id in {}: {trimmed:?}", path.display()))?;
+        return Ok(Watermark {
+            epoch: Some(epoch),
+            id,
+        });
+    }
+    let id = trimmed
+        .parse::<u64>()
+        .with_context(|| format!("invalid watermark in {}: {trimmed:?}", path.display()))?;
+    Ok(Watermark { epoch: None, id })
+}
+
+fn append_inbox(path: &Path, msgs: &[&ChatMessage]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open inbox {}", path.display()))?;
+    for m in msgs {
+        let line = serde_json::to_string(m)?;
+        writeln!(file, "{line}")?;
+    }
+    file.flush()?;
+    Ok(())
+}
+
+fn write_watermark(path: &Path, wm: &Watermark) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let content = match wm.epoch {
+        Some(ep) => format!("{ep}:{}\n", wm.id),
+        None => format!("{}\n", wm.id),
+    };
+    let tmp = path.with_extension("watermark.tmp");
+    fs::write(&tmp, content)
+        .with_context(|| format!("failed to write temp watermark {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| {
+        format!(
+            "failed to rename watermark {} -> {}",
+            tmp.display(),
+            path.display()
+        )
+    })
+}
+
+fn persist_poll_page(
+    wm: &mut Watermark,
+    wm_path: &Path,
+    inbox_path: &Path,
+    data: &FetchResponse,
+    stdout: bool,
+    json_out: bool,
+) -> Result<()> {
+    if data.reset {
+        eprintln!(
+            "sbcli poll: room cursor reset (epoch {:?} -> {:?})",
+            wm.epoch, data.epoch
+        );
+    } else if let (Some(prev_ep), Some(new_ep)) = (wm.epoch, data.epoch) {
+        if prev_ep != new_ep {
+            eprintln!("sbcli poll: room epoch changed ({prev_ep} -> {new_ep})");
+        }
+    }
+
+    let next_epoch = data.epoch.or(wm.epoch);
+    let base_id = if data.reset { 0 } else { wm.id };
+    let new_msgs: Vec<&ChatMessage> = data.messages.iter().filter(|m| m.id > base_id).collect();
+
+    if !new_msgs.is_empty() {
+        append_inbox(inbox_path, &new_msgs)?;
+        let max_id = new_msgs.iter().map(|m| m.id).max().unwrap_or(base_id);
+        let next_wm = Watermark {
+            epoch: next_epoch,
+            id: max_id,
+        };
+        write_watermark(wm_path, &next_wm)?;
+        *wm = next_wm;
+
+        if stdout {
+            for m in &new_msgs {
+                if json_out {
+                    println!("{}", serde_json::to_string(m)?);
+                } else {
+                    println!("{}", format_message(m));
+                }
+            }
+        }
+    } else if data.reset || next_epoch != wm.epoch {
+        let next_wm = Watermark {
+            epoch: next_epoch,
+            id: base_id,
+        };
+        write_watermark(wm_path, &next_wm)?;
+        *wm = next_wm;
+    }
+    Ok(())
+}
+
+fn cmd_poll(base: &str, room: &str, secret: &str, args: &PollArgs) -> Result<()> {
+    let session = validate_identifier("session", &args.session)?;
+    let wait = args.wait.min(MAX_WAIT_SECS);
+    let dir = config_dir()?;
+    let wm_path = args
+        .watermark
+        .clone()
+        .unwrap_or_else(|| dir.join(format!("{room}.{session}.watermark")));
+    let inbox_path = args
+        .inbox
+        .clone()
+        .unwrap_or_else(|| dir.join(format!("{room}.{session}.inbox.jsonl")));
+
+    let client = build_client(wait.saturating_add(15))?;
+    let url_base = room_base(base, room);
+    let mut wm = read_watermark(&wm_path)?;
+
+    loop {
+        match fetch_once(
+            &client, &url_base, secret, wm.id, wm.epoch, args.limit, wait,
+        ) {
+            Ok(data) => {
+                if let Err(err) = persist_poll_page(
+                    &mut wm,
+                    &wm_path,
+                    &inbox_path,
+                    &data,
+                    args.stdout,
+                    args.json,
+                ) {
+                    eprintln!("sbcli poll persist error: {err:#}");
+                    if args.once {
+                        return Err(err);
+                    }
+                    thread::sleep(Duration::from_secs(10));
+                    continue;
+                }
+            }
+            Err(err) => {
+                eprintln!("sbcli poll error: {err:#}");
+                if args.once {
+                    return Err(err);
+                }
+                thread::sleep(Duration::from_secs(10));
+                continue;
+            }
+        }
+
+        if args.once {
+            break;
+        }
+        if args.interval > 0 {
+            thread::sleep(Duration::from_secs(args.interval));
+        }
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let base = base_url(&cli)?;
+    let room = room_name(&cli)?;
+    let secret = load_secret(&cli, room)?;
+    match &cli.command {
+        Command::Send(args) => cmd_send(base, room, &secret, args),
+        Command::Fetch(args) => cmd_fetch(base, room, &secret, args),
+        Command::Poll(args) => cmd_poll(base, room, &secret, args),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("sbcli-test-{label}-{pid}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn validate_identifier_rejects_traversal_and_accepts_safe_names() {
+        assert!(validate_identifier("room", "agy-muse").is_ok());
+        assert!(validate_identifier("session", "oab_agent.1").is_ok());
+
+        for bad in ["", ".", "..", "../tmp/x", ".hidden", "a/b", "a\\b", "a..b"] {
+            assert!(
+                validate_identifier("room", bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn base_url_is_required() {
+        let cli = Cli::try_parse_from(["sbcli", "--room", "agy-muse", "fetch"]).unwrap();
+        assert!(base_url(&cli).is_err());
+
+        let cli2 = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://example.ts.net",
+            "--room",
+            "agy-muse",
+            "fetch",
+        ])
+        .unwrap();
+        assert_eq!(base_url(&cli2).unwrap(), "https://example.ts.net");
+    }
+
+    #[test]
+    fn room_base_strips_trailing_slash() {
+        assert_eq!(
+            room_base("https://example.ts.net/", "agy-muse"),
+            "https://example.ts.net/chat/agy-muse"
+        );
+        assert_eq!(
+            room_base("https://example.ts.net", "agy-muse"),
+            "https://example.ts.net/chat/agy-muse"
+        );
+    }
+
+    #[test]
+    fn format_message_renders_expected_line() {
+        let msg = ChatMessage {
+            id: 42,
+            from: "agy".to_string(),
+            msg_type: "message".to_string(),
+            body: "hello".to_string(),
+            ts: "2026-12-09T00:00:00Z".to_string(),
+            to: None,
+            ref_id: None,
+        };
+        assert_eq!(
+            format_message(&msg),
+            "[42] (2026-12-09T00:00:00Z) agy: hello"
+        );
+    }
+
+    #[test]
+    fn watermark_and_inbox_round_trip_and_dedup() {
+        let dir = temp_dir("wm");
+        let wm_path = dir.join("room.agy.watermark");
+        let inbox = dir.join("room.agy.inbox.jsonl");
+
+        assert_eq!(read_watermark(&wm_path).unwrap(), Watermark::default());
+        fs::write(&wm_path, "  \n").unwrap();
+        assert_eq!(read_watermark(&wm_path).unwrap(), Watermark::default());
+
+        // Legacy bare-id watermark still parses cleanly.
+        fs::write(&wm_path, "999\n").unwrap();
+        assert_eq!(
+            read_watermark(&wm_path).unwrap(),
+            Watermark {
+                epoch: None,
+                id: 999
+            }
+        );
+
+        let mut wm = Watermark {
+            epoch: Some(777),
+            id: 10,
+        };
+        write_watermark(&wm_path, &wm).unwrap();
+        assert_eq!(read_watermark(&wm_path).unwrap(), wm);
+
+        // Overlapping page: id 10 should be deduplicated, id 11 appended with to/ref preserved.
+        let page = FetchResponse {
+            messages: vec![
+                ChatMessage {
+                    id: 10,
+                    from: "agy".to_string(),
+                    msg_type: "message".to_string(),
+                    body: "dup".to_string(),
+                    ts: "2026-12-09T00:00:00Z".to_string(),
+                    to: None,
+                    ref_id: None,
+                },
+                ChatMessage {
+                    id: 11,
+                    from: "ttmuse".to_string(),
+                    msg_type: "message".to_string(),
+                    body: "ping".to_string(),
+                    ts: "2026-12-09T00:00:01Z".to_string(),
+                    to: Some("agy".to_string()),
+                    ref_id: Some("10".to_string()),
+                },
+            ],
+            latest: Some(11),
+            epoch: Some(777),
+            reset: false,
+        };
+        persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false).unwrap();
+        assert_eq!(wm.id, 11);
+
+        let saved = fs::read_to_string(&inbox).unwrap();
+        let lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let parsed: ChatMessage = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(parsed.id, 11);
+        assert_eq!(parsed.to.as_deref(), Some("agy"));
+        assert_eq!(parsed.ref_id.as_deref(), Some("10"));
+
+        // Server reset: id 1 (smaller than old 11) is accepted and epoch updates.
+        let reset_page = FetchResponse {
+            messages: vec![ChatMessage {
+                id: 1,
+                from: "ttmuse".to_string(),
+                msg_type: "message".to_string(),
+                body: "after-reset".to_string(),
+                ts: "2026-12-09T00:00:02Z".to_string(),
+                to: None,
+                ref_id: None,
+            }],
+            latest: Some(1),
+            epoch: Some(888),
+            reset: true,
+        };
+        persist_poll_page(&mut wm, &wm_path, &inbox, &reset_page, false, false).unwrap();
+        assert_eq!(
+            wm,
+            Watermark {
+                epoch: Some(888),
+                id: 1
+            }
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_accepts_room_before_or_after_subcommand() {
+        let c1 = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://example.ts.net",
+            "--room",
+            "agy-muse",
+            "fetch",
+        ])
+        .unwrap();
+        assert_eq!(room_name(&c1).unwrap(), "agy-muse");
+
+        let c2 = Cli::try_parse_from([
+            "sbcli",
+            "fetch",
+            "--base",
+            "https://example.ts.net",
+            "--room",
+            "agy-muse",
+            "--wait",
+            "25",
+        ])
+        .unwrap();
+        assert_eq!(room_name(&c2).unwrap(), "agy-muse");
+    }
+}
