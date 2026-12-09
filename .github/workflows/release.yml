@@ -45,15 +45,21 @@ jobs:
         if: startsWith(matrix.asset, 'linux')
         run: sudo apt-get update -q && sudo apt-get install -y -q musl-tools
       - name: Test
-        run: cargo test --release
+        run: |
+          cargo test --release
+          cargo test --manifest-path sbcli/Cargo.toml --release
       - name: Build
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }}
+          cargo build --manifest-path sbcli/Cargo.toml --release --locked --target ${{ matrix.target }}
       - name: Check the binary
         shell: bash
         run: |
           set -euo pipefail
           BIN=target/${{ matrix.target }}/release/openab-sb
+          SBCLI_BIN=sbcli/target/${{ matrix.target }}/release/sbcli
           "$BIN" --version
+          "$SBCLI_BIN" --version
           # The example with every placeholder replaced by a fresh verifier
           # must validate: proves gen-secret and the config loader agree.
           cp openab-sb.toml.example smoke.toml
@@ -66,6 +72,7 @@ jobs:
           rm smoke.toml
           if [[ "${{ matrix.asset }}" == linux-* ]]; then
             file "$BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
+            file "$SBCLI_BIN" | tee /dev/stderr | grep -Eq 'statically linked|static-pie linked'
           fi
       - name: Package
         shell: bash
@@ -74,6 +81,7 @@ jobs:
           NAME="openab-sb-${GITHUB_REF_NAME#v}-${{ matrix.asset }}"
           mkdir -p "$NAME/examples"
           cp target/${{ matrix.target }}/release/openab-sb "$NAME/"
+          cp sbcli/target/${{ matrix.target }}/release/sbcli "$NAME/"
           cp README.md LICENSE openab-sb.toml.example "$NAME/"
           cp docs/SOUTHBOUND-CONTRACT.md "$NAME/"
           cp examples/muse-daemon/sb_daemon.py "$NAME/examples/"
