@@ -7,6 +7,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand};
 use reqwest::blocking::Client;
+use reqwest::Certificate;
 use serde::{Deserialize, Serialize};
 
 const MAX_WAIT_SECS: u64 = 30;
@@ -33,6 +34,10 @@ struct Cli {
     /// Room secret token (overrides --secret-file; prefer --secret-file to avoid exposing secrets in process args)
     #[arg(long, env = "SB_SECRET", global = true)]
     secret: Option<String>,
+
+    /// Extra PEM CA certificate file to trust in addition to OS/webpki roots
+    #[arg(long, env = "SB_CA_CERT", global = true)]
+    ca_cert: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -231,11 +236,18 @@ fn load_secret(cli: &Cli, room: &str) -> Result<String> {
     Ok(trimmed)
 }
 
-fn build_client(timeout_secs: u64) -> Result<Client> {
-    Client::builder()
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .context("failed to build HTTP client")
+fn build_client(timeout_secs: u64, ca_cert: Option<&Path>) -> Result<Client> {
+    let mut builder = Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if let Some(path) = ca_cert {
+        let pem =
+            fs::read(path).with_context(|| format!("failed to read CA cert {}", path.display()))?;
+        let certs = Certificate::from_pem_bundle(&pem)
+            .with_context(|| format!("failed to parse PEM CA cert(s) in {}", path.display()))?;
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
+    }
+    builder.build().context("failed to build HTTP client")
 }
 
 fn room_base(base: &str, room: &str) -> String {
@@ -246,7 +258,13 @@ fn format_message(m: &ChatMessage) -> String {
     format!("[{}] ({}) {}: {}", m.id, m.ts, m.from, m.body)
 }
 
-fn cmd_send(base: &str, room: &str, secret: &str, args: &SendArgs) -> Result<()> {
+fn cmd_send(
+    base: &str,
+    room: &str,
+    secret: &str,
+    ca_cert: Option<&Path>,
+    args: &SendArgs,
+) -> Result<()> {
     let body = match args.body.as_deref() {
         Some("-") | None => {
             let mut buf = String::new();
@@ -261,7 +279,7 @@ fn cmd_send(base: &str, room: &str, secret: &str, args: &SendArgs) -> Result<()>
         bail!("message body is empty");
     }
 
-    let client = build_client(15)?;
+    let client = build_client(15, ca_cert)?;
     let url = format!("{}/send", room_base(base, room));
     let payload = SendRequest {
         from: &args.from,
@@ -317,9 +335,15 @@ fn fetch_once(
     resp.json().context("invalid JSON response from /fetch")
 }
 
-fn cmd_fetch(base: &str, room: &str, secret: &str, args: &FetchArgs) -> Result<()> {
+fn cmd_fetch(
+    base: &str,
+    room: &str,
+    secret: &str,
+    ca_cert: Option<&Path>,
+    args: &FetchArgs,
+) -> Result<()> {
     let wait = args.wait.min(MAX_WAIT_SECS);
-    let client = build_client(wait.saturating_add(15))?;
+    let client = build_client(wait.saturating_add(15), ca_cert)?;
     let url_base = room_base(base, room);
     let data = fetch_once(
         &client, &url_base, secret, args.after, args.epoch, args.limit, wait,
@@ -459,7 +483,13 @@ fn persist_poll_page(
     Ok(())
 }
 
-fn cmd_poll(base: &str, room: &str, secret: &str, args: &PollArgs) -> Result<()> {
+fn cmd_poll(
+    base: &str,
+    room: &str,
+    secret: &str,
+    ca_cert: Option<&Path>,
+    args: &PollArgs,
+) -> Result<()> {
     let session = validate_identifier("session", &args.session)?;
     let wait = args.wait.min(MAX_WAIT_SECS);
     let dir = config_dir()?;
@@ -472,7 +502,7 @@ fn cmd_poll(base: &str, room: &str, secret: &str, args: &PollArgs) -> Result<()>
         .clone()
         .unwrap_or_else(|| dir.join(format!("{room}.{session}.inbox.jsonl")));
 
-    let client = build_client(wait.saturating_add(15))?;
+    let client = build_client(wait.saturating_add(15), ca_cert)?;
     let url_base = room_base(base, room);
     let mut wm = read_watermark(&wm_path)?;
 
@@ -522,10 +552,11 @@ fn main() -> Result<()> {
     let base = base_url(&cli)?;
     let room = room_name(&cli)?;
     let secret = load_secret(&cli, room)?;
+    let ca_cert = cli.ca_cert.as_deref();
     match &cli.command {
-        Command::Send(args) => cmd_send(base, room, &secret, args),
-        Command::Fetch(args) => cmd_fetch(base, room, &secret, args),
-        Command::Poll(args) => cmd_poll(base, room, &secret, args),
+        Command::Send(args) => cmd_send(base, room, &secret, ca_cert, args),
+        Command::Fetch(args) => cmd_fetch(base, room, &secret, ca_cert, args),
+        Command::Poll(args) => cmd_poll(base, room, &secret, ca_cert, args),
     }
 }
 
@@ -716,8 +747,18 @@ mod tests {
             "agy-muse",
             "--wait",
             "25",
+            "--ca-cert",
+            "/tmp/ca.pem",
         ])
         .unwrap();
         assert_eq!(room_name(&c2).unwrap(), "agy-muse");
+        assert_eq!(c2.ca_cert.as_deref(), Some(Path::new("/tmp/ca.pem")));
+    }
+
+    #[test]
+    fn build_client_errors_on_missing_ca_cert() {
+        let missing = Path::new("/nonexistent/sbcli-ca-cert.pem");
+        assert!(build_client(5, Some(missing)).is_err());
+        assert!(build_client(5, None).is_ok());
     }
 }

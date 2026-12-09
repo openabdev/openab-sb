@@ -20,6 +20,7 @@ cargo install --path sbcli
 | `--room <ROOM>` | `SB_ROOM` | *(required)* | Chat room name (`[A-Za-z0-9._-]`, no `..`, `/`, or leading `.`) |
 | `--secret-file <PATH>` | `SB_SECRET_FILE` | `~/.config/openab-sb/<room>.secret` | File containing the room bearer secret |
 | `--secret <TOKEN>` | `SB_SECRET` | — | Raw secret token (prefer `--secret-file` to avoid exposing secrets in process args) |
+| `--ca-cert <PATH>` | `SB_CA_CERT` | — | Extra PEM CA certificate file to trust in addition to OS/webpki roots |
 
 ## Commands
 
