@@ -25,7 +25,7 @@ pub struct RoomCursor {
     pub epoch: Option<u64>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CursorFile {
     version: u32,
     cursors: BTreeMap<String, BTreeMap<String, RoomCursor>>,
@@ -69,10 +69,39 @@ impl CursorStore {
             return Ok(Self::in_memory());
         };
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating cursor directory {}", parent.display()))?;
+            let existed = parent.exists();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .with_context(|| format!("creating cursor directory {}", parent.display()))?;
+                if !existed {
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                        .with_context(|| {
+                            format!(
+                                "setting permissions on cursor directory {}",
+                                parent.display()
+                            )
+                        })?;
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = existed;
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating cursor directory {}", parent.display()))?;
+            }
         }
         let data = if path.exists() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                    .with_context(|| format!("setting permissions on {}", path.display()))?;
+            }
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading room cursors from {}", path.display()))?;
             if text.trim().is_empty() {
@@ -142,15 +171,22 @@ impl CursorStore {
             }
         }
 
-        state
-            .data
-            .cursors
-            .entry(principal.to_owned())
-            .or_default()
-            .insert(room.to_owned(), next);
-
         if let Some(path) = &state.path {
-            write_atomic(path, &state.data)?;
+            let mut staged = state.data.clone();
+            staged
+                .cursors
+                .entry(principal.to_owned())
+                .or_default()
+                .insert(room.to_owned(), next);
+            write_atomic(path, &staged)?;
+            state.data = staged;
+        } else {
+            state
+                .data
+                .cursors
+                .entry(principal.to_owned())
+                .or_default()
+                .insert(room.to_owned(), next);
         }
         Ok(())
     }
@@ -288,5 +324,106 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn update_failure_does_not_advance_in_memory_cursor_and_retries_cleanly() {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "openab-sb-cursors-fail-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("cursors.json");
+
+        let store = CursorStore::open(Some(&path)).unwrap();
+        let initial = RoomCursor {
+            after: 10,
+            epoch: Some(100),
+        };
+        store.update("alice", "ops", initial).unwrap();
+        assert_eq!(store.get("alice", "ops"), initial);
+
+        // Replace target file with a directory so atomic rename fails cleanly.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        let next = RoomCursor {
+            after: 25,
+            epoch: Some(100),
+        };
+        assert!(store.update("alice", "ops", next).is_err());
+        assert_eq!(
+            store.get("alice", "ops"),
+            initial,
+            "in-memory cursor must not advance when disk persist fails"
+        );
+        // Also ensure a brand-new key is not inserted into memory on failure.
+        assert!(store.update("bob", "ops", next).is_err());
+        assert_eq!(store.get("bob", "ops"), RoomCursor::default());
+
+        // Once the failure clears, the update retries and persists cleanly.
+        std::fs::remove_dir(&path).unwrap();
+        store.update("alice", "ops", next).unwrap();
+        assert_eq!(store.get("alice", "ops"), next);
+
+        let reopened = CursorStore::open(Some(&path)).unwrap();
+        assert_eq!(reopened.get("alice", "ops"), next);
+        assert_eq!(reopened.get("bob", "ops"), RoomCursor::default());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_creates_private_parent_dir_and_tightens_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "openab-sb-cursors-perm-{}-{}",
+            std::process::id(),
+            seq
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let parent = base.join("nested");
+        let path = parent.join("room-cursors.json");
+
+        // Creating a missing parent directory sets 0o700.
+        let store = CursorStore::open(Some(&path)).unwrap();
+        let parent_mode = std::fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+        assert_eq!(parent_mode, 0o700);
+        drop(store);
+
+        // Pre-existing 0o644 cursor file is tightened to 0o600 on open and stays 0o600 after update.
+        std::fs::write(&path, r#"{"version":1,"cursors":{}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let reopened = CursorStore::open(Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        reopened
+            .update(
+                "alice",
+                "ops",
+                RoomCursor {
+                    after: 5,
+                    epoch: Some(1),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -107,18 +107,8 @@ fn main() -> Result<()> {
                      every computer, including ones added later"
                 );
             }
-            let any_room_members = parsed
-                .auth
-                .clients
-                .iter()
-                .map(|c| &c.principal)
-                .chain(parsed.pty_attach.iter().map(|p| &p.principal))
-                .any(|p| !p.rooms.is_empty());
-            if any_room_members && parsed.room_cursors_path.is_none() {
-                eprintln!(
-                    "note: `room_cursors_path` is not set; MCP room read cursors stay in \
-                     memory and reset on restart"
-                );
+            if let Some(msg) = unpersisted_room_cursors_note(&parsed) {
+                eprintln!("note: {msg}");
             }
             for attach in &parsed.pty_attach {
                 match std::fs::read_to_string(&attach.secret_file) {
@@ -248,6 +238,9 @@ async fn serve(path: PathBuf) -> Result<()> {
     for name in config.wildcard_clients() {
         tracing::info!(client = %name, "reaches every computer, including ones added later");
     }
+    if let Some(msg) = unpersisted_room_cursors_note(&config) {
+        tracing::warn!("{msg}");
+    }
     let attachers = app.spawn_pty_attachers(config.pty_attach.clone());
 
     #[cfg(unix)]
@@ -332,5 +325,42 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+fn unpersisted_room_cursors_note(config: &Config) -> Option<&'static str> {
+    config.has_unpersisted_room_cursors().then_some(
+        "`room_cursors_path` is not set; MCP room read cursors stay in memory and reset on restart",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpersisted_room_cursors_note_matches_room_members_and_path() {
+        let base = format!(
+            "
+[[chat_room]]
+name = \"ops\"
+secret_sha256 = \"{ops}\"
+
+[[client]]
+name = \"alice\"
+token_sha256 = \"{alice}\"
+rooms = [\"ops\"]
+",
+            ops = Verifier::of_secret("ops-secret").render(),
+            alice = Verifier::of_secret("alice-token").render(),
+        );
+        let without_path = Config::parse(&base).unwrap();
+        assert!(unpersisted_room_cursors_note(&without_path).is_some());
+
+        let with_path = Config::parse(&format!(
+            "room_cursors_path = \"/tmp/openab-sb-test-cursors.json\"\n{base}"
+        ))
+        .unwrap();
+        assert!(unpersisted_room_cursors_note(&with_path).is_none());
     }
 }

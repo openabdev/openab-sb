@@ -10,15 +10,17 @@
 //! other method is refused here rather than forwarded: the switchboard is a
 //! closed gateway for tools, not a generic MCP proxy.
 
-use crate::audit::Audit;
+use crate::audit::{audit_room, Audit};
 use crate::chat::{self, ChatStore};
-use crate::config::{Caller, Timeouts};
+use crate::config::{Auth, Caller, Timeouts};
 use crate::cursors::{CursorStore, RoomCursor};
 use crate::hub::{rpc_error, CallError, Hub, MCP_PROTOCOL_VERSION};
+use parking_lot::RwLock;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
 
 /// Tool the switchboard answers itself, attached or not. Keeps its v1 name for
 /// compatibility and gained a `computer` field.
@@ -42,8 +44,22 @@ pub struct Mcp {
     pub hub: Arc<Hub>,
     pub chat: ChatStore,
     pub cursors: CursorStore,
+    pub auth: Arc<RwLock<Auth>>,
+    pub pty_rooms: Arc<RwLock<HashMap<String, BTreeSet<String>>>>,
+    pub reload_tx: watch::Sender<u64>,
     pub timeouts: Timeouts,
     pub audit: Audit,
+}
+
+enum MemberTicket {
+    Open(chat::Ticket),
+    Denied,
+    Unavailable,
+}
+
+enum StepError {
+    Denied,
+    Message(String),
 }
 
 impl Mcp {
@@ -422,6 +438,92 @@ impl Mcp {
         }
     }
 
+    fn is_room_member(&self, who: &Caller, room: &str) -> bool {
+        if let Some(token) = &who.client_token {
+            let auth = self.auth.read();
+            return auth.clients.iter().any(|client| {
+                client.principal.name == who.principal
+                    && client.token.matches(token)
+                    && client.principal.rooms.contains(room)
+            });
+        }
+        self.pty_rooms
+            .read()
+            .get(&who.principal)
+            .is_some_and(|rooms| rooms.contains(room))
+    }
+
+    fn open_member_for(&self, who: &Caller, room: &str) -> MemberTicket {
+        if !self.is_room_member(who, room) {
+            return MemberTicket::Denied;
+        }
+        match self.chat.open_member(room) {
+            Some(ticket) => MemberTicket::Open(ticket),
+            None => MemberTicket::Unavailable,
+        }
+    }
+
+    fn post_as_member(
+        &self,
+        who: &Caller,
+        room: &str,
+        post: chat::Post,
+    ) -> Result<chat::Message, MemberTicket> {
+        if let Some(token) = &who.client_token {
+            let auth = self.auth.read();
+            let allowed = auth.clients.iter().any(|client| {
+                client.principal.name == who.principal
+                    && client.token.matches(token)
+                    && client.principal.rooms.contains(room)
+            });
+            if !allowed {
+                return Err(MemberTicket::Denied);
+            }
+            let ticket = self
+                .chat
+                .open_member(room)
+                .ok_or(MemberTicket::Unavailable)?;
+            return self
+                .chat
+                .post(&ticket, post)
+                .ok_or(MemberTicket::Unavailable);
+        }
+        let pty_rooms = self.pty_rooms.read();
+        let allowed = pty_rooms
+            .get(&who.principal)
+            .is_some_and(|rooms| rooms.contains(room));
+        if !allowed {
+            return Err(MemberTicket::Denied);
+        }
+        let ticket = self
+            .chat
+            .open_member(room)
+            .ok_or(MemberTicket::Unavailable)?;
+        self.chat
+            .post(&ticket, post)
+            .ok_or(MemberTicket::Unavailable)
+    }
+
+    fn deny_room(&self, who: &Caller, id: Value, room: &str, tool: &str) -> Value {
+        self.audit.event(
+            "room_denied",
+            json!({
+                "principal": who.principal,
+                "room": audit_room(room),
+                "tool": tool,
+            }),
+        );
+        tool_result(
+            id,
+            format!(
+                "caller `{}` is not a member of room `{room}`",
+                who.principal
+            ),
+            None,
+            true,
+        )
+    }
+
     async fn call_room_tool(
         &self,
         who: &Caller,
@@ -434,20 +536,8 @@ impl Mcp {
         let Some(room) = args.get("room").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "`room` must be a string");
         };
-        if !who.rooms.contains(room) {
-            self.audit.event(
-                "room_denied",
-                json!({ "principal": who.principal, "room": room, "tool": tool }),
-            );
-            return tool_result(
-                id,
-                format!(
-                    "caller `{}` is not a member of room `{room}`",
-                    who.principal
-                ),
-                None,
-                true,
-            );
+        if !self.is_room_member(who, room) {
+            return self.deny_room(who, id, room, tool);
         }
 
         match tool {
@@ -512,19 +602,12 @@ impl Mcp {
         if let Err(problem) = chat::validate(&post) {
             return tool_result(id, problem, None, true);
         }
-        let Some(ticket) = self.chat.open_member(room) else {
-            return tool_result(
-                id,
-                format!(
-                    "caller `{}` is not a member of room `{room}`",
-                    who.principal
-                ),
-                None,
-                true,
-            );
-        };
-        let Some(message) = self.chat.post(&ticket, post) else {
-            return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+        let message = match self.post_as_member(who, room, post) {
+            Ok(message) => message,
+            Err(MemberTicket::Denied) => return self.deny_room(who, id, room, ROOM_SEND_TOOL),
+            Err(MemberTicket::Unavailable | MemberTicket::Open(_)) => {
+                return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+            }
         };
         self.audit.event(
             "chat_send",
@@ -558,21 +641,14 @@ impl Mcp {
                 _ => return rpc_error(id, -32602, "`limit` must be a positive integer"),
             },
         };
-        let Some(ticket) = self.chat.open_member(room) else {
-            return tool_result(
-                id,
-                format!(
-                    "caller `{}` is not a member of room `{room}`",
-                    who.principal
-                ),
-                None,
-                true,
-            );
+        let ticket = match self.open_member_for(who, room) {
+            MemberTicket::Open(ticket) => ticket,
+            MemberTicket::Denied => return self.deny_room(who, id, room, ROOM_FETCH_TOOL),
+            MemberTicket::Unavailable => {
+                return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+            }
         };
-        match self
-            .fetch_unread_step(&who.principal, room, &ticket, limit)
-            .await
-        {
+        match self.fetch_unread_step(who, room, &ticket, limit).await {
             Ok((messages, latest, epoch)) => {
                 self.audit.event(
                     "room_fetch",
@@ -591,7 +667,8 @@ impl Mcp {
                 });
                 tool_result(id, payload.to_string(), Some(payload), false)
             }
-            Err(problem) => tool_result(id, problem, None, true),
+            Err(StepError::Denied) => self.deny_room(who, id, room, ROOM_FETCH_TOOL),
+            Err(StepError::Message(problem)) => tool_result(id, problem, None, true),
         }
     }
 
@@ -619,17 +696,18 @@ impl Mcp {
         };
 
         let deadline = tokio::time::Instant::now() + wait;
+        let mut reload_rx = self.reload_tx.subscribe();
         loop {
-            let Some(ticket) = self.chat.open_member(room) else {
-                return tool_result(
-                    id,
-                    format!(
-                        "caller `{}` is not a member of room `{room}`",
-                        who.principal
-                    ),
-                    None,
-                    true,
-                );
+            // Mark any reload before checking live membership so a reload
+            // landing between the check and `select!` wakes the wait at once.
+            let _ = reload_rx.borrow_and_update();
+
+            let ticket = match self.open_member_for(who, room) {
+                MemberTicket::Open(ticket) => ticket,
+                MemberTicket::Denied => return self.deny_room(who, id, room, ROOM_POLL_TOOL),
+                MemberTicket::Unavailable => {
+                    return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+                }
             };
             // Subscribe before reading so a post landing during or right after
             // the fetch below marks `rx` as changed and wakes the next loop.
@@ -639,11 +717,12 @@ impl Mcp {
             let _ = rx.borrow_and_update();
 
             let (messages, latest, epoch) = match self
-                .fetch_unread_step(&who.principal, room, &ticket, chat::DEFAULT_FETCH_LIMIT)
+                .fetch_unread_step(who, room, &ticket, chat::DEFAULT_FETCH_LIMIT)
                 .await
             {
                 Ok(result) => result,
-                Err(problem) => return tool_result(id, problem, None, true),
+                Err(StepError::Denied) => return self.deny_room(who, id, room, ROOM_POLL_TOOL),
+                Err(StepError::Message(problem)) => return tool_result(id, problem, None, true),
             };
 
             if !messages.is_empty() || wait.is_zero() || tokio::time::Instant::now() >= deadline {
@@ -667,58 +746,30 @@ impl Mcp {
 
             let _parked = self.chat.park();
             tokio::select! {
-                () = ticket.revoked() => {
-                    if self.chat.is_shutting_down() || self.chat.open_member(room).is_none() {
-                        return tool_result(id, format!("room `{room}` is unavailable"), None, true);
-                    }
-                }
-                changed = rx.changed() => {
-                    if changed.is_err() && (self.chat.is_shutting_down() || self.chat.open_member(room).is_none()) {
-                        return tool_result(id, format!("room `{room}` is unavailable"), None, true);
-                    }
-                }
-                () = tokio::time::sleep_until(deadline) => {
-                    // Check one final time in case a post landed right at the deadline.
-                    if let Ok((messages, latest, epoch)) = self
-                        .fetch_unread_step(&who.principal, room, &ticket, chat::DEFAULT_FETCH_LIMIT)
-                        .await
-                    {
-                        self.audit.event(
-                            "room_poll",
-                            json!({
-                                "principal": who.principal,
-                                "room": room,
-                                "count": messages.len(),
-                                "latest": latest,
-                            }),
-                        );
-                        let payload = json!({
-                            "room": room,
-                            "messages": messages,
-                            "latest": latest,
-                            "epoch": epoch,
-                        });
-                        return tool_result(id, payload.to_string(), Some(payload), false);
-                    }
-                    return tool_result(id, format!("room `{room}` is unavailable"), None, true);
-                }
+                () = ticket.revoked() => {}
+                _ = rx.changed() => {}
+                _ = reload_rx.changed() => {}
+                () = tokio::time::sleep_until(deadline) => {}
             }
         }
     }
 
     async fn fetch_unread_step(
         &self,
-        principal: &str,
+        who: &Caller,
         room: &str,
         ticket: &chat::Ticket,
         limit: usize,
-    ) -> Result<(Vec<Arc<chat::Message>>, u64, u64), String> {
-        let lock = self.cursors.step_lock(principal, room);
+    ) -> Result<(Vec<Arc<chat::Message>>, u64, u64), StepError> {
+        let lock = self.cursors.step_lock(&who.principal, room);
         let _guard = lock.lock().await;
         loop {
-            let cursor = self.cursors.get(principal, room);
+            if !self.is_room_member(who, room) {
+                return Err(StepError::Denied);
+            }
+            let cursor = self.cursors.get(&who.principal, room);
             let Some(page) = self.chat.fetch(ticket, cursor.after, cursor.epoch, limit) else {
-                return Err(format!("room `{room}` is unavailable"));
+                return Err(StepError::Message(format!("room `{room}` is unavailable")));
             };
             let next_cursor = if let Some(last) = page.messages.last() {
                 RoomCursor {
@@ -734,16 +785,29 @@ impl Mcp {
                 cursor
             };
             if next_cursor != cursor {
-                if let Err(error) = self.cursors.update(principal, room, next_cursor) {
-                    tracing::error!(%error, principal, room, "failed to persist room cursor");
-                    return Err("failed to persist room cursor".to_owned());
+                if !self.is_room_member(who, room) {
+                    return Err(StepError::Denied);
                 }
+                if let Err(error) = self.cursors.update(&who.principal, room, next_cursor) {
+                    tracing::error!(
+                        %error,
+                        principal = %who.principal,
+                        room,
+                        "failed to persist room cursor"
+                    );
+                    return Err(StepError::Message(
+                        "failed to persist room cursor".to_owned(),
+                    ));
+                }
+            }
+            if !self.is_room_member(who, room) {
+                return Err(StepError::Denied);
             }
             let page_len = page.messages.len();
             let visible: Vec<Arc<chat::Message>> = page
                 .messages
                 .into_iter()
-                .filter(|m| m.from != principal)
+                .filter(|m| m.from != who.principal)
                 .collect();
             if !visible.is_empty() || page_len < limit {
                 return Ok((visible, page.latest, page.epoch));

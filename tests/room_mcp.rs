@@ -1011,3 +1011,305 @@ rooms = ["ops"]
     }
     let _ = pod_shutdown.send(());
 }
+
+#[tokio::test]
+async fn room_poll_immediately_denies_when_client_membership_revoked_by_reload() {
+    let dir = TempDir::new("revoke-poll");
+    let audit_path = dir.path.join("audit.jsonl");
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb_with_audit(&mixed_config(None, Some(&audit_path)), audit).await;
+
+    // `bob` starts a long `room_poll` on `ops` (25s wait).
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://{poll_addr}/mcp"))
+            .bearer_auth(BOB_TOKEN)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "room_poll", "arguments": { "room": "ops", "wait_secs": 25 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
+    // Reload config moving `bob` out of `ops` (to `dev`), while `ops` remains active.
+    let reloaded_toml = format!(
+        r#"
+[[computer]]
+name = "m1"
+secret_sha256 = "{m1}"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{ops}"
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = "{dev}"
+
+[[client]]
+name = "alice"
+token_sha256 = "{alice}"
+default_computer = "m1"
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops", "dev"]
+
+[[client]]
+name = "bob"
+token_sha256 = "{bob}"
+rooms = ["dev"]
+"#,
+        m1 = verifier(M1_SECRET),
+        ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
+        alice = verifier(ALICE_TOKEN),
+        bob = verifier(BOB_TOKEN),
+    );
+    let fresh = Config::parse(&reloaded_toml).unwrap();
+    sb.app.reload_auth(fresh.auth, &fresh.pty_attach);
+
+    // Post to `ops` immediately after reload: `bob` must NOT receive this message!
+    sb.call_tool(
+        ALICE_TOKEN,
+        "room_send",
+        json!({ "room": "ops", "body": "post-revoke-secret" }),
+    )
+    .await;
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), poll_task)
+        .await
+        .expect("room_poll did not wake immediately on membership revocation")
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("not a member of room `ops`"),
+        "unexpected denial text: {text}"
+    );
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audit_text.contains("\"event\":\"room_denied\""),
+        "expected room_denied audit line: {audit_text}"
+    );
+}
+
+#[tokio::test]
+async fn room_poll_immediately_denies_when_client_token_rotated_or_removed() {
+    let sb = start_sb(&mixed_config(None, None)).await;
+
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(format!("http://{poll_addr}/mcp"))
+            .bearer_auth(BOB_TOKEN)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "room_poll", "arguments": { "room": "ops", "wait_secs": 25 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
+    // Rotate `bob`'s token while keeping `bob` in `ops`.
+    let rotated_toml = format!(
+        r#"
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{ops}"
+
+[[client]]
+name = "alice"
+token_sha256 = "{alice}"
+rooms = ["ops"]
+
+[[client]]
+name = "bob"
+token_sha256 = "{new_bob}"
+rooms = ["ops"]
+"#,
+        ops = verifier(OPS_ROOM_SECRET),
+        alice = verifier(ALICE_TOKEN),
+        new_bob = verifier("room-mcp-bob-rotated-token"),
+    );
+    let fresh = Config::parse(&rotated_toml).unwrap();
+    sb.app.reload_auth(fresh.auth, &fresh.pty_attach);
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), poll_task)
+        .await
+        .expect("room_poll did not wake on token rotation")
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not a member of room `ops`"));
+}
+
+#[tokio::test]
+async fn pty_attach_room_poll_immediately_denies_when_membership_revoked_by_reload() {
+    let dir = TempDir::new("pty-revoke-poll");
+    let secret_file = dir.path.join("pty.secret");
+    std::fs::write(&secret_file, "pty-revoke-secret").unwrap();
+    let (pod_addr, pod, pod_shutdown) = FakePtyPod::start("pty-revoke-secret").await;
+
+    let toml = format!(
+        r#"
+[[computer]]
+name = "m1"
+secret_sha256 = "{m1}"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{ops}"
+
+[[client]]
+name = "alice"
+token_sha256 = "{alice}"
+rooms = ["ops"]
+
+[[pty_attach]]
+name = "kiro-direct"
+computer = "m1"
+tools = ["sys_info"]
+url = "ws://{pod_addr}/tools/attach/laptop"
+secret_file = "{secret_file}"
+rooms = ["ops"]
+"#,
+        m1 = verifier(M1_SECRET),
+        ops = verifier(OPS_ROOM_SECRET),
+        alice = verifier(ALICE_TOKEN),
+        secret_file = secret_file.display(),
+    );
+    let sb = start_sb(&toml).await;
+    let attachers = sb
+        .app
+        .spawn_pty_attachers(Config::parse(&toml).unwrap().pty_attach);
+    pod.wait_connected().await;
+
+    let pod_mcp = format!("http://{pod_addr}/mcp");
+    let poll_task = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(&pod_mcp)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "room_poll", "arguments": { "room": "ops", "wait_secs": 25 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
+    // Reload config removing `rooms` from `kiro-direct`.
+    let revoked_toml = format!(
+        r#"
+[[computer]]
+name = "m1"
+secret_sha256 = "{m1}"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{ops}"
+
+[[client]]
+name = "alice"
+token_sha256 = "{alice}"
+rooms = ["ops"]
+
+[[pty_attach]]
+name = "kiro-direct"
+computer = "m1"
+tools = ["sys_info"]
+url = "ws://{pod_addr}/tools/attach/laptop"
+secret_file = "{secret_file}"
+"#,
+        m1 = verifier(M1_SECRET),
+        ops = verifier(OPS_ROOM_SECRET),
+        alice = verifier(ALICE_TOKEN),
+        secret_file = secret_file.display(),
+    );
+    let fresh = Config::parse(&revoked_toml).unwrap();
+    sb.app.reload_auth(fresh.auth, &fresh.pty_attach);
+
+    let resp = tokio::time::timeout(Duration::from_secs(2), poll_task)
+        .await
+        .expect("pty room_poll did not wake immediately on reload")
+        .unwrap();
+    assert_eq!(resp["result"]["isError"], true, "{resp}");
+    assert!(resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("not a member of room `ops`"));
+
+    for h in attachers {
+        h.abort();
+    }
+    let _ = pod_shutdown.send(());
+}
+
+#[tokio::test]
+async fn room_denied_audit_sanitizes_untrusted_room_name() {
+    let dir = TempDir::new("sanitize-room");
+    let audit_path = dir.path.join("audit.jsonl");
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb_with_audit(&mixed_config(None, Some(&audit_path)), audit).await;
+
+    let dirty_room = format!("ops\n\r\t\x00-{}", "x".repeat(200));
+    let denied = sb
+        .call_tool(BOB_TOKEN, "room_fetch", json!({ "room": dirty_room }))
+        .await;
+    assert_eq!(denied["result"]["isError"], true, "{denied}");
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let denied_event: Value = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|v| v["event"] == "room_denied")
+        .expect("missing room_denied event");
+    let logged_room = denied_event["room"].as_str().unwrap();
+    assert!(!logged_room.chars().any(char::is_control));
+    assert_eq!(logged_room.chars().count(), 64);
+    assert!(logged_room.starts_with("ops-"));
+}

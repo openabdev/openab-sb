@@ -263,6 +263,7 @@ impl Principal {
                     rooms: self.rooms.clone(),
                     max_inflight: self.max_inflight,
                     wildcard: self.computers.is_any(),
+                    client_token: None,
                 })
             }
             None => match &self.default_computer {
@@ -275,6 +276,7 @@ impl Principal {
                         rooms: self.rooms.clone(),
                         max_inflight: self.max_inflight,
                         wildcard: self.computers.is_any(),
+                        client_token: None,
                     })
                 }
                 None => (!self.rooms.is_empty()).then(|| Caller {
@@ -284,6 +286,7 @@ impl Principal {
                     rooms: self.rooms.clone(),
                     max_inflight: self.max_inflight,
                     wildcard: false,
+                    client_token: None,
                 }),
             },
         }
@@ -301,6 +304,9 @@ pub struct Caller {
     pub max_inflight: Option<usize>,
     /// The principal's `computers` is `"*"`.
     pub wildcard: bool,
+    /// For `[[client]]` requests, the token verifier that authenticated the
+    /// caller, used to verify live room membership across SIGHUP reloads.
+    pub client_token: Option<Verifier>,
 }
 
 #[derive(Debug, Clone)]
@@ -314,6 +320,16 @@ pub struct Computer {
 pub struct Client {
     pub principal: Principal,
     pub token: Verifier,
+}
+
+impl Client {
+    /// Resolve one request's computer for this `[[client]]`, recording the
+    /// authenticated token verifier for live room-membership checks.
+    pub fn resolve(&self, computer: Option<&str>) -> Option<Caller> {
+        let mut caller = self.principal.resolve(computer)?;
+        caller.client_token = Some(self.token.clone());
+        Some(caller)
+    }
 }
 
 /// One chat room (issue #26): a name and the verifier of its shared secret.
@@ -728,6 +744,19 @@ impl Config {
             .map(|c| c.name.as_str())
             .filter(|name| !used.contains(name))
             .collect()
+    }
+
+    /// Whether any `[[client]]` or `[[pty_attach]]` has `rooms` configured
+    /// while `room_cursors_path` is unset.
+    pub fn has_unpersisted_room_cursors(&self) -> bool {
+        let any_room_members = self
+            .auth
+            .clients
+            .iter()
+            .map(|c| &c.principal)
+            .chain(self.pty_attach.iter().map(|p| &p.principal))
+            .any(|p| !p.rooms.is_empty());
+        any_room_members && self.room_cursors_path.is_none()
     }
 }
 
