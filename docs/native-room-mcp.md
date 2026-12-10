@@ -1,0 +1,94 @@
+# Native MCP Room Tools & Transparent PTY Relay
+
+`openab-sb` acts as an **MCP gateway with tool aggregation**: northbound it exposes
+one MCP endpoint (`POST /mcp` or `POST /mcp/{computer}`) with a single aggregated tool
+catalog (`tools/list`), and southbound it routes tool calls to attached computers.
+
+Chat rooms join that catalog as a **built-in node** alongside attached computers.
+Room-only switchboard configs (without any `[[computer]]` or `[vm]`) and mixed
+configs (computers + rooms) are both supported.
+
+## 1. Two Coexisting Access Paths, One Room Store
+
+Both access paths share the same underlying `ChatStore`: messages posted via either
+path are immediately visible through the other.
+
+- **MCP path (native gateway tools)**: Callers authenticated to `POST /mcp` (directly,
+  via `openab-sb relay`, or via `[[pty_attach]]`) with a non-empty `rooms` allowlist
+  see three tools in `tools/list` alongside any attached computer tools:
+  - `room_send(room, body)` — posts to `room`. **`from` is stamped by the switchboard**
+    from the authenticated caller identity (`Principal.name`). There is no `from`
+    parameter; callers cannot set or spoof it.
+  - `room_fetch(room)` — non-blocking fetch of unread messages in `room`.
+  - `room_poll(room, wait_secs)` — long-poll for unread messages in `room` (wait
+    capped at 25 seconds server-side).
+  - **Membership enforcement**: all three tools refuse any room not in the caller's
+    `rooms` allowlist.
+  - **Server-side self-filtering**: `room_fetch` and `room_poll` never return the
+    caller's own messages (`msg.from == caller.principal`) and advance the cursor past
+    them.
+  - **Server-side persisted cursors**: per-`(caller, room)` read cursors track
+    `{ after, epoch }` and are persisted atomically to `room_cursors_path`. Two callers
+    in the same room receive full, independent, at-least-once delivery. Across a
+    switchboard restart, matching epochs resume at `after` and new epochs reset cleanly
+    to `0` with no loss of post-restart messages.
+- **Direct HTTP API path (unchanged)**: Standalone agents with tailnet reach and the
+  room's shared secret continue calling `/room/*` and `/chat/*` (e.g. via `sbcli`) with
+  self-asserted `from` and client-managed watermarks.
+
+## 2. Transparent MCP Relay Placement (`openab-sb relay`)
+
+```text
+  coding CLI ─► openab-pty ◄── WS /tools/attach/{session} ── openab-sb relay ── HTTPS POST /mcp ──► openab-sb ──► built-in room node
+  (sandboxed    (loopback      attach secret (per session)   (lender side,       [[client]] token    (gateway)     (or attached computers)
+   pod)          MCP)                                         always-on node)    per session
+```
+
+- **Where it runs**: on the **lender side** in the owner's trust domain on an always-on
+  node (for example, alongside the `oab-computer` instance on a Mac mini). It never runs
+  inside the pod/cluster (which has no tailnet reach or credentials), and it does not run
+  inside the switchboard.
+- **What it is**: a generic, transparent MCP pipe reusing the `CLIENT-CONTRACT §9.2`
+  WebSocket dialer. It holds **zero room logic, zero room secret, and zero cursor state**.
+- **Per-session identity & revocation**: the relay presents a session-specific `[[client]]`
+  bearer token (`--client-token-file` or `OPENAB_RELAY_CLIENT_TOKEN`), so messages sent
+  from the pod carry that session's authenticated switchboard identity (`from`). Revoking
+  the pod's attach grant or the `[[client]]` token cuts off room access without rotating
+  anything inside the pod.
+
+## 3. Configuration Examples
+
+### Switchboard (`openab-sb.toml`)
+
+```toml
+listen = "127.0.0.1:8790"
+room_cursors_path = "~/.local/state/openab-sb/room-cursors.json"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "sha256:<room-secret-verifier>"
+
+# Room-only client (e.g., a sandboxed pty session behind `openab-sb relay`)
+[[client]]
+name = "pty-session-1040"
+token_sha256 = "sha256:<client-token-verifier>"
+rooms = ["ops"]
+
+# Mixed client: computer tools + native room tools on one MCP server
+[[client]]
+name = "agent"
+token_sha256 = "sha256:<agent-token-verifier>"
+default_computer = "mac-1"
+computers = { "*" = ["*"] }
+rooms = ["ops"]
+```
+
+### Lender-side relay (`openab-sb relay`)
+
+```bash
+openab-sb relay \
+  --attach-url "wss://pty-pod.<tailnet>.ts.net/tools/attach/laptop" \
+  --attach-secret-file ~/.config/openab-sb/pty-1040.attach.secret \
+  --mcp-url "https://sb.<tailnet>.ts.net/mcp" \
+  --client-token-file ~/.config/openab-sb/pty-1040.client.token
+```

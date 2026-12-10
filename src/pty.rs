@@ -93,6 +93,69 @@ impl Attacher {
     }
 }
 
+/// Public parameters for [`run_ws_attach_loop`], shared by `[[pty_attach]]`
+/// and the lender-side `openab-sb relay`.
+#[derive(Debug, Clone)]
+pub struct WsAttachTarget {
+    pub name: String,
+    pub url: String,
+    pub secret_file: PathBuf,
+    pub max_concurrent: usize,
+}
+
+/// Lifecycle callbacks for [`run_ws_attach_loop`].
+pub trait WsAttachHooks: Send + Sync {
+    fn on_connected(&self) {}
+    fn on_disconnected(&self, _code: Option<u16>) {}
+    fn on_stopped(&self, _code: u16) {}
+    fn on_refused(&self, _status: u16) {}
+}
+
+struct PtyHooks {
+    attacher: Arc<Attacher>,
+    audit: Audit,
+}
+
+impl WsAttachHooks for PtyHooks {
+    fn on_connected(&self) {
+        let lent = self.attacher.caller().computer;
+        self.audit.event(
+            "pty_attach",
+            json!({ "attach": self.attacher.name, "computer": lent }),
+        );
+        tracing::info!(
+            attach = %self.attacher.name,
+            computer = ?lent,
+            "lent access to an openab-pty session"
+        );
+    }
+
+    fn on_disconnected(&self, code: Option<u16>) {
+        self.audit.event(
+            "pty_detach",
+            json!({
+                "attach": self.attacher.name,
+                "computer": self.attacher.caller().computer,
+                "code": code,
+            }),
+        );
+    }
+
+    fn on_stopped(&self, code: u16) {
+        self.audit.event(
+            "pty_attach_stopped",
+            json!({ "attach": self.attacher.name, "code": code }),
+        );
+    }
+
+    fn on_refused(&self, status: u16) {
+        self.audit.event(
+            "pty_attach_refused",
+            json!({ "attach": self.attacher.name, "status": status }),
+        );
+    }
+}
+
 /// Apply a reloaded `[[pty_attach]]` list to the attachers already running.
 ///
 /// Names are unique across a config, so one block matches at most one
@@ -129,7 +192,7 @@ pub fn relabel(attachers: &[Arc<Attacher>], fresh: &[PtyAttach]) {
         };
         let mut live = attacher.caller.write();
         if live.computer != caller.computer {
-            tracing::info!(attach = %attacher.name, from = %live.computer, to = %caller.computer,
+            tracing::info!(attach = %attacher.name, from = ?live.computer, to = ?caller.computer,
                            "[[pty_attach]] now lends another computer");
         }
         *live = caller;
@@ -156,23 +219,42 @@ pub fn spawn(
         return None;
     };
     let attacher = Arc::new(attacher);
-    let handle = tokio::spawn(run(mcp, attacher.clone(), audit));
+    let target = WsAttachTarget {
+        name: attacher.name.clone(),
+        url: attacher.url.clone(),
+        secret_file: attacher.secret_file.clone(),
+        max_concurrent: MAX_CONCURRENT_POD_REQUESTS,
+    };
+    let hooks = PtyHooks {
+        attacher: attacher.clone(),
+        audit,
+    };
+    let for_handle = attacher.clone();
+    let handle = tokio::spawn(run_ws_attach_loop(target, hooks, move |request| {
+        let mcp = mcp.clone();
+        let caller = for_handle.caller();
+        async move { mcp.handle(&caller, request).await }
+    }));
     Some((attacher, handle))
 }
 
-async fn run(mcp: Mcp, attacher: Arc<Attacher>, audit: Audit) {
-    let name = attacher.name.clone();
+/// Reconnect loop for `CLIENT-CONTRACT §9.2` (`WS /tools/attach/{session}`),
+/// shared between switchboard `[[pty_attach]]` and `openab-sb relay`.
+pub async fn run_ws_attach_loop<H, F, Fut>(target: WsAttachTarget, hooks: H, handle: F)
+where
+    H: WsAttachHooks,
+    F: Fn(Value) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = Option<Value>> + Send + 'static,
+{
+    let name = target.name.clone();
     let mut backoff = BACKOFF_START;
     loop {
         let started = Instant::now();
-        let ended = dial_once(&mcp, &attacher, &audit).await;
+        let ended = dial_once(&target, &hooks, &handle).await;
         let wait = match &ended {
             Ended::Closed(Some(code)) if is_stop_code(*code) => {
                 tracing::info!(attach = %name, code, "openab-pty ended the attach; not redialling");
-                audit.event(
-                    "pty_attach_stopped",
-                    json!({ "attach": name, "code": code }),
-                );
+                hooks.on_stopped(*code);
                 return;
             }
             Ended::Closed(code) => {
@@ -187,10 +269,7 @@ async fn run(mcp: Mcp, attacher: Arc<Attacher>, audit: Audit) {
             // at five failed upgrades a minute).
             Ended::Refused(status) if is_credential_refusal(*status) => {
                 tracing::warn!(attach = %name, status, "openab-pty refused the attach; waiting for a fresh grant");
-                audit.event(
-                    "pty_attach_refused",
-                    json!({ "attach": name, "status": status }),
-                );
+                hooks.on_refused(*status);
                 BACKOFF_MAX
             }
             // Any other status came from whatever fronts the pod (a 502 from
@@ -212,13 +291,18 @@ async fn run(mcp: Mcp, attacher: Arc<Attacher>, audit: Audit) {
     }
 }
 
-async fn dial_once(mcp: &Mcp, attacher: &Arc<Attacher>, audit: &Audit) -> Ended {
+async fn dial_once<H, F, Fut>(target: &WsAttachTarget, hooks: &H, handle: &F) -> Ended
+where
+    H: WsAttachHooks,
+    F: Fn(Value) -> Fut + Send + Sync + Clone + 'static,
+    Fut: std::future::Future<Output = Option<Value>> + Send + 'static,
+{
     // Re-read every dial so a rotated secret heals without a restart.
-    let secret = match std::fs::read_to_string(&attacher.secret_file) {
+    let secret = match std::fs::read_to_string(&target.secret_file) {
         Ok(text) => text.trim().to_owned(),
-        Err(error) => return Ended::Failed(format!("{}: {error}", attacher.secret_file.display())),
+        Err(error) => return Ended::Failed(format!("{}: {error}", target.secret_file.display())),
     };
-    let mut request = match attacher.url.as_str().into_client_request() {
+    let mut request = match target.url.as_str().into_client_request() {
         Ok(request) => request,
         Err(error) => return Ended::Failed(error.to_string()),
     };
@@ -237,13 +321,7 @@ async fn dial_once(mcp: &Mcp, attacher: &Arc<Attacher>, audit: &Audit) -> Ended 
             Err(error) => return Ended::Failed(error.to_string()),
         };
 
-    let name = attacher.name.clone();
-    // Only a label for the audit line: the policy this socket serves is read
-    // again for every request below.
-    let lent = attacher.caller().computer;
-    audit.event("pty_attach", json!({ "attach": name, "computer": lent }));
-    tracing::info!(attach = %name, computer = %lent,
-                   "lent a computer to an openab-pty session");
+    hooks.on_connected();
 
     let (mut sink, mut stream) = socket.split();
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
@@ -256,7 +334,7 @@ async fn dial_once(mcp: &Mcp, attacher: &Arc<Attacher>, audit: &Audit) -> Ended 
         let _ = sink.close().await;
     });
 
-    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_POD_REQUESTS));
+    let permits = Arc::new(Semaphore::new(target.max_concurrent.max(1)));
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.tick().await;
     let mut last_heard = Instant::now();
@@ -284,14 +362,11 @@ async fn dial_once(mcp: &Mcp, attacher: &Arc<Attacher>, audit: &Audit) -> Ended 
                         }
                         continue;
                     };
-                    let mcp = mcp.clone();
-                    // Per request, not per socket: a SIGHUP between two frames
-                    // moves this call onto the computer the config now names.
-                    let caller = attacher.caller();
+                    let handle = handle.clone();
                     let out = out_tx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        if let Some(response) = mcp.handle(&caller, request).await {
+                        if let Some(response) = handle(request).await {
                             let _ = out.send(Message::Text(response.to_string().into())).await;
                         }
                     });
@@ -309,11 +384,11 @@ async fn dial_once(mcp: &Mcp, attacher: &Arc<Attacher>, audit: &Audit) -> Ended 
     };
     drop(out_tx);
     writer.abort();
-    audit.event(
-        "pty_detach",
-        json!({ "attach": name, "computer": attacher.caller().computer,
-                "code": match &ended { Ended::Closed(c) => *c, _ => None } }),
-    );
+    let code = match &ended {
+        Ended::Closed(c) => *c,
+        _ => None,
+    };
+    hooks.on_disconnected(code);
     ended
 }
 
@@ -383,19 +458,19 @@ tools = {tools}
     #[test]
     fn a_reload_points_a_running_attach_at_the_renamed_computer() {
         let live = running(&block("m1", URL, r#"["*"]"#));
-        assert_eq!(live[0].caller().computer, "m1");
+        assert_eq!(live[0].caller().computer.as_deref(), Some("m1"));
         relabel(&live, &[block("macmini", URL, r#"["*"]"#)]);
-        assert_eq!(live[0].caller().computer, "macmini");
+        assert_eq!(live[0].caller().computer.as_deref(), Some("macmini"));
     }
 
     #[test]
     fn a_reload_swaps_the_allowlist_and_the_per_caller_cap_too() {
         let live = running(&block("m1", URL, r#"["*"]"#));
-        assert!(live[0].caller().tools.allows("bash"));
+        assert!(live[0].caller().tools.as_ref().unwrap().allows("bash"));
         relabel(&live, &[block("m1", URL, r#"["sys_info"]"#)]);
         let caller = live[0].caller();
-        assert!(caller.tools.allows("sys_info"));
-        assert!(!caller.tools.allows("bash"));
+        assert!(caller.tools.as_ref().unwrap().allows("sys_info"));
+        assert!(!caller.tools.as_ref().unwrap().allows("bash"));
     }
 
     /// `url` and `secret_file` belong to the socket that is already dialled, so
@@ -414,8 +489,8 @@ tools = {tools}
             )],
         );
         let caller = live[0].caller();
-        assert_eq!(caller.computer, "macmini");
-        assert!(!caller.tools.allows("bash"));
+        assert_eq!(caller.computer.as_deref(), Some("macmini"));
+        assert!(!caller.tools.as_ref().unwrap().allows("bash"));
         assert_eq!(live[0].url, URL, "the dial target is not swapped live");
     }
 
@@ -423,7 +498,7 @@ tools = {tools}
     fn a_block_that_is_gone_leaves_its_running_attach_as_it_was() {
         let live = running(&block("m1", URL, r#"["*"]"#));
         relabel(&live, &[]);
-        assert_eq!(live[0].caller().computer, "m1");
+        assert_eq!(live[0].caller().computer.as_deref(), Some("m1"));
     }
 
     #[test]

@@ -207,6 +207,8 @@ struct Room {
     epoch: u64,
     next_id: u64,
     live: broadcast::Sender<Arc<Message>>,
+    /// Latest message id published for lock-free MCP `room_poll` wakeups.
+    latest_watch: watch::Sender<u64>,
     /// Dropped with the generation; every ticket of it watches this.
     alive: watch::Sender<()>,
 }
@@ -222,6 +224,7 @@ impl Room {
             epoch,
             next_id: epoch,
             live,
+            latest_watch: watch::channel(0).0,
             alive: watch::channel(()).0,
         }
     }
@@ -382,6 +385,29 @@ impl ChatStore {
         })
     }
 
+    /// A ticket for an already-authenticated switchboard MCP caller whose
+    /// room membership allowlist grants access to `room`.
+    pub fn open_member(&self, room: &str) -> Option<Ticket> {
+        let inner = self.inner.read();
+        if inner.closed {
+            return None;
+        }
+        let entry = inner.rooms.get(room)?;
+        Some(Ticket {
+            room: room.to_owned(),
+            generation: entry.generation,
+            epoch: entry.epoch,
+            alive: entry.alive.subscribe(),
+        })
+    }
+
+    /// Watch `latest` id updates for a room without consuming a live WS slot.
+    pub fn watch(&self, ticket: &Ticket) -> Option<watch::Receiver<u64>> {
+        let inner = self.inner.read();
+        let entry = inner.current(ticket)?;
+        Some(entry.latest_watch.subscribe())
+    }
+
     /// Whether `ticket` still opens its room (not rotated, removed or shut
     /// down). A live reader checks this before every delivery, because a
     /// revoked receiver still holds messages queued before the revocation.
@@ -418,6 +444,7 @@ impl ChatStore {
         }
         // No live readers is fine; the log is the delivery mechanism.
         let _ = entry.live.send(message.clone());
+        let _ = entry.latest_watch.send(message.id);
         Some((*message).clone())
     }
 

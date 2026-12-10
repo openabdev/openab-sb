@@ -21,14 +21,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 parking_lot = "0.12"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 subtle = "2"
 sha2 = "0.11"
 hex = "0.4"
 getrandom = "0.3"
 chrono = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 
 [dev-dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["json"] }
 # Paused clock for the chat ping/silence test.
 tokio = { version = "1", features = ["test-util"] }

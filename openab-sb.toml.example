@@ -24,6 +24,10 @@ max_inflight = 8
 audit_args = true
 # audit_redact_keys = ["otp_code"]
 
+# Persists server-side per-(caller, room) MCP read cursors across restarts.
+# Omit to keep cursors in memory only.
+# room_cursors_path = "~/.local/state/openab-sb/room-cursors.json"
+
 # Each computer dials `GET /vm/attach` with its own secret. The secret alone
 # selects the slot; the name here is the label used in routes, policy and audit,
 # and it attests possession of that secret, not a particular machine.
@@ -56,6 +60,8 @@ name = "connect"
 token_sha256 = "sha256:REPLACE_ME"
 default_computer = "mac-1"
 computers = { mac-1 = ["sys_info", "screenshot", "mouse", "key"], muse-vm = ["sys_info"] }
+# rooms = ["ops"]   # optional: grant native MCP room tools (`room_send`, `room_fetch`, `room_poll`)
+#                   # A room-only client may omit `computers` when `rooms` is set.
 
 # `"*"` is every computer, including ones configured later: for the owner only.
 # It cannot be mixed with names, and it still needs `default_computer` so that
@@ -91,5 +97,6 @@ computers = { "*" = ["*"] }
 # url = "wss://kiro-1040.<tailnet>.ts.net/tools/attach/laptop"
 # secret_file = "~/.config/openab-sb/kiro-1040.secret"
 # tools = ["*"]
+# rooms = ["ops"]                    # optional: also grant direct MCP room access
 # max_inflight = 8
 # allow_insecure_transport = false   # true to allow ws:// to a tailnet IP

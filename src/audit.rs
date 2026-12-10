@@ -21,6 +21,17 @@ use std::time::{Duration, Instant};
 
 /// Longest rendering of call arguments kept in an audit line.
 pub const MAX_AUDIT_ARGS_CHARS: usize = 512;
+/// Longest untrusted room name copied into an audit line.
+pub const MAX_AUDIT_ROOM_CHARS: usize = 64;
+
+/// A caller-supplied room name, safe for an audit line: control characters
+/// dropped and truncated, since an untrusted caller chooses it.
+pub fn audit_room(room: &str) -> String {
+    room.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_AUDIT_ROOM_CHARS)
+        .collect()
+}
 /// Argument names (compared case-insensitively, ignoring `-`, `_`, `.` and
 /// spaces, so `Pass-Word`, `pass_word`, `Pass Word` and `passWord` are one
 /// name) whose value is never recorded: `value` is what `ui_action`
@@ -443,5 +454,14 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_file(&path);
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn audit_room_strips_control_chars_and_truncates() {
+        let dirty = format!("ops\n\r\t\x00-{}", "a".repeat(100));
+        let sanitized = audit_room(&dirty);
+        assert!(!sanitized.chars().any(char::is_control));
+        assert_eq!(sanitized.chars().count(), MAX_AUDIT_ROOM_CHARS);
+        assert!(sanitized.starts_with("ops-"));
     }
 }
