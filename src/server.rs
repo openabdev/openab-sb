@@ -28,6 +28,7 @@ use crate::audit::Audit;
 use crate::auth::{bearer, Verifier};
 use crate::chat::{self, ChatStore};
 use crate::config::{Auth, Caller, Config, Principal, PtyAttach};
+use crate::cursors::CursorStore;
 use crate::hub::{
     close_code, rpc_error, Hub, MAX_SILENT_INTERVALS, MAX_VM_FRAME_BYTES, PING_INTERVAL,
 };
@@ -72,20 +73,28 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: &Config, audit: Audit) -> Self {
+    pub fn open(config: &Config, audit: Audit) -> anyhow::Result<Self> {
         let hub = Hub::new(&config.auth.computers, audit.clone());
-        Self {
+        let chat = ChatStore::new(&config.auth.chat_rooms);
+        let cursors = CursorStore::open(config.room_cursors_path.as_deref())?;
+        Ok(Self {
             mcp: Mcp {
                 hub,
+                chat: chat.clone(),
+                cursors,
                 timeouts: config.timeouts.clone(),
                 audit: audit.clone(),
             },
             auth: Arc::new(RwLock::new(config.auth.clone())),
             attachers: Arc::new(RwLock::new(Vec::new())),
             audit,
-            chat: ChatStore::new(&config.auth.chat_rooms),
+            chat,
             lifecycle: Arc::new(parking_lot::Mutex::new(false)),
-        }
+        })
+    }
+
+    pub fn new(config: &Config, audit: Audit) -> Self {
+        Self::open(config, audit).expect("opening cursor store")
     }
 
     pub fn hub(&self) -> Arc<Hub> {
@@ -204,10 +213,14 @@ impl App {
 
     /// Resolve one request's computer. A computer the caller may not use and
     /// one that does not exist are the same answer, so a token cannot be used
-    /// to enumerate computers.
+    /// to enumerate computers. For bare `POST /mcp`, a room-only caller
+    /// resolves with `computer: None`.
     fn resolve(&self, principal: &Principal, computer: Option<&str>) -> Option<Caller> {
         let caller = principal.resolve(computer)?;
-        self.mcp.hub.exists(&caller.computer).then_some(caller)
+        match &caller.computer {
+            Some(name) => self.mcp.hub.exists(name).then_some(caller),
+            None => Some(caller),
+        }
     }
 
     /// The computers this caller may use, in config order. A `"*"` caller gets
@@ -376,7 +389,10 @@ async fn readyz_for(
     let Some(caller) = app.resolve(&principal, Some(&computer)) else {
         return no_such_computer();
     };
-    if app.mcp.hub.is_ready(&caller.computer) {
+    let Some(name) = caller.computer.as_deref() else {
+        return no_such_computer();
+    };
+    if app.mcp.hub.is_ready(name) {
         (StatusCode::OK, "ok").into_response()
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, "vm offline").into_response()
@@ -404,7 +420,7 @@ async fn computers(
         .map(|name| {
             json!({
                 "name": name,
-                "default": name == principal.default_computer,
+                "default": principal.default_computer.as_deref() == Some(name.as_str()),
                 "attached": hub.is_attached(&name),
                 "ready": hub.is_ready(&name),
             })
@@ -432,11 +448,15 @@ async fn status(
         .into_iter()
         .map(|name| hub.status(&name, show))
         .collect();
+    let vm = principal
+        .default_computer
+        .as_deref()
+        .map(|name| hub.status(name, show));
     Json(json!({
         "switchboard": { "name": "openab-sb", "version": env!("CARGO_PKG_VERSION") },
         // v1's key, kept: the caller's default computer, which is the one its
-        // bare /mcp talks to.
-        "vm": hub.status(&principal.default_computer, show),
+        // bare /mcp talks to (null for a room-only caller).
+        "vm": vm,
         "computers": computers,
     }))
     .into_response()

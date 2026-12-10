@@ -1,29 +1,47 @@
 //! The MCP surface callers see, shared by every northbound adapter (HTTP for
-//! Connect, the reverse attach toward openab-pty). One [`Caller`] is one
-//! computer's MCP server: the switchboard answers the handshake itself, filters
-//! `tools/list` by that caller's allowlist on that computer, refuses disallowed
-//! calls before they reach the computer, and forwards the rest.
+//! Connect, the reverse attach toward openab-pty). One [`Caller`] has an optional
+//! computer (whose tools are routed over the hub) and an optional room
+//! allowlist (handled locally by the switchboard's built-in room node): the
+//! switchboard answers the handshake itself, aggregates built-in tools
+//! (`vm_status` and room tools) alongside the attached computer's filtered
+//! tools, refuses disallowed calls, and forwards the rest.
 //!
 //! Only `initialize`, `ping`, `tools/list` and `tools/call` are served. Every
 //! other method is refused here rather than forwarded: the switchboard is a
-//! closed relay for tools, not a generic MCP proxy.
+//! closed gateway for tools, not a generic MCP proxy.
 
 use crate::audit::Audit;
+use crate::chat::{self, ChatStore};
 use crate::config::{Caller, Timeouts};
+use crate::cursors::{CursorStore, RoomCursor};
 use crate::hub::{rpc_error, CallError, Hub, MCP_PROTOCOL_VERSION};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Tool the switchboard answers itself, attached or not. Keeps its v1 name for
 /// compatibility and gained a `computer` field.
 pub const STATUS_TOOL: &str = "vm_status";
+pub const ROOM_SEND_TOOL: &str = "room_send";
+pub const ROOM_FETCH_TOOL: &str = "room_fetch";
+pub const ROOM_POLL_TOOL: &str = "room_poll";
+/// Server-side wait cap for `room_poll`, short enough to stay under typical
+/// MCP client tool-call timeouts.
+pub const MAX_ROOM_POLL_WAIT_SECS: u64 = 25;
+pub const DEFAULT_ROOM_POLL_WAIT_SECS: u64 = 25;
 /// Longest tool name accepted; names land in audit lines.
 pub const MAX_TOOL_NAME_CHARS: usize = 128;
+
+pub fn is_room_tool(name: &str) -> bool {
+    matches!(name, ROOM_SEND_TOOL | ROOM_FETCH_TOOL | ROOM_POLL_TOOL)
+}
 
 #[derive(Clone)]
 pub struct Mcp {
     pub hub: Arc<Hub>,
+    pub chat: ChatStore,
+    pub cursors: CursorStore,
     pub timeouts: Timeouts,
     pub audit: Audit,
 }
@@ -75,23 +93,33 @@ impl Mcp {
             "2025-06-18" | "2025-03-26" => offered,
             _ => MCP_PROTOCOL_VERSION,
         };
-        // Name the computer: a model holding two switchboard servers has no
-        // other way to tell which machine it is about to touch.
-        let instructions = if self.hub.is_ready(&who.computer) {
-            format!(
-                "A remote computer is connected through OpenAB Switchboard as `{}`. Its tools \
+        // Name the computer and/or rooms: a model holding two switchboard
+        // servers has no other way to tell which machine or rooms it touches.
+        let mut instructions = match &who.computer {
+            Some(computer) if self.hub.is_ready(computer) => format!(
+                "A remote computer is connected through OpenAB Switchboard as `{computer}`. Its tools \
                  are listed under tools/list alongside vm_status. Calls are relayed over the \
                  network: expect latency of a second or more, and never assume a timed-out \
-                 call did not run.",
-                who.computer
-            )
-        } else {
-            format!(
-                "The remote computer `{}` is not connected to OpenAB Switchboard right now. \
-                 Only vm_status is available; call it, or tools/list again later.",
-                who.computer
-            )
+                 call did not run."
+            ),
+            Some(computer) => format!(
+                "The remote computer `{computer}` is not connected to OpenAB Switchboard right now. \
+                 Only vm_status is available; call it, or tools/list again later."
+            ),
+            None => format!(
+                "Connected to OpenAB Switchboard as `{}` (room-only access; no remote computer attached).",
+                who.principal
+            ),
         };
+        if !who.rooms.is_empty() {
+            let list: Vec<&str> = who.rooms.iter().map(String::as_str).collect();
+            instructions.push_str(&format!(
+                " Chat room tools (room_send, room_fetch, room_poll) are available for rooms: {}. \
+                 Your sender identity (`from`) is stamped automatically as `{}`.",
+                list.join(", "),
+                who.principal
+            ));
+        }
         json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -116,10 +144,101 @@ impl Mcp {
         })
     }
 
+    fn room_tools(rooms: &BTreeSet<String>) -> Vec<Value> {
+        if rooms.is_empty() {
+            return Vec::new();
+        }
+        let room_list: Vec<&str> = rooms.iter().map(String::as_str).collect();
+        let allowed = room_list.join(", ");
+        vec![
+            json!({
+                "name": ROOM_SEND_TOOL,
+                "description": format!(
+                    "Post a message to a switchboard chat room. The sender (`from`) is stamped \
+                     automatically from your authenticated identity. Allowed rooms: {allowed}."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "room": { "type": "string", "description": "Room name" },
+                        "body": { "type": "string", "description": "Message body" },
+                        "to": { "type": "string", "description": "Optional addressee label" },
+                        "type": { "type": "string", "description": "Optional message type label (default: message)" },
+                        "ref": { "type": "string", "description": "Optional reference URL" }
+                    },
+                    "required": ["room", "body"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": ROOM_FETCH_TOOL,
+                "description": format!(
+                    "Fetch pending unread messages from a switchboard chat room without blocking. \
+                     Own messages are filtered out and your server-side read cursor advances on \
+                     delivery. Allowed rooms: {allowed}."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "room": { "type": "string", "description": "Room name" },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": chat::MAX_FETCH_LIMIT,
+                            "description": "Maximum messages to return (default 100)"
+                        }
+                    },
+                    "required": ["room"],
+                    "additionalProperties": false
+                }
+            }),
+            json!({
+                "name": ROOM_POLL_TOOL,
+                "description": format!(
+                    "Long-poll a switchboard chat room for new unread messages (wait capped at \
+                     {MAX_ROOM_POLL_WAIT_SECS}s). Own messages are filtered out and your \
+                     server-side read cursor advances on delivery. Allowed rooms: {allowed}."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "room": { "type": "string", "description": "Room name" },
+                        "wait_secs": {
+                            "type": "number",
+                            "minimum": 0,
+                            "maximum": MAX_ROOM_POLL_WAIT_SECS,
+                            "description": format!("Seconds to wait for new messages (default {DEFAULT_ROOM_POLL_WAIT_SECS}, max {MAX_ROOM_POLL_WAIT_SECS})")
+                        }
+                    },
+                    "required": ["room"],
+                    "additionalProperties": false
+                }
+            }),
+        ]
+    }
+
     async fn tools_list(&self, who: &Caller, id: Value, request: Value) -> Value {
-        let only_status = || {
-            json!({ "jsonrpc": "2.0", "id": id.clone(),
-                    "result": { "tools": [Self::status_tool(&who.computer)] } })
+        let builtin_tools = |computer: Option<&str>| -> Vec<Value> {
+            let mut list = Vec::new();
+            if let Some(computer) = computer {
+                list.push(Self::status_tool(computer));
+            }
+            list.extend(Self::room_tools(&who.rooms));
+            list
+        };
+        let (Some(computer), Some(tools_allow)) = (&who.computer, &who.tools) else {
+            return json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": builtin_tools(None) }
+            });
+        };
+        let only_builtins = || {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id.clone(),
+                "result": { "tools": builtin_tools(Some(computer)) }
+            })
         };
         let forwarded = json!({
             "jsonrpc": "2.0",
@@ -129,7 +248,7 @@ impl Mcp {
         let mut response = match self
             .hub
             .call(
-                &who.computer,
+                computer,
                 &who.principal,
                 who.max_inflight,
                 forwarded,
@@ -138,29 +257,31 @@ impl Mcp {
             .await
         {
             Ok(response) => response,
-            Err(CallError::NotAttached) => return only_status(),
+            Err(CallError::NotAttached) => return only_builtins(),
             Err(error) => return rpc_error(id, error.rpc_code(), error.message()),
         };
         if let Some(error) = response.get("error") {
             // Not an error to the caller: an MCP client may drop a server whose
-            // tools/list fails. `vm_status` stays callable to explain.
-            tracing::warn!(%error, computer = %who.computer,
+            // tools/list fails. `vm_status` (and rooms) stay callable.
+            tracing::warn!(%error, computer = %computer,
                            "computer answered tools/list with an error");
-            return only_status();
+            return only_builtins();
         }
         let Some(tools) = response
             .get_mut("result")
             .and_then(|r| r.get_mut("tools"))
             .and_then(Value::as_array_mut)
         else {
-            return only_status();
+            return only_builtins();
         };
         tools.retain(|tool| {
             tool.get("name")
                 .and_then(Value::as_str)
-                .is_some_and(|name| name != STATUS_TOOL && who.tools.allows(name))
+                .is_some_and(|name| {
+                    name != STATUS_TOOL && !is_room_tool(name) && tools_allow.allows(name)
+                })
         });
-        tools.push(Self::status_tool(&who.computer));
+        tools.extend(builtin_tools(Some(computer)));
         // Pagination stays the computer's business; the cursor passes through.
         if let Some(object) = response.as_object_mut() {
             object.insert("id".into(), id);
@@ -185,6 +306,33 @@ impl Mcp {
             return rpc_error(id, -32602, "params.arguments must be an object");
         }
 
+        if is_room_tool(&name) {
+            return self.call_room_tool(who, id, &name, arguments).await;
+        }
+
+        let Some(computer) = &who.computer else {
+            return tool_result(
+                id,
+                format!(
+                    "tool `{name}` is not allowed for `{}` (no computer configured)",
+                    who.principal
+                ),
+                None,
+                true,
+            );
+        };
+        let Some(tools_allow) = &who.tools else {
+            return tool_result(
+                id,
+                format!(
+                    "tool `{name}` is not allowed for `{}` (no computer configured)",
+                    who.principal
+                ),
+                None,
+                true,
+            );
+        };
+
         let started = Instant::now();
         let audit_args = self.audit.args(arguments);
         let record = |outcome: &str, code: Option<i64>, bytes: usize| {
@@ -192,7 +340,7 @@ impl Mcp {
                 "call",
                 json!({
                     "principal": who.principal,
-                    "computer": who.computer,
+                    "computer": computer,
                     "tool": name,
                     "outcome": outcome,
                     "error_code": code,
@@ -206,18 +354,18 @@ impl Mcp {
         if name == STATUS_TOOL {
             let status = self
                 .hub
-                .status(&who.computer, self.hub.shows_internals(who.wildcard));
+                .status(computer, self.hub.shows_internals(who.wildcard));
             record("ok", None, 0);
             return tool_result(id, status.to_string(), Some(status), false);
         }
 
-        if !who.tools.allows(&name) {
+        if !tools_allow.allows(&name) {
             record("denied", None, 0);
             return tool_result(
                 id,
                 format!(
-                    "tool `{name}` is not allowed for `{}` on `{}` by the switchboard's policy",
-                    who.principal, who.computer
+                    "tool `{name}` is not allowed for `{}` on `{computer}` by the switchboard's policy",
+                    who.principal
                 ),
                 None,
                 true,
@@ -232,7 +380,7 @@ impl Mcp {
         match self
             .hub
             .call(
-                &who.computer,
+                computer,
                 &who.principal,
                 who.max_inflight,
                 forwarded,
@@ -270,6 +418,335 @@ impl Mcp {
                 };
                 record(outcome, Some(error.rpc_code()), 0);
                 rpc_error(id, error.rpc_code(), error.message())
+            }
+        }
+    }
+
+    async fn call_room_tool(
+        &self,
+        who: &Caller,
+        id: Value,
+        tool: &str,
+        arguments: Option<&Value>,
+    ) -> Value {
+        let empty = Map::new();
+        let args = arguments.and_then(Value::as_object).unwrap_or(&empty);
+        let Some(room) = args.get("room").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "`room` must be a string");
+        };
+        if !who.rooms.contains(room) {
+            self.audit.event(
+                "room_denied",
+                json!({ "principal": who.principal, "room": room, "tool": tool }),
+            );
+            return tool_result(
+                id,
+                format!(
+                    "caller `{}` is not a member of room `{room}`",
+                    who.principal
+                ),
+                None,
+                true,
+            );
+        }
+
+        match tool {
+            ROOM_SEND_TOOL => self.call_room_send(who, id, room, args).await,
+            ROOM_FETCH_TOOL => self.call_room_fetch(who, id, room, args).await,
+            ROOM_POLL_TOOL => self.call_room_poll(who, id, room, args).await,
+            _ => rpc_error(id, -32601, "unknown room tool"),
+        }
+    }
+
+    async fn call_room_send(
+        &self,
+        who: &Caller,
+        id: Value,
+        room: &str,
+        args: &Map<String, Value>,
+    ) -> Value {
+        if args.contains_key("from") {
+            return tool_result(
+                id,
+                "cannot set `from`: sender identity is stamped by the switchboard".into(),
+                None,
+                true,
+            );
+        }
+        for key in args.keys() {
+            if !matches!(key.as_str(), "room" | "body" | "to" | "type" | "ref") {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
+        }
+        let Some(body) = args.get("body").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "`body` must be a string");
+        };
+        let opt_str = |key: &str| -> Result<Option<String>, Value> {
+            match args.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_str().map(|s| Some(s.to_owned())).ok_or_else(|| {
+                    rpc_error(id.clone(), -32602, &format!("`{key}` must be a string"))
+                }),
+            }
+        };
+        let to = match opt_str("to") {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let kind = match opt_str("type") {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+        let reference = match opt_str("ref") {
+            Ok(v) => v,
+            Err(err) => return err,
+        };
+
+        let post = chat::Post {
+            from: who.principal.clone(),
+            to,
+            kind: kind.unwrap_or_else(|| "message".to_owned()),
+            reference,
+            body: body.to_owned(),
+        };
+        if let Err(problem) = chat::validate(&post) {
+            return tool_result(id, problem, None, true);
+        }
+        let Some(ticket) = self.chat.open_member(room) else {
+            return tool_result(
+                id,
+                format!(
+                    "caller `{}` is not a member of room `{room}`",
+                    who.principal
+                ),
+                None,
+                true,
+            );
+        };
+        let Some(message) = self.chat.post(&ticket, post) else {
+            return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+        };
+        self.audit.event(
+            "chat_send",
+            json!({ "room": room, "from": message.from, "id": message.id, "via": "mcp" }),
+        );
+        let payload = json!({
+            "id": message.id,
+            "room": room,
+            "from": message.from,
+            "ts": message.ts,
+        });
+        tool_result(id, payload.to_string(), Some(payload), false)
+    }
+
+    async fn call_room_fetch(
+        &self,
+        who: &Caller,
+        id: Value,
+        room: &str,
+        args: &Map<String, Value>,
+    ) -> Value {
+        for key in args.keys() {
+            if !matches!(key.as_str(), "room" | "limit") {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
+        }
+        let limit = match args.get("limit") {
+            None => chat::DEFAULT_FETCH_LIMIT,
+            Some(v) => match v.as_u64() {
+                Some(n) if n >= 1 => (n as usize).clamp(1, chat::MAX_FETCH_LIMIT),
+                _ => return rpc_error(id, -32602, "`limit` must be a positive integer"),
+            },
+        };
+        let Some(ticket) = self.chat.open_member(room) else {
+            return tool_result(
+                id,
+                format!(
+                    "caller `{}` is not a member of room `{room}`",
+                    who.principal
+                ),
+                None,
+                true,
+            );
+        };
+        match self
+            .fetch_unread_step(&who.principal, room, &ticket, limit)
+            .await
+        {
+            Ok((messages, latest, epoch)) => {
+                self.audit.event(
+                    "room_fetch",
+                    json!({
+                        "principal": who.principal,
+                        "room": room,
+                        "count": messages.len(),
+                        "latest": latest,
+                    }),
+                );
+                let payload = json!({
+                    "room": room,
+                    "messages": messages,
+                    "latest": latest,
+                    "epoch": epoch,
+                });
+                tool_result(id, payload.to_string(), Some(payload), false)
+            }
+            Err(problem) => tool_result(id, problem, None, true),
+        }
+    }
+
+    async fn call_room_poll(
+        &self,
+        who: &Caller,
+        id: Value,
+        room: &str,
+        args: &Map<String, Value>,
+    ) -> Value {
+        for key in args.keys() {
+            if !matches!(key.as_str(), "room" | "wait_secs") {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
+        }
+        let wait = match args.get("wait_secs") {
+            None => Duration::from_secs(DEFAULT_ROOM_POLL_WAIT_SECS),
+            Some(v) => match v.as_f64() {
+                Some(secs) if secs.is_finite() => {
+                    let clamped = secs.clamp(0.0, MAX_ROOM_POLL_WAIT_SECS as f64);
+                    Duration::from_secs_f64(clamped)
+                }
+                _ => return rpc_error(id, -32602, "`wait_secs` must be a finite number"),
+            },
+        };
+
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let Some(ticket) = self.chat.open_member(room) else {
+                return tool_result(
+                    id,
+                    format!(
+                        "caller `{}` is not a member of room `{room}`",
+                        who.principal
+                    ),
+                    None,
+                    true,
+                );
+            };
+            // Subscribe before reading so a post landing during or right after
+            // the fetch below marks `rx` as changed and wakes the next loop.
+            let Some(mut rx) = self.chat.watch(&ticket) else {
+                continue;
+            };
+            let _ = rx.borrow_and_update();
+
+            let (messages, latest, epoch) = match self
+                .fetch_unread_step(&who.principal, room, &ticket, chat::DEFAULT_FETCH_LIMIT)
+                .await
+            {
+                Ok(result) => result,
+                Err(problem) => return tool_result(id, problem, None, true),
+            };
+
+            if !messages.is_empty() || wait.is_zero() || tokio::time::Instant::now() >= deadline {
+                self.audit.event(
+                    "room_poll",
+                    json!({
+                        "principal": who.principal,
+                        "room": room,
+                        "count": messages.len(),
+                        "latest": latest,
+                    }),
+                );
+                let payload = json!({
+                    "room": room,
+                    "messages": messages,
+                    "latest": latest,
+                    "epoch": epoch,
+                });
+                return tool_result(id, payload.to_string(), Some(payload), false);
+            }
+
+            let _parked = self.chat.park();
+            tokio::select! {
+                () = ticket.revoked() => {
+                    if self.chat.is_shutting_down() || self.chat.open_member(room).is_none() {
+                        return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+                    }
+                }
+                changed = rx.changed() => {
+                    if changed.is_err() && (self.chat.is_shutting_down() || self.chat.open_member(room).is_none()) {
+                        return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+                    }
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    // Check one final time in case a post landed right at the deadline.
+                    if let Ok((messages, latest, epoch)) = self
+                        .fetch_unread_step(&who.principal, room, &ticket, chat::DEFAULT_FETCH_LIMIT)
+                        .await
+                    {
+                        self.audit.event(
+                            "room_poll",
+                            json!({
+                                "principal": who.principal,
+                                "room": room,
+                                "count": messages.len(),
+                                "latest": latest,
+                            }),
+                        );
+                        let payload = json!({
+                            "room": room,
+                            "messages": messages,
+                            "latest": latest,
+                            "epoch": epoch,
+                        });
+                        return tool_result(id, payload.to_string(), Some(payload), false);
+                    }
+                    return tool_result(id, format!("room `{room}` is unavailable"), None, true);
+                }
+            }
+        }
+    }
+
+    async fn fetch_unread_step(
+        &self,
+        principal: &str,
+        room: &str,
+        ticket: &chat::Ticket,
+        limit: usize,
+    ) -> Result<(Vec<Arc<chat::Message>>, u64, u64), String> {
+        let lock = self.cursors.step_lock(principal, room);
+        let _guard = lock.lock().await;
+        loop {
+            let cursor = self.cursors.get(principal, room);
+            let Some(page) = self.chat.fetch(ticket, cursor.after, cursor.epoch, limit) else {
+                return Err(format!("room `{room}` is unavailable"));
+            };
+            let next_cursor = if let Some(last) = page.messages.last() {
+                RoomCursor {
+                    after: last.id,
+                    epoch: Some(page.epoch),
+                }
+            } else if page.reset || cursor.epoch != Some(page.epoch) {
+                RoomCursor {
+                    after: 0,
+                    epoch: Some(page.epoch),
+                }
+            } else {
+                cursor
+            };
+            if next_cursor != cursor {
+                if let Err(error) = self.cursors.update(principal, room, next_cursor) {
+                    tracing::error!(%error, principal, room, "failed to persist room cursor");
+                    return Err("failed to persist room cursor".to_owned());
+                }
+            }
+            let page_len = page.messages.len();
+            let visible: Vec<Arc<chat::Message>> = page
+                .messages
+                .into_iter()
+                .filter(|m| m.from != principal)
+                .collect();
+            if !visible.is_empty() || page_len < limit {
+                return Ok((visible, page.latest, page.epoch));
             }
         }
     }

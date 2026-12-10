@@ -6,9 +6,11 @@ pub mod audit;
 pub mod auth;
 pub mod chat;
 pub mod config;
+pub mod cursors;
 pub mod hub;
 pub mod mcp;
 pub mod pty;
+pub mod relay;
 pub mod server;
 
 pub use server::App;

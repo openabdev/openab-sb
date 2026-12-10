@@ -43,6 +43,9 @@ struct RawConfig {
     /// Extra argument names to redact, on top of the built-in set.
     #[serde(default)]
     audit_redact_keys: Vec<String>,
+    /// File persisting server-side per-(caller, room) MCP read cursors across
+    /// restarts. Omit to keep cursors in memory only.
+    room_cursors_path: Option<String>,
     /// v1: one computer, named [`DEFAULT_COMPUTER`].
     vm: Option<RawVm>,
     #[serde(default, rename = "computer")]
@@ -94,6 +97,8 @@ struct RawClient {
     /// v2 form: computer name (or `"*"`) → tool allowlist.
     computers: Option<BTreeMap<String, Vec<String>>>,
     default_computer: Option<String>,
+    #[serde(default)]
+    rooms: Vec<String>,
     max_inflight: Option<usize>,
 }
 
@@ -110,8 +115,10 @@ struct RawPtyAttach {
     name: String,
     url: String,
     secret_file: String,
-    tools: Vec<String>,
+    tools: Option<Vec<String>>,
     computer: Option<String>,
+    #[serde(default)]
+    rooms: Vec<String>,
     max_inflight: Option<usize>,
     #[serde(default)]
     allow_insecure_transport: bool,
@@ -151,8 +158,10 @@ impl ToolAllow {
 
 /// Which computers a caller may reach, and with which tools on each. Deny by
 /// default: a computer that is not named here does not exist for that caller.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComputerAccess {
+    /// No computers reachable (for room-only callers).
+    None,
     /// `computers = { "*" = [...] }`: every computer, including ones configured
     /// later. For the owner.
     Any(ToolAllow),
@@ -195,6 +204,7 @@ impl ComputerAccess {
     /// reach it at all.
     pub fn tools_on(&self, computer: &str) -> Option<&ToolAllow> {
         match self {
+            Self::None => None,
             Self::Any(tools) => Some(tools),
             Self::Named(named) => named.get(computer),
         }
@@ -206,24 +216,32 @@ impl ComputerAccess {
         matches!(self, Self::Any(_))
     }
 
+    /// Whether this caller reaches no computers at all.
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
     /// The names written in the config, or `None` for `"*"`.
     pub fn names(&self) -> Option<Vec<&str>> {
         match self {
+            Self::None => Some(Vec::new()),
             Self::Any(_) => None,
             Self::Named(named) => Some(named.keys().map(String::as_str).collect()),
         }
     }
 }
 
-/// A northbound caller: who it is, which computers it may reach, and what
-/// `POST /mcp` without a path means for it.
+/// A northbound caller: who it is, which computers it may reach, what
+/// `POST /mcp` without a path means for it, and which chat rooms it belongs to.
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub name: String,
     pub computers: ComputerAccess,
-    /// What bare `POST /mcp` resolves to. Never changes when a computer is
-    /// added, which is the point of requiring it.
-    pub default_computer: String,
+    /// What bare `POST /mcp` resolves to. `None` only when this principal has no
+    /// computers (room-only caller). Never changes when a computer is added.
+    pub default_computer: Option<String>,
+    /// Chat rooms this caller is a member of for native MCP tools.
+    pub rooms: BTreeSet<String>,
     /// This caller's in-flight cap on one computer. `None` = half the live
     /// socket's `max_inflight`, rounded up.
     pub max_inflight: Option<usize>,
@@ -232,27 +250,54 @@ pub struct Principal {
 impl Principal {
     /// Resolve one request's computer against this caller's allowlist. `None`
     /// means not allowed — the caller is told the same thing as for a computer
-    /// that does not exist.
+    /// that does not exist. For bare `POST /mcp` (`computer == None`), a
+    /// room-only principal resolves with `computer: None`.
     pub fn resolve(&self, computer: Option<&str>) -> Option<Caller> {
-        let computer = computer.unwrap_or(&self.default_computer);
-        let tools = self.computers.tools_on(computer)?;
-        Some(Caller {
-            principal: self.name.clone(),
-            computer: computer.to_owned(),
-            tools: tools.clone(),
-            max_inflight: self.max_inflight,
-            wildcard: self.computers.is_any(),
-        })
+        match computer {
+            Some(name) => {
+                let tools = self.computers.tools_on(name)?;
+                Some(Caller {
+                    principal: self.name.clone(),
+                    computer: Some(name.to_owned()),
+                    tools: Some(tools.clone()),
+                    rooms: self.rooms.clone(),
+                    max_inflight: self.max_inflight,
+                    wildcard: self.computers.is_any(),
+                })
+            }
+            None => match &self.default_computer {
+                Some(name) => {
+                    let tools = self.computers.tools_on(name)?;
+                    Some(Caller {
+                        principal: self.name.clone(),
+                        computer: Some(name.to_owned()),
+                        tools: Some(tools.clone()),
+                        rooms: self.rooms.clone(),
+                        max_inflight: self.max_inflight,
+                        wildcard: self.computers.is_any(),
+                    })
+                }
+                None => (!self.rooms.is_empty()).then(|| Caller {
+                    principal: self.name.clone(),
+                    computer: None,
+                    tools: None,
+                    rooms: self.rooms.clone(),
+                    max_inflight: self.max_inflight,
+                    wildcard: false,
+                }),
+            },
+        }
     }
 }
 
-/// One request's resolved identity: who, which computer, what it may call.
-/// Policy is evaluated once, here, before any frame is sent.
+/// One request's resolved identity: who, optional computer, allowed tools,
+/// allowed rooms. Policy is evaluated once, here, before any frame is sent.
 #[derive(Debug, Clone)]
 pub struct Caller {
     pub principal: String,
-    pub computer: String,
-    pub tools: ToolAllow,
+    pub computer: Option<String>,
+    pub tools: Option<ToolAllow>,
+    pub rooms: BTreeSet<String>,
     pub max_inflight: Option<usize>,
     /// The principal's `computers` is `"*"`.
     pub wildcard: bool,
@@ -343,6 +388,7 @@ pub struct Config {
     pub audit_path: Option<PathBuf>,
     /// Added to the audit's built-in redaction set; never replaces it.
     pub audit_redact_keys: Vec<String>,
+    pub room_cursors_path: Option<PathBuf>,
     pub timeouts: Timeouts,
     pub auth: Auth,
     pub pty_attach: Vec<PtyAttach>,
@@ -430,134 +476,12 @@ impl Config {
                 max_inflight: in_flight_cap(c.max_inflight, &owner)?.unwrap_or(max_inflight),
             });
         }
-        if computers.is_empty() {
-            bail!("no [[computer]] (and no v1 [vm]): there is nothing to relay to");
+        if computers.is_empty() && raw.chat_rooms.is_empty() {
+            bail!(
+                "no [[computer]] (and no v1 [vm]) or [[chat_room]]: there is nothing to relay to"
+            );
         }
         let configured: Vec<&str> = computers.iter().map(|c| c.name.as_str()).collect();
-
-        // ---- clients ---------------------------------------------------
-        let mut names = HashSet::new();
-        let mut clients: Vec<Client> = Vec::new();
-        for c in raw.clients {
-            let owner = format!("[[client]] {:?}", c.name);
-            check_name(&c.name, &owner)?;
-            if !names.insert(c.name.clone()) {
-                bail!("{owner}: duplicate name");
-            }
-            let token = Verifier::parse(&c.token_sha256).with_context(|| owner.clone())?;
-            if let Some(computer) = computers.iter().find(|m| m.secret == token) {
-                bail!(
-                    "{owner}: token equals computer {:?}'s secret; they must differ",
-                    computer.name
-                );
-            }
-            if clients.iter().any(|other| other.token == token) {
-                bail!("{owner}: token is shared with another client");
-            }
-            let access = match (c.tools.as_deref(), c.computers.as_ref()) {
-                (Some(_), Some(_)) => bail!(
-                    "{owner}: `tools` and `computers` are both set. `tools` is the v1 form \
-                     (one computer); keep `computers` only"
-                ),
-                (Some(tools), None) => {
-                    if v2_blocks {
-                        bail!(
-                            "{owner}: `tools` is the v1 form and names no computer, but this \
-                             config has [[computer]] blocks. Write \
-                             `computers = {{ <name> = [...] }}`"
-                        );
-                    }
-                    ComputerAccess::one(DEFAULT_COMPUTER, ToolAllow::parse(tools, &owner)?)
-                }
-                (None, Some(map)) => ComputerAccess::parse(map, &owner)?,
-                (None, None) => bail!(
-                    "{owner}: no `computers`; name at least one computer and its tools, or \
-                     use {{ \"*\" = [\"*\"] }}"
-                ),
-            };
-            check_names_exist(&access, &configured, &owner)?;
-            let default_computer =
-                resolve_default(c.default_computer.as_deref(), &access, &configured, &owner)?;
-            clients.push(Client {
-                principal: Principal {
-                    name: c.name,
-                    computers: access,
-                    default_computer,
-                    max_inflight: in_flight_cap(c.max_inflight, &owner)?,
-                },
-                token,
-            });
-        }
-
-        // ---- pty attaches ----------------------------------------------
-        let mut pty_attach: Vec<PtyAttach> = Vec::new();
-        for p in raw.pty_attach {
-            let owner = format!("[[pty_attach]] {:?}", p.name);
-            check_name(&p.name, &owner)?;
-            if !names.insert(p.name.clone()) {
-                bail!("{owner}: name is already used by a client or attach");
-            }
-            let insecure_ok = p.allow_insecure_transport;
-            let uri: tokio_tungstenite::tungstenite::http::Uri = p
-                .url
-                .parse()
-                .with_context(|| format!("{owner}: `url` is not a valid URL"))?;
-            let host = uri
-                .host()
-                .with_context(|| format!("{owner}: `url` has no host"))?;
-            let host = host.trim_start_matches('[').trim_end_matches(']');
-            match uri.scheme_str() {
-                Some("wss") => {}
-                Some("ws") => {
-                    let loopback = host == "localhost"
-                        || host
-                            .parse::<std::net::IpAddr>()
-                            .is_ok_and(|ip| ip.is_loopback());
-                    if !loopback && !insecure_ok {
-                        bail!(
-                            "{owner}: `ws://` to a non-loopback host sends the attach secret in \
-                             clear; use `wss://` or set `allow_insecure_transport = true` \
-                             (acceptable over a tailnet IP)"
-                        );
-                    }
-                }
-                _ => bail!("{owner}: `url` must be ws:// or wss://"),
-            }
-            if pty_attach
-                .iter()
-                .any(|other: &PtyAttach| other.url == p.url)
-            {
-                bail!(
-                    "{owner}: another [[pty_attach]] already dials this url; \
-                     two dialers on one session evict each other"
-                );
-            }
-            let computer = match p.computer.as_deref() {
-                Some(name) => {
-                    if !configured.contains(&name) {
-                        bail!("{owner}: `computer = {name:?}` is not a configured computer");
-                    }
-                    name.to_owned()
-                }
-                None if configured.len() == 1 => configured[0].to_owned(),
-                None => bail!(
-                    "{owner}: `computer` is required: {} computers are configured, so which \
-                     one is lent to this session cannot be guessed",
-                    configured.len()
-                ),
-            };
-            let tools = ToolAllow::parse(&p.tools, &owner)?;
-            pty_attach.push(PtyAttach {
-                principal: Principal {
-                    name: p.name,
-                    computers: ComputerAccess::one(&computer, tools),
-                    default_computer: computer,
-                    max_inflight: in_flight_cap(p.max_inflight, &owner)?,
-                },
-                url: p.url,
-                secret_file: expand_home(&p.secret_file),
-            });
-        }
 
         // ---- chat rooms --------------------------------------------------
         let mut chat_rooms: Vec<ChatRoom> = Vec::new();
@@ -583,12 +507,153 @@ impl Config {
                     computer.name
                 );
             }
-            if clients.iter().any(|other| other.token == secret) {
-                bail!("{owner}: secret equals a client's token; they must differ");
-            }
             chat_rooms.push(ChatRoom {
                 name: r.name.clone(),
                 secret,
+            });
+        }
+        let configured_rooms: Vec<&str> = chat_rooms.iter().map(|r| r.name.as_str()).collect();
+
+        // ---- clients ---------------------------------------------------
+        let mut names = HashSet::new();
+        let mut clients: Vec<Client> = Vec::new();
+        for c in raw.clients {
+            let owner = format!("[[client]] {:?}", c.name);
+            check_name(&c.name, &owner)?;
+            if !names.insert(c.name.clone()) {
+                bail!("{owner}: duplicate name");
+            }
+            let token = Verifier::parse(&c.token_sha256).with_context(|| owner.clone())?;
+            if let Some(computer) = computers.iter().find(|m| m.secret == token) {
+                bail!(
+                    "{owner}: token equals computer {:?}'s secret; they must differ",
+                    computer.name
+                );
+            }
+            if let Some(room) = chat_rooms.iter().find(|r| r.secret == token) {
+                bail!(
+                    "{owner}: token equals chat_room {:?}'s secret; they must differ",
+                    room.name
+                );
+            }
+            if clients.iter().any(|other| other.token == token) {
+                bail!("{owner}: token is shared with another client");
+            }
+            let rooms = parse_rooms(&c.rooms, &configured_rooms, &owner)?;
+            let access = match (c.tools.as_deref(), c.computers.as_ref()) {
+                (Some(_), Some(_)) => bail!(
+                    "{owner}: `tools` and `computers` are both set. `tools` is the v1 form \
+                     (one computer); keep `computers` only"
+                ),
+                (Some(tools), None) => {
+                    if v2_blocks || computers.is_empty() {
+                        bail!(
+                            "{owner}: `tools` is the v1 form and names no computer, but this \
+                             config has [[computer]] blocks (or no [vm]). Write \
+                             `computers = {{ <name> = [...] }}`"
+                        );
+                    }
+                    ComputerAccess::one(DEFAULT_COMPUTER, ToolAllow::parse(tools, &owner)?)
+                }
+                (None, Some(map)) => ComputerAccess::parse(map, &owner)?,
+                (None, None) => {
+                    if rooms.is_empty() {
+                        bail!(
+                            "{owner}: no `computers` and no `rooms`; name at least one computer \
+                             and its tools (or {{ \"*\" = [\"*\"] }}), or list `rooms`"
+                        );
+                    }
+                    ComputerAccess::None
+                }
+            };
+            check_names_exist(&access, &configured, &owner)?;
+            let default_computer =
+                resolve_default(c.default_computer.as_deref(), &access, &configured, &owner)?;
+            clients.push(Client {
+                principal: Principal {
+                    name: c.name,
+                    computers: access,
+                    default_computer,
+                    rooms,
+                    max_inflight: in_flight_cap(c.max_inflight, &owner)?,
+                },
+                token,
+            });
+        }
+
+        // ---- pty attaches ----------------------------------------------
+        let mut pty_attach: Vec<PtyAttach> = Vec::new();
+        for p in raw.pty_attach {
+            let owner = format!("[[pty_attach]] {:?}", p.name);
+            check_name(&p.name, &owner)?;
+            if !names.insert(p.name.clone()) {
+                bail!("{owner}: name is already used by a client or attach");
+            }
+            check_transport_url(
+                &p.url,
+                "wss",
+                "ws",
+                p.allow_insecure_transport,
+                &owner,
+                "`ws://` to a non-loopback host sends the attach secret in clear; use `wss://` \
+                 or set `allow_insecure_transport = true` (acceptable over a tailnet IP)",
+            )?;
+            if pty_attach
+                .iter()
+                .any(|other: &PtyAttach| other.url == p.url)
+            {
+                bail!(
+                    "{owner}: another [[pty_attach]] already dials this url; \
+                     two dialers on one session evict each other"
+                );
+            }
+            let rooms = parse_rooms(&p.rooms, &configured_rooms, &owner)?;
+            let (access, default_computer) = match (p.computer.as_deref(), p.tools.as_deref()) {
+                (Some(name), Some(raw_tools)) => {
+                    if !configured.contains(&name) {
+                        bail!("{owner}: `computer = {name:?}` is not a configured computer");
+                    }
+                    let tools = ToolAllow::parse(raw_tools, &owner)?;
+                    (ComputerAccess::one(name, tools), Some(name.to_owned()))
+                }
+                (Some(name), None) => {
+                    if !configured.contains(&name) {
+                        bail!("{owner}: `computer = {name:?}` is not a configured computer");
+                    }
+                    bail!("{owner}: `tools` is required when `computer` is set");
+                }
+                (None, Some(raw_tools)) => {
+                    if configured.len() == 1 {
+                        let name = configured[0].to_owned();
+                        let tools = ToolAllow::parse(raw_tools, &owner)?;
+                        (ComputerAccess::one(&name, tools), Some(name))
+                    } else if configured.is_empty() {
+                        bail!("{owner}: `tools` is set, but no [[computer]] is configured");
+                    } else {
+                        bail!(
+                            "{owner}: `computer` is required: {} computers are configured, so which \
+                             one is lent to this session cannot be guessed",
+                            configured.len()
+                        );
+                    }
+                }
+                (None, None) => {
+                    if rooms.is_empty() {
+                        bail!("{owner}: must configure `tools` (for a computer) or `rooms`");
+                    }
+                    (ComputerAccess::None, None)
+                }
+            };
+            pty_attach.push(PtyAttach {
+                principal: Principal {
+                    name: p.name,
+                    computers: access,
+                    default_computer,
+                    rooms,
+                    max_inflight: in_flight_cap(p.max_inflight, &owner)?,
+                },
+                url: p.url,
+                secret_file: expand_home(&p.secret_file),
             });
         }
 
@@ -605,7 +670,9 @@ impl Config {
         }
 
         if clients.is_empty() && pty_attach.is_empty() {
-            bail!("no [[client]] and no [[pty_attach]]: nothing could ever call a computer");
+            bail!(
+                "no [[client]] and no [[pty_attach]]: nothing could ever call a computer or room"
+            );
         }
 
         Ok(Self {
@@ -614,6 +681,7 @@ impl Config {
             audit_args: raw.audit_args,
             audit_path: raw.audit_path.as_deref().map(expand_home),
             audit_redact_keys: raw.audit_redact_keys,
+            room_cursors_path: raw.room_cursors_path.as_deref().map(expand_home),
             timeouts,
             auth: Auth {
                 computers,
@@ -669,7 +737,7 @@ fn resolve_default(
     access: &ComputerAccess,
     configured: &[&str],
     owner: &str,
-) -> Result<String> {
+) -> Result<Option<String>> {
     if let Some(name) = wanted {
         if !configured.contains(&name) {
             bail!("{owner}: `default_computer = {name:?}` is not a configured computer");
@@ -680,9 +748,10 @@ fn resolve_default(
                  so POST /mcp would resolve to a computer it may not use"
             );
         }
-        return Ok(name.to_owned());
+        return Ok(Some(name.to_owned()));
     }
     match access {
+        ComputerAccess::None => Ok(None),
         // `"*"` reaches computers that do not exist yet, so bare /mcp must be
         // pinned by hand or its meaning would depend on the config order.
         ComputerAccess::Any(_) => bail!(
@@ -690,13 +759,63 @@ fn resolve_default(
              `default_computer` is required to fix what POST /mcp means"
         ),
         ComputerAccess::Named(named) if named.len() == 1 => {
-            Ok(named.keys().next().expect("len == 1").clone())
+            Ok(Some(named.keys().next().expect("len == 1").clone()))
         }
         ComputerAccess::Named(named) => bail!(
             "{owner}: {} computers are reachable, so `default_computer` is required to fix \
              what POST /mcp means",
             named.len()
         ),
+    }
+}
+
+fn parse_rooms(
+    rooms: &[String],
+    configured_rooms: &[&str],
+    owner: &str,
+) -> Result<BTreeSet<String>> {
+    let mut set = BTreeSet::new();
+    for r in rooms {
+        if !configured_rooms.contains(&r.as_str()) {
+            bail!(
+                "{owner}: `rooms` names {r:?}, which is not a configured [[chat_room]]. \
+                 A room that exists later would inherit this grant"
+            );
+        }
+        set.insert(r.clone());
+    }
+    Ok(set)
+}
+
+/// Validate a URL for TLS vs loopback-only plaintext transport.
+pub fn check_transport_url(
+    url: &str,
+    tls_scheme: &str,
+    plain_scheme: &str,
+    allow_insecure: bool,
+    owner: &str,
+    insecure_msg: &str,
+) -> Result<()> {
+    let uri: tokio_tungstenite::tungstenite::http::Uri = url
+        .parse()
+        .with_context(|| format!("{owner}: `url` is not a valid URL"))?;
+    let host = uri
+        .host()
+        .with_context(|| format!("{owner}: `url` has no host"))?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match uri.scheme_str() {
+        Some(s) if s == tls_scheme => Ok(()),
+        Some(s) if s == plain_scheme => {
+            let loopback = host == "localhost"
+                || host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if !loopback && !allow_insecure {
+                bail!("{owner}: {insecure_msg}");
+            }
+            Ok(())
+        }
+        _ => bail!("{owner}: `url` must be {plain_scheme}:// or {tls_scheme}://"),
     }
 }
 
@@ -824,8 +943,8 @@ mod tests {
         assert_eq!(c.timeouts.for_tool("bash"), DEFAULT_TOOL_TIMEOUT);
         let client = c.auth.client_for("c1").unwrap();
         let caller = client.principal.resolve(None).unwrap();
-        assert!(caller.tools.allows("screenshot"));
-        assert!(!caller.tools.allows("bash"));
+        assert!(caller.tools.as_ref().unwrap().allows("screenshot"));
+        assert!(!caller.tools.as_ref().unwrap().allows("bash"));
         assert!(c.auth.client_for("vm").is_none());
     }
 
@@ -842,13 +961,16 @@ mod tests {
         assert!(c.auth.computers[0].secret == Verifier::of_secret("vm"));
         // `tools` became computers = { default = [...] }, default_computer = default.
         let p = &c.auth.client_for("c1").unwrap().principal;
-        assert_eq!(p.default_computer, DEFAULT_COMPUTER);
+        assert_eq!(p.default_computer.as_deref(), Some(DEFAULT_COMPUTER));
         assert!(!p.computers.is_any());
         assert!(p.computers.tools_on(DEFAULT_COMPUTER).is_some());
         assert!(p.computers.tools_on("macmini").is_none());
         assert_eq!(p.max_inflight, None);
         // [[pty_attach]] without `computer` targets `default`.
-        assert_eq!(c.pty_attach[0].principal.default_computer, DEFAULT_COMPUTER);
+        assert_eq!(
+            c.pty_attach[0].principal.default_computer.as_deref(),
+            Some(DEFAULT_COMPUTER)
+        );
         assert!(c.unused_computers().is_empty());
     }
 
@@ -989,7 +1111,10 @@ mod tests {
             client("computers = { m1 = [\"*\"] }\n")
         );
         let c = Config::parse(&one).unwrap();
-        assert_eq!(c.auth.clients[0].principal.default_computer, "m1");
+        assert_eq!(
+            c.auth.clients[0].principal.default_computer.as_deref(),
+            Some("m1")
+        );
         // Two named: required.
         let two = format!(
             "{}{}",
@@ -1005,8 +1130,9 @@ mod tests {
         assert_eq!(
             Config::parse(&fixed).unwrap().auth.clients[0]
                 .principal
-                .default_computer,
-            "m2"
+                .default_computer
+                .as_deref(),
+            Some("m2")
         );
         // `"*"` reaches computers added later, so it always needs one.
         let any = format!(
@@ -1094,7 +1220,7 @@ mod tests {
         assert!(err(&attach("")).contains("`computer` is required"));
         let c = Config::parse(&attach("computer = \"m2\"\n")).unwrap();
         let p = &c.pty_attach[0].principal;
-        assert_eq!(p.default_computer, "m2");
+        assert_eq!(p.default_computer.as_deref(), Some("m2"));
         assert!(p.computers.tools_on("m2").unwrap().allows("screenshot"));
         assert!(p.computers.tools_on("m1").is_none());
         // One computer: `computer` may be left out.
@@ -1104,7 +1230,10 @@ mod tests {
             client("computers = { m1 = [\"*\"] }\n"),
         );
         let c = Config::parse(&single).unwrap();
-        assert_eq!(c.pty_attach[0].principal.default_computer, "m1");
+        assert_eq!(
+            c.pty_attach[0].principal.default_computer.as_deref(),
+            Some("m1")
+        );
         assert_eq!(c.pty_attach[0].principal.max_inflight, Some(3));
     }
 
@@ -1272,5 +1401,84 @@ mod tests {
             let text = base(&room(name, "s1"));
             assert!(err(&text).contains("not room names"), "{name}");
         }
+    }
+
+    #[test]
+    fn room_only_config_and_room_membership_parse_cleanly() {
+        let text = format!(
+            r#"
+room_cursors_path = "/tmp/test-cursors.json"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{room}"
+
+[[client]]
+name = "agent-a"
+token_sha256 = "{ca}"
+rooms = ["ops"]
+
+[[pty_attach]]
+name = "pod-1"
+url = "ws://127.0.0.1:8091/tools/attach/s"
+secret_file = "/tmp/s"
+rooms = ["ops"]
+"#,
+            room = v("room-s"),
+            ca = v("tok-a"),
+        );
+        let c = Config::parse(&text).unwrap();
+        assert!(c.auth.computers.is_empty());
+        assert_eq!(
+            c.room_cursors_path,
+            Some(PathBuf::from("/tmp/test-cursors.json"))
+        );
+        let p = &c.auth.client_for("tok-a").unwrap().principal;
+        assert!(p.computers.is_none());
+        assert!(p.default_computer.is_none());
+        assert!(p.rooms.contains("ops"));
+        let caller = p.resolve(None).unwrap();
+        assert!(caller.computer.is_none());
+        assert!(caller.rooms.contains("ops"));
+        // Named computer lookup still refuses for a room-only caller.
+        assert!(p.resolve(Some("m1")).is_none());
+
+        let attach_caller = c.pty_attach[0].principal.resolve(None).unwrap();
+        assert!(attach_caller.computer.is_none());
+        assert!(attach_caller.rooms.contains("ops"));
+    }
+
+    #[test]
+    fn refuses_unknown_rooms_empty_clients_and_token_reuse_with_rooms() {
+        let text = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"a\"\ntoken_sha256 = \"{}\"\nrooms = [\"nope\"]\n",
+            v("rs"),
+            v("ta")
+        );
+        assert!(err(&text).contains("not a configured [[chat_room]]"));
+
+        let text = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"a\"\ntoken_sha256 = \"{}\"\n",
+            v("rs"),
+            v("ta")
+        );
+        assert!(err(&text).contains("no `computers`"));
+
+        let text = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"a\"\ntoken_sha256 = \"{}\"\nrooms = [\"ops\"]\n",
+            v("rs"),
+            v("rs")
+        );
+        assert!(err(&text).contains("must differ"));
+
+        let text = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[pty_attach]]\nname = \"pod\"\nurl = \"ws://127.0.0.1:1/t\"\nsecret_file = \"/tmp/x\"\n",
+            v("rs")
+        );
+        assert!(err(&text).contains("must configure `tools` (for a computer) or `rooms`"));
     }
 }

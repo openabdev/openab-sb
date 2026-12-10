@@ -1,12 +1,14 @@
-use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use anyhow::{bail, Context, Result};
+use clap::{Args, Parser, Subcommand};
 use openab_sb::audit::Audit;
 use openab_sb::auth::{generate_secret, Verifier};
-use openab_sb::config::Config;
+use openab_sb::config::{expand_home, Config};
+use openab_sb::relay::{ClientTokenSource, Relay, RelayConfig};
 use openab_sb::App;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(name = "openab-sb", version, about = "OpenAB Switchboard")]
@@ -32,6 +34,44 @@ enum Command {
     GenSecret,
     /// Read a secret on stdin and print its verifier.
     Hash,
+    /// Run a lender-side transparent MCP relay from an openab-pty WebSocket
+    /// to a switchboard's northbound POST /mcp endpoint.
+    Relay(RelayArgs),
+}
+
+#[derive(Args)]
+struct RelayArgs {
+    /// WebSocket URL on openab-pty (ws:// or wss://.../tools/attach/{session}).
+    #[arg(long, env = "OPENAB_RELAY_ATTACH_URL")]
+    attach_url: String,
+    /// File holding the openab-pty attach bearer secret (re-read on every dial).
+    #[arg(long, env = "OPENAB_RELAY_ATTACH_SECRET_FILE")]
+    attach_secret_file: PathBuf,
+    /// Switchboard northbound MCP endpoint URL (https://.../mcp or http://127.0.0.1:.../mcp).
+    #[arg(long, env = "OPENAB_RELAY_MCP_URL")]
+    mcp_url: String,
+    /// File holding the session's switchboard [[client]] bearer token (re-read per request).
+    #[arg(
+        long,
+        env = "OPENAB_RELAY_CLIENT_TOKEN_FILE",
+        conflicts_with = "client_token"
+    )]
+    client_token_file: Option<PathBuf>,
+    /// Session's switchboard [[client]] bearer token (prefer --client-token-file or env).
+    #[arg(long, env = "OPENAB_RELAY_CLIENT_TOKEN", hide_env_values = true)]
+    client_token: Option<String>,
+    /// Allow ws:// or http:// to a non-loopback host (e.g., over a tailnet IP).
+    #[arg(long, default_value_t = false)]
+    allow_insecure_transport: bool,
+    /// Optional PEM CA certificate file to trust for HTTPS to the switchboard.
+    #[arg(long, env = "OPENAB_RELAY_CA_CERT")]
+    ca_cert: Option<PathBuf>,
+    /// Maximum concurrent in-flight MCP requests per attach session.
+    #[arg(long, default_value_t = 64)]
+    max_concurrent: usize,
+    /// Upstream HTTP request timeout in seconds.
+    #[arg(long, default_value_t = 120)]
+    timeout_secs: u64,
 }
 
 fn main() -> Result<()> {
@@ -65,6 +105,19 @@ fn main() -> Result<()> {
                 eprintln!(
                     "note: [[client]] {name:?} has `computers = {{ \"*\" = … }}`: it reaches \
                      every computer, including ones added later"
+                );
+            }
+            let any_room_members = parsed
+                .auth
+                .clients
+                .iter()
+                .map(|c| &c.principal)
+                .chain(parsed.pty_attach.iter().map(|p| &p.principal))
+                .any(|p| !p.rooms.is_empty());
+            if any_room_members && parsed.room_cursors_path.is_none() {
+                eprintln!(
+                    "note: `room_cursors_path` is not set; MCP room read cursors stay in \
+                     memory and reset on restart"
                 );
             }
             for attach in &parsed.pty_attach {
@@ -113,7 +166,59 @@ fn main() -> Result<()> {
                 .init();
             tokio::runtime::Runtime::new()?.block_on(serve(config))
         }
+        Command::Relay(args) => {
+            tracing_subscriber::fmt()
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| "openab_sb=info".into()),
+                )
+                .with_writer(std::io::stderr)
+                .init();
+            tokio::runtime::Runtime::new()?.block_on(run_relay(args))
+        }
     }
+}
+
+async fn run_relay(args: RelayArgs) -> Result<()> {
+    let client_token = match (args.client_token_file, args.client_token) {
+        (Some(path), None) => ClientTokenSource::File(expand_home(
+            path.to_str().context("--client-token-file is not UTF-8")?,
+        )),
+        (None, Some(token)) => ClientTokenSource::Inline(token),
+        (None, None) => bail!(
+            "either --client-token-file (OPENAB_RELAY_CLIENT_TOKEN_FILE) or \
+             OPENAB_RELAY_CLIENT_TOKEN / --client-token is required"
+        ),
+        (Some(_), Some(_)) => bail!("specify only one of --client-token-file and --client-token"),
+    };
+    let attach_secret_file = expand_home(
+        args.attach_secret_file
+            .to_str()
+            .context("--attach-secret-file is not UTF-8")?,
+    );
+    let ca_cert = match args.ca_cert {
+        Some(path) => Some(expand_home(
+            path.to_str().context("--ca-cert is not UTF-8")?,
+        )),
+        None => None,
+    };
+    let relay = Relay::new(RelayConfig {
+        attach_url: args.attach_url,
+        attach_secret_file,
+        mcp_url: args.mcp_url,
+        client_token,
+        allow_insecure_transport: args.allow_insecure_transport,
+        ca_cert,
+        max_concurrent: args.max_concurrent,
+        timeout: Duration::from_secs(args.timeout_secs),
+    })?;
+    tokio::select! {
+        () = relay.run() => {}
+        () = shutdown_signal() => {
+            tracing::info!("relay shutting down");
+        }
+    }
+    Ok(())
 }
 
 async fn serve(path: PathBuf) -> Result<()> {
@@ -122,7 +227,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     let audit = Audit::open(config.audit_path.as_deref(), config.audit_args)
         .context("opening the audit log")?
         .with_redact_keys(&config.audit_redact_keys);
-    let app = App::new(&config, audit);
+    let app = App::open(&config, audit).context("opening the room cursor store")?;
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
@@ -154,6 +259,7 @@ async fn serve(path: PathBuf) -> Result<()> {
             config.audit_args,
             config.audit_redact_keys.clone(),
         );
+        let running_cursors_path = config.room_cursors_path.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{signal, SignalKind};
             let Ok(mut hup) = signal(SignalKind::hangup()) else {
@@ -171,6 +277,12 @@ async fn serve(path: PathBuf) -> Result<()> {
                             tracing::warn!(
                                 "audit_path, audit_args or audit_redact_keys changed; the running \
                                  audit keeps its old settings until a restart"
+                            );
+                        }
+                        if fresh.room_cursors_path != running_cursors_path {
+                            tracing::warn!(
+                                "room_cursors_path changed; keeping the old cursor file until a \
+                                 restart"
                             );
                         }
                         let auth = fresh.auth;
