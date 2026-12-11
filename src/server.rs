@@ -748,6 +748,7 @@ fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Opti
 /// ends it at once with the new state. A room at its receiver cap has no
 /// receiver left for the wait, so the fetch answers at once as an immediate
 /// read (issue #32 AC8).
+#[allow(clippy::too_many_arguments)]
 async fn chat_fetch_wait(
     store: &ChatStore,
     mut ticket: chat::Ticket,

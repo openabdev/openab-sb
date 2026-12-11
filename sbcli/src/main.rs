@@ -333,6 +333,7 @@ fn encode_query_value(s: &str) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fetch_once(
     client: &Client,
     base_url: &str,
