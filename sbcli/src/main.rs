@@ -740,6 +740,7 @@ mod tests {
             latest: Some(11),
             epoch: Some(777),
             reset: false,
+            cursor: None,
         };
         persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false).unwrap();
         assert_eq!(wm.id, 11);
@@ -766,6 +767,7 @@ mod tests {
             latest: Some(1),
             epoch: Some(888),
             reset: true,
+            cursor: None,
         };
         persist_poll_page(&mut wm, &wm_path, &inbox, &reset_page, false, false).unwrap();
         assert_eq!(
