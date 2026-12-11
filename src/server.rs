@@ -36,7 +36,7 @@ use crate::mcp::Mcp;
 use crate::pty::Attacher;
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -624,11 +624,68 @@ async fn room_info(
     }
 }
 
+/// Parses optional `from=` allowlist entries from a raw query string, supporting
+/// both repeated (`?from=a&from=b`) and comma-separated (`?from=a,b`) forms.
+fn parse_from_query(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let mut out = Vec::new();
+    for pair in raw.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if k != "from" {
+            continue;
+        }
+        let decoded = url_decode_query_component(v);
+        for item in decoded.split(',') {
+            let trimmed = item.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn url_decode_query_component(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = &s[i + 1..i + 3];
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 async fn chat_fetch(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(room): Path<String>,
     Query(params): Query<FetchParams>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
     // Auth first: a wrong secret answers now, never after a wait.
@@ -641,8 +698,12 @@ async fn chat_fetch(
         .clamp(1, chat::MAX_FETCH_LIMIT);
     let after = params.after.unwrap_or(0);
     let wait = chat::parse_wait(params.wait.as_deref());
+    let from_filter = parse_from_query(raw_query.as_deref());
     if wait.is_zero() {
-        return match app.chat.fetch(&ticket, after, params.epoch, limit) {
+        return match app
+            .chat
+            .fetch_filtered(&ticket, after, params.epoch, limit, from_filter.as_deref())
+        {
             Some(page) => Json(page).into_response(),
             None => unauthorized(),
         };
@@ -650,7 +711,17 @@ async fn chat_fetch(
     let Some(token) = authorization(&headers).map(str::to_owned) else {
         return unauthorized();
     };
-    chat_fetch_wait(&app.chat, ticket, &token, after, params.epoch, limit, wait).await
+    chat_fetch_wait(
+        &app.chat,
+        ticket,
+        &token,
+        after,
+        params.epoch,
+        limit,
+        wait,
+        from_filter.as_deref(),
+    )
+    .await
 }
 
 /// The ticket that is current for a waiter. A ticket revoked since it was
@@ -682,12 +753,14 @@ async fn chat_fetch_wait(
     epoch: Option<u64>,
     limit: usize,
     wait: Duration,
+    from_filter: Option<&[String]>,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + wait;
     // The epoch the caller was admitted under. Every read is compared with it,
     // so a room re-created after admission is a reset too, even when the
     // caller sent no `epoch`.
     let admitted_epoch = ticket.epoch();
+    let mut scan_after = after;
     loop {
         let Some(current) = current_ticket(store, &ticket, token) else {
             return unauthorized();
@@ -700,13 +773,17 @@ async fn chat_fetch_wait(
             Err(chat::Refused::Revoked) => continue,
             Err(chat::Refused::Full) => None,
         };
-        let Some(mut page) = store.fetch(&ticket, after, epoch, limit) else {
+        let Some(mut page) = store.fetch_filtered(&ticket, scan_after, epoch, limit, from_filter)
+        else {
             continue;
         };
         // A caller epoch that differs, or an epoch that changed since admission,
         // is a reset. `fetch` alone only reports one when `after > 0`.
         let moved = epoch.is_some_and(|sent| sent != page.epoch) || page.epoch != admitted_epoch;
         page.reset |= moved;
+        if let Some(cursor) = page.cursor {
+            scan_after = cursor;
+        }
         let answer_now = !page.messages.is_empty() || page.reset;
         // No receiver (the room is at its cap) or nothing to wait for: answer.
         let Some(mut news) = news.filter(|_| !answer_now && tokio::time::Instant::now() < deadline)
@@ -1118,6 +1195,7 @@ mod tests {
                 None,
                 10,
                 Duration::from_secs(30),
+                None,
             ),
         )
         .await
@@ -1192,5 +1270,85 @@ mod tests {
         assert!(!r.admit(10));
         assert!(r.admit(11));
         assert!(!r.admit(11));
+    }
+
+    #[test]
+    fn parse_from_query_supports_repeated_and_comma_separated() {
+        assert_eq!(parse_from_query(Some("after=0&wait=25")), None);
+        assert_eq!(
+            parse_from_query(Some("after=0&from=alice,bob&from=carol&from=alice")),
+            Some(vec![
+                "alice".to_owned(),
+                "bob".to_owned(),
+                "carol".to_owned()
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_chat_fetch_wait_ignores_non_matching_and_wakes_on_match() {
+        let (store, ticket) = store_and_ticket("dev", "room-secret");
+        let allow = vec!["ttmuse".to_owned()];
+        let store_bg = store.clone();
+        let ticket_bg = ticket.clone();
+        let poster = tokio::spawn(async move {
+            while store_bg.parked_waiters() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            store_bg
+                .post(
+                    &ticket_bg,
+                    chat::Post {
+                        from: "b5-agy".to_owned(),
+                        kind: "message".to_owned(),
+                        body: "noise".to_owned(),
+                        to: None,
+                        reference: None,
+                    },
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            store_bg
+                .post(
+                    &ticket_bg,
+                    chat::Post {
+                        from: "ttmuse".to_owned(),
+                        kind: "message".to_owned(),
+                        body: "signal".to_owned(),
+                        to: None,
+                        reference: None,
+                    },
+                )
+                .unwrap()
+        });
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            chat_fetch_wait(
+                &store,
+                ticket.clone(),
+                "room-secret",
+                0,
+                None,
+                10,
+                Duration::from_secs(5),
+                Some(&allow),
+            ),
+        )
+        .await
+        .expect("filtered wait timed out");
+        let match_msg = poster.await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["from"], "ttmuse");
+        assert_eq!(page["messages"][0]["id"], match_msg.id);
+        assert_eq!(page["cursor"], match_msg.id);
+
+        // Unfiltered fetch still sees both messages.
+        let full = store.fetch(&ticket, 0, None, 10).unwrap();
+        assert_eq!(full.messages.len(), 2);
     }
 }

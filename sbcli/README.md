@@ -55,6 +55,7 @@ Flags:
 - `--epoch <EPOCH>`: optional room epoch
 - `--limit <N>` (default `100`): max messages per request
 - `--wait <SECS>` (default `0`, max `30`): long-poll wait timeout
+- `--from <NAME>[,<NAME>...]` (repeatable): server-side sender allowlist (OR, exact match on `from`)
 - `--json`: output each message as JSONL
 
 ### `poll`
@@ -73,9 +74,14 @@ Flags:
 - `--watermark <PATH>`: defaults to `~/.config/openab-sb/<room>.<session>.watermark`
 - `--inbox <PATH>`: defaults to `~/.config/openab-sb/<room>.<session>.inbox.jsonl`
 - `--stdout`: also print new messages to stdout (`--json` for JSONL)
+- `--from <NAME>[,<NAME>...]` (repeatable): server-side sender allowlist (OR, exact match on `from`); long-poll wakes only on matching messages while still advancing the watermark past filtered-out messages
 - `--once`: run a single poll iteration and exit
 
-### Watermark & Reset Semantics
+### Watermark, Cursor & Sender Filter Semantics
+
+- `poll` appends new messages (`m.id > watermark.id`) to the inbox **before** atomically updating the watermark (`temp file` + `rename`), ensuring at-least-once delivery on crash.
+- **Cursor contract (`--from`):** Filtering is delivery selection only, not read state or deletion. The server advances `cursor` past filtered-out messages so a filtered `poll` does not re-scan non-matching traffic, while filtered-out messages remain in the room log and can still be retrieved with an unfiltered `fetch --after <older-id>`.
+- **Security caveat:** On the HTTP / `sbcli` path, `from` is **client-asserted** (not authenticated per sender), so `--from` filtering is a convenience filter and **not a security boundary**. On the MCP-native path (`room_fetch` / `room_poll`), `from` is server-stamped.
 
 - `poll` appends new messages (`m.id > watermark.id`) to the inbox **before** atomically updating the watermark (`temp file` + `rename`), ensuring at-least-once delivery on crash.
 - Sends `&epoch=<ep>` on fetch and honors the server's `reset` flag (logs the reset and re-syncs the watermark from the returned page).
