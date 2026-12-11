@@ -700,10 +700,13 @@ async fn chat_fetch(
     let wait = chat::parse_wait(params.wait.as_deref());
     let from_filter = parse_from_query(raw_query.as_deref());
     if wait.is_zero() {
-        return match app
-            .chat
-            .fetch_filtered(&ticket, after, params.epoch, limit, from_filter.as_deref())
-        {
+        return match app.chat.fetch_filtered(
+            &ticket,
+            after,
+            params.epoch,
+            limit,
+            from_filter.as_deref(),
+        ) {
             Some(page) => Json(page).into_response(),
             None => unauthorized(),
         };

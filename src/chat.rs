@@ -490,7 +490,10 @@ impl ChatStore {
         let start = entry.log.partition_point(|m| m.id <= after);
         let active_filter = from_allowlist.filter(|f| !f.is_empty());
         let (messages, cursor) = match active_filter {
-            None => (entry.log.range(start..).take(limit).cloned().collect(), None),
+            None => (
+                entry.log.range(start..).take(limit).cloned().collect(),
+                None,
+            ),
             Some(allow) => {
                 let mut matched = Vec::new();
                 let mut scanned = after;
@@ -935,9 +938,7 @@ mod tests {
 
         // Filtered fetch for carol only returns m3 and sets cursor to m3.id.
         let allow = vec!["carol".to_owned()];
-        let page = store
-            .fetch_filtered(&t, 0, None, 10, Some(&allow))
-            .unwrap();
+        let page = store.fetch_filtered(&t, 0, None, 10, Some(&allow)).unwrap();
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0].id, m3.id);
         assert_eq!(page.cursor, Some(m3.id));

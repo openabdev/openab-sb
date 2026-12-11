@@ -380,14 +380,7 @@ fn cmd_fetch(
     let client = build_client(wait.saturating_add(15), ca_cert)?;
     let url_base = room_base(base, room);
     let data = fetch_once(
-        &client,
-        &url_base,
-        secret,
-        args.after,
-        args.epoch,
-        args.limit,
-        wait,
-        &args.from,
+        &client, &url_base, secret, args.after, args.epoch, args.limit, wait, &args.from,
     )?;
 
     for msg in &data.messages {
@@ -555,14 +548,7 @@ fn cmd_poll(
 
     loop {
         match fetch_once(
-            &client,
-            &url_base,
-            secret,
-            wm.id,
-            wm.epoch,
-            args.limit,
-            wait,
-            &args.from,
+            &client, &url_base, secret, wm.id, wm.epoch, args.limit, wait, &args.from,
         ) {
             Ok(data) => {
                 if let Err(err) = persist_poll_page(

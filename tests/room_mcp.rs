@@ -1373,7 +1373,10 @@ async fn room_fetch_and_poll_support_from_allowlist_and_advance_cursor() {
     // HTTP fetch with ?from=carol filters out Alice's message and returns cursor past it.
     let http_filtered: Value = sb
         .http
-        .get(format!("http://{}/chat/ops/fetch?after=0&from=carol", sb.addr))
+        .get(format!(
+            "http://{}/chat/ops/fetch?after=0&from=carol",
+            sb.addr
+        ))
         .bearer_auth(OPS_ROOM_SECRET)
         .send()
         .await
