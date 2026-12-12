@@ -404,12 +404,23 @@ impl Drop for Parked {
     }
 }
 
+/// Maximum number of deleted-room tombstones retained in memory for terminal
+/// `ROOM_DELETED` detection (#53 Phase 2). Evicts oldest entries FIFO when full.
+pub const MAX_DELETED_TOMBSTONES: usize = 256;
+
+struct DeletedRoom {
+    secret: Verifier,
+    created_by: Option<String>,
+}
+
 #[derive(Default)]
 struct Inner {
     rooms: HashMap<String, Room>,
-    /// Tombstones of deleted runtime rooms: maps room name -> its Verifier so
-    /// authenticated watchers/fetchers receive a terminal `ROOM_DELETED` reset (#53 Phase 2).
-    deleted_rooms: HashMap<String, Verifier>,
+    /// Bounded tombstones of deleted runtime rooms: maps room name -> its Verifier + creator
+    /// so authorized watchers/fetchers receive a terminal `ROOM_DELETED` reset (#53 Phase 2).
+    deleted_rooms: HashMap<String, DeletedRoom>,
+    /// FIFO insertion order for bounded tombstone eviction (oldest room evicted first).
+    deleted_order: VecDeque<String>,
     /// Source of room generations, store-wide and never reused: a room
     /// removed and re-added under the same name gets a new generation, so
     /// a ticket from before the removal stays dead.
@@ -422,6 +433,27 @@ struct Inner {
 }
 
 impl Inner {
+    fn insert_tombstone(&mut self, name: String, deleted: DeletedRoom) {
+        if self.deleted_rooms.contains_key(&name) {
+            self.deleted_order.retain(|n| n != &name);
+        }
+        while self.deleted_rooms.len() >= MAX_DELETED_TOMBSTONES {
+            if let Some(oldest) = self.deleted_order.pop_front() {
+                self.deleted_rooms.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.deleted_order.push_back(name.clone());
+        self.deleted_rooms.insert(name, deleted);
+    }
+
+    fn remove_tombstone(&mut self, name: &str) {
+        if self.deleted_rooms.remove(name).is_some() {
+            self.deleted_order.retain(|n| n != name);
+        }
+    }
+
     fn next_generation(&mut self) -> u64 {
         self.last_generation += 1;
         self.last_generation
@@ -482,7 +514,7 @@ impl ChatStore {
             keep
         });
         for c in configured {
-            inner.deleted_rooms.remove(&c.name);
+            inner.remove_tombstone(&c.name);
             let state = inner
                 .rooms
                 .get(&c.name)
@@ -496,6 +528,10 @@ impl ChatStore {
                     room.config_managed = true;
                     if !config_managed {
                         room.created_by = None;
+                        room.archived = false;
+                        room.title = None;
+                        room.description = None;
+                        room.created_at = chrono::Utc::now().to_rfc3339();
                     }
                     room.generation = generation;
                     room.close_live();
@@ -537,7 +573,7 @@ impl ChatStore {
         let epoch = inner.next_epoch();
         let room = Room::new_runtime(created_by.to_owned(), title, description, generation, epoch);
         let summary = room.summary(name);
-        inner.deleted_rooms.remove(name);
+        inner.remove_tombstone(name);
         inner.rooms.insert(name.to_owned(), room);
         Ok(summary)
     }
@@ -622,7 +658,13 @@ impl ChatStore {
             return Err(DeleteRoomError::NotArchived);
         }
         let removed = inner.rooms.remove(name).expect("checked above");
-        inner.deleted_rooms.insert(name.to_owned(), removed.secret);
+        inner.insert_tombstone(
+            name.to_owned(),
+            DeletedRoom {
+                secret: removed.secret,
+                created_by: removed.created_by,
+            },
+        );
         Ok(())
     }
 
@@ -630,12 +672,20 @@ impl ChatStore {
         self.inner.read().deleted_rooms.contains_key(room)
     }
 
+    pub fn is_deleted_creator(&self, room: &str, principal: &str) -> bool {
+        self.inner
+            .read()
+            .deleted_rooms
+            .get(room)
+            .is_some_and(|entry| entry.created_by.as_deref() == Some(principal))
+    }
+
     pub fn verify_deleted(&self, room: &str, presented: &Verifier) -> bool {
         self.inner
             .read()
             .deleted_rooms
             .get(room)
-            .is_some_and(|v| v.matches(presented))
+            .is_some_and(|v| v.secret.matches(presented))
     }
 
     pub fn is_archived(&self, room: &str) -> bool {
@@ -1389,5 +1439,68 @@ mod tests {
             .delete_runtime_room("rt-p2", "rt-p2", "alice")
             .unwrap();
         assert!(store.is_deleted("rt-p2"));
+        assert!(store.is_deleted_creator("rt-p2", "alice"));
+        assert!(!store.is_deleted_creator("rt-p2", "bob"));
+    }
+
+    #[test]
+    fn reconcile_config_takeover_resets_runtime_lifecycle_and_metadata() {
+        let store = ChatStore::default();
+        store
+            .create_runtime_room(
+                "takeover",
+                "alice",
+                Some("Runtime Title".into()),
+                Some("Runtime Desc".into()),
+            )
+            .unwrap();
+        store
+            .update_runtime_room("takeover", "alice", None, None, Some(true))
+            .unwrap();
+        assert!(store.is_archived("takeover"));
+
+        let revoked = store.reconcile(&[room("takeover", "cfg-secret")]);
+        assert_eq!(revoked, vec!["takeover"]);
+        assert!(!store.is_archived("takeover"));
+
+        let listed = store.list_rooms_for("bob", &BTreeSet::from(["takeover".to_owned()]), false);
+        assert_eq!(listed.len(), 1);
+        assert!(!listed[0].archived);
+        assert_eq!(listed[0].title, None);
+        assert_eq!(listed[0].description, None);
+        assert!(listed[0].config_managed);
+
+        let ticket = store.open_member("takeover").unwrap();
+        assert!(store.post(&ticket, post("bob", "hello config")).is_some());
+    }
+
+    #[test]
+    fn deleted_room_tombstones_are_bounded_fifo() {
+        let store = ChatStore::default();
+        let total = MAX_DELETED_TOMBSTONES + 5;
+        for i in 0..total {
+            let name = format!("room-{i}");
+            store
+                .create_runtime_room(&name, "alice", None, None)
+                .unwrap();
+            store
+                .update_runtime_room(&name, "alice", None, None, Some(true))
+                .unwrap();
+            store.delete_runtime_room(&name, &name, "alice").unwrap();
+        }
+        assert_eq!(
+            store.inner.read().deleted_rooms.len(),
+            MAX_DELETED_TOMBSTONES
+        );
+        assert_eq!(
+            store.inner.read().deleted_order.len(),
+            MAX_DELETED_TOMBSTONES
+        );
+        for i in 0..5 {
+            assert!(!store.is_deleted(&format!("room-{i}")));
+        }
+        for i in 5..total {
+            assert!(store.is_deleted(&format!("room-{i}")));
+        }
     }
 }

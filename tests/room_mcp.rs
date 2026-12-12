@@ -1672,6 +1672,17 @@ manage_rooms = true
     let cfg_upd_json: Value = cfg_upd.json().await.unwrap();
     assert_eq!(cfg_upd_json["code"], "ROOM_CONFIG_MANAGED");
 
+    let cfg_del = sb
+        .http
+        .delete(format!("http://{}/rooms/ops?confirm=ops", sb.addr))
+        .bearer_auth(ALICE_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_del.status(), StatusCode::CONFLICT);
+    let cfg_del_json: Value = cfg_del.json().await.unwrap();
+    assert_eq!(cfg_del_json["code"], "ROOM_CONFIG_MANAGED");
+
     // 5. Alice posts 1 message, edits title, archives -> read-only & hidden from default room_list.
     let sent = sb
         .call_tool(
@@ -1758,7 +1769,8 @@ manage_rooms = true
         "ROOM_NOT_ARCHIVED"
     );
 
-    // Re-archive, start a waiting room_poll, and delete -> watcher gets terminal ROOM_DELETED.
+    // Re-archive, verify CONFIRMATION_MISMATCH, capture pre-delete epoch, then wait until
+    // `room_poll` is parked (`parked_waiters() == 1`) before calling `room_delete`.
     let _ = sb
         .call_tool(
             ALICE_TOKEN,
@@ -1766,13 +1778,39 @@ manage_rooms = true
             json!({ "name": "p2-room", "archived": true }),
         )
         .await;
+    let pre_fetch = sb
+        .call_tool(ALICE_TOKEN, "room_fetch", json!({ "room": "p2-room" }))
+        .await;
+    let pre_fetch_json: Value =
+        serde_json::from_str(pre_fetch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let epoch_before = pre_fetch_json["epoch"].as_u64().unwrap();
+
+    let bad_confirm = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_delete",
+            json!({ "name": "p2-room", "confirm": "wrong-name" }),
+        )
+        .await;
+    assert_eq!(bad_confirm["result"]["isError"], true);
+    assert_eq!(
+        bad_confirm["result"]["structuredContent"]["code"],
+        "CONFIRMATION_MISMATCH"
+    );
+
     let poll_fut = sb.call_tool(
         ALICE_TOKEN,
         "room_poll",
         json!({ "room": "p2-room", "wait_secs": 5 }),
     );
     let del_fut = async {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+        for _ in 0..100 {
+            if sb.app.parked_waiters() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sb.app.parked_waiters(), 1);
         sb.call_tool(
             ALICE_TOKEN,
             "room_delete",
@@ -1788,6 +1826,57 @@ manage_rooms = true
         "ROOM_DELETED"
     );
     assert_eq!(poll_resp["result"]["structuredContent"]["reset"], true);
+
+    // Creator (even without static allowlist entry) receives ROOM_DELETED on room_fetch.
+    let creator_fetch = sb
+        .call_tool(ALICE_TOKEN, "room_fetch", json!({ "room": "p2-room" }))
+        .await;
+    assert_eq!(creator_fetch["result"]["isError"], true);
+    assert_eq!(
+        creator_fetch["result"]["structuredContent"]["code"],
+        "ROOM_DELETED"
+    );
+    assert_eq!(creator_fetch["result"]["structuredContent"]["reset"], true);
+
+    // Non-member, non-creator cannot probe deleted room existence via room_fetch or room_poll
+    // (response must match querying a nonexistent room).
+    for tool in ["room_fetch", "room_poll"] {
+        let on_deleted = sb
+            .call_tool(BOB_TOKEN, tool, json!({ "room": "p2-room" }))
+            .await;
+        let on_missing = sb
+            .call_tool(BOB_TOKEN, tool, json!({ "room": "never-existed-room" }))
+            .await;
+        assert_eq!(on_deleted["result"]["isError"], true);
+        assert_eq!(on_missing["result"]["isError"], true);
+        assert!(on_deleted["result"].get("structuredContent").is_none());
+        let del_msg = on_deleted["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .replace("p2-room", "<ROOM>");
+        let miss_msg = on_missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .replace("never-existed-room", "<ROOM>");
+        assert_eq!(del_msg, miss_msg);
+    }
+
+    // Recreating deleted room clears tombstone and issues a strictly newer epoch.
+    let recreated = sb
+        .call_tool(ALICE_TOKEN, "room_create", json!({ "name": "p2-room" }))
+        .await;
+    assert_ne!(recreated["result"]["isError"], true, "{recreated}");
+    let post_fetch = sb
+        .call_tool(ALICE_TOKEN, "room_fetch", json!({ "room": "p2-room" }))
+        .await;
+    assert_ne!(post_fetch["result"]["isError"], true, "{post_fetch}");
+    let post_fetch_json: Value =
+        serde_json::from_str(post_fetch["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let epoch_after = post_fetch_json["epoch"].as_u64().unwrap();
+    assert!(
+        epoch_after > epoch_before,
+        "expected epoch reset: before={epoch_before}, after={epoch_after}"
+    );
 
     // 7. Audit log records room_update, room_update_denied, room_delete, room_delete_denied.
     let audit_text = std::fs::read_to_string(&audit_path).unwrap();

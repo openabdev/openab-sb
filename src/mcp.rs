@@ -550,6 +550,12 @@ impl Mcp {
         rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
     }
 
+    fn is_deleted_for_caller(&self, who: &Caller, room: &str) -> bool {
+        self.chat.is_deleted(room)
+            && (self.is_room_member(who, room)
+                || self.chat.is_deleted_creator(room, &who.principal))
+    }
+
     fn open_member_for(&self, who: &Caller, room: &str) -> MemberTicket {
         if !self.is_room_member(who, room) {
             return MemberTicket::Denied;
@@ -622,7 +628,8 @@ impl Mcp {
         let Some(room) = args.get("room").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "`room` must be a string");
         };
-        if matches!(tool, ROOM_FETCH_TOOL | ROOM_POLL_TOOL) && self.chat.is_deleted(room) {
+        if matches!(tool, ROOM_FETCH_TOOL | ROOM_POLL_TOOL) && self.is_deleted_for_caller(who, room)
+        {
             return Self::room_deleted_result(id, room);
         }
         if !self.is_room_member(who, room) {
@@ -1138,12 +1145,15 @@ impl Mcp {
         };
         let ticket = match self.open_member_for(who, room) {
             MemberTicket::Open(ticket) => ticket,
-            MemberTicket::Denied | MemberTicket::Unavailable => {
-                if self.chat.is_deleted(room) {
+            MemberTicket::Denied => {
+                if self.is_deleted_for_caller(who, room) {
                     return Self::room_deleted_result(id, room);
                 }
-                if matches!(self.open_member_for(who, room), MemberTicket::Denied) {
-                    return self.deny_room(who, id, room, ROOM_FETCH_TOOL);
+                return self.deny_room(who, id, room, ROOM_FETCH_TOOL);
+            }
+            MemberTicket::Unavailable => {
+                if self.is_deleted_for_caller(who, room) {
+                    return Self::room_deleted_result(id, room);
                 }
                 return tool_result(id, format!("room `{room}` is unavailable"), None, true);
             }
@@ -1171,7 +1181,7 @@ impl Mcp {
                 tool_result(id, payload.to_string(), Some(payload), false)
             }
             Err(StepError::Denied) => {
-                if self.chat.is_deleted(room) {
+                if self.is_deleted_for_caller(who, room) {
                     return Self::room_deleted_result(id, room);
                 }
                 self.deny_room(who, id, room, ROOM_FETCH_TOOL)
@@ -1217,13 +1227,13 @@ impl Mcp {
             let ticket = match self.open_member_for(who, room) {
                 MemberTicket::Open(ticket) => ticket,
                 MemberTicket::Denied => {
-                    if self.chat.is_deleted(room) {
+                    if self.is_deleted_for_caller(who, room) {
                         return Self::room_deleted_result(id, room);
                     }
                     return self.deny_room(who, id, room, ROOM_POLL_TOOL);
                 }
                 MemberTicket::Unavailable => {
-                    if self.chat.is_deleted(room) {
+                    if self.is_deleted_for_caller(who, room) {
                         return Self::room_deleted_result(id, room);
                     }
                     return tool_result(id, format!("room `{room}` is unavailable"), None, true);
@@ -1248,7 +1258,7 @@ impl Mcp {
             {
                 Ok(result) => result,
                 Err(StepError::Denied) => {
-                    if self.chat.is_deleted(room) {
+                    if self.is_deleted_for_caller(who, room) {
                         return Self::room_deleted_result(id, room);
                     }
                     return self.deny_room(who, id, room, ROOM_POLL_TOOL);
