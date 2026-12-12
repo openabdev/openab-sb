@@ -30,6 +30,8 @@ pub const ROOM_FETCH_TOOL: &str = "room_fetch";
 pub const ROOM_POLL_TOOL: &str = "room_poll";
 pub const ROOM_LIST_TOOL: &str = "room_list";
 pub const ROOM_CREATE_TOOL: &str = "room_create";
+pub const ROOM_UPDATE_TOOL: &str = "room_update";
+pub const ROOM_DELETE_TOOL: &str = "room_delete";
 /// Server-side wait cap for `room_poll`, short enough to stay under typical
 /// MCP client tool-call timeouts.
 pub const MAX_ROOM_POLL_WAIT_SECS: u64 = 25;
@@ -40,7 +42,13 @@ pub const MAX_TOOL_NAME_CHARS: usize = 128;
 pub fn is_room_tool(name: &str) -> bool {
     matches!(
         name,
-        ROOM_SEND_TOOL | ROOM_FETCH_TOOL | ROOM_POLL_TOOL | ROOM_LIST_TOOL | ROOM_CREATE_TOOL
+        ROOM_SEND_TOOL
+            | ROOM_FETCH_TOOL
+            | ROOM_POLL_TOOL
+            | ROOM_LIST_TOOL
+            | ROOM_CREATE_TOOL
+            | ROOM_UPDATE_TOOL
+            | ROOM_DELETE_TOOL
     )
 }
 
@@ -256,7 +264,9 @@ impl Mcp {
                 "description": "List switchboard chat rooms visible to the caller.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {},
+                    "properties": {
+                        "include_archived": { "type": "boolean", "description": "Include archived rooms (default false)" }
+                    },
                     "additionalProperties": false
                 }
             }));
@@ -271,6 +281,34 @@ impl Mcp {
                         "description": { "type": "string", "description": "Optional room description" }
                     },
                     "required": ["name"],
+                    "additionalProperties": false
+                }
+            }));
+            tools.push(json!({
+                "name": ROOM_UPDATE_TOOL,
+                "description": "Update a runtime-managed chat room's title, description, or archive state (requires manage_rooms and creator ownership).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Room name" },
+                        "title": { "type": "string", "description": "Updated room title" },
+                        "description": { "type": "string", "description": "Updated room description" },
+                        "archived": { "type": "boolean", "description": "Archive (true) or unarchive (false) the room" }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }));
+            tools.push(json!({
+                "name": ROOM_DELETE_TOOL,
+                "description": "Delete an archived runtime-managed chat room (requires manage_rooms, creator ownership, and exact confirm echo of room name).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Room name to delete" },
+                        "confirm": { "type": "string", "description": "Must exactly echo the room name" }
+                    },
+                    "required": ["name", "confirm"],
                     "additionalProperties": false
                 }
             }));
@@ -575,9 +613,18 @@ impl Mcp {
         if tool == ROOM_CREATE_TOOL {
             return self.call_room_create(who, id, args);
         }
+        if tool == ROOM_UPDATE_TOOL {
+            return self.call_room_update(who, id, args);
+        }
+        if tool == ROOM_DELETE_TOOL {
+            return self.call_room_delete(who, id, args);
+        }
         let Some(room) = args.get("room").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "`room` must be a string");
         };
+        if matches!(tool, ROOM_FETCH_TOOL | ROOM_POLL_TOOL) && self.chat.is_deleted(room) {
+            return Self::room_deleted_result(id, room);
+        }
         if !self.is_room_member(who, room) {
             return self.deny_room(who, id, room, tool);
         }
@@ -590,15 +637,41 @@ impl Mcp {
         }
     }
 
+    fn room_deleted_result(id: Value, room: &str) -> Value {
+        let payload = json!({
+            "error": format!("room `{room}` has been deleted"),
+            "code": "ROOM_DELETED",
+            "reset": true,
+            "deleted": true,
+        });
+        tool_result(
+            id,
+            payload["error"].as_str().unwrap().to_owned(),
+            Some(payload),
+            true,
+        )
+    }
+
     fn call_room_list(&self, who: &Caller, id: Value, args: &Map<String, Value>) -> Value {
-        if let Some(key) = args.keys().next() {
-            return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+        for key in args.keys() {
+            if key != "include_archived" {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
         }
+        let include_archived = match args.get("include_archived") {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => return rpc_error(id, -32602, "`include_archived` must be a boolean"),
+            },
+        };
         let allowlist = self
             .live_client_rooms(who)
             .map(|(rooms, _)| rooms)
             .unwrap_or_default();
-        let rooms = self.chat.list_rooms_for(&who.principal, &allowlist);
+        let rooms = self
+            .chat
+            .list_rooms_for(&who.principal, &allowlist, include_archived);
         let payload = json!({ "rooms": rooms });
         tool_result(id, payload.to_string(), Some(payload), false)
     }
@@ -695,6 +768,242 @@ impl Mcp {
         }
     }
 
+    fn call_room_update(&self, who: &Caller, id: Value, args: &Map<String, Value>) -> Value {
+        for key in args.keys() {
+            if !matches!(key.as_str(), "name" | "title" | "description" | "archived") {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
+        }
+        let manage_rooms = self
+            .live_client_rooms(who)
+            .is_some_and(|(_, can_manage)| can_manage);
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "`name` must be a string");
+        };
+        if !manage_rooms {
+            self.audit.event(
+                "room_update_denied",
+                json!({
+                    "principal": who.principal,
+                    "room": audit_room(name),
+                    "reason": "missing_manage_rooms_capability",
+                }),
+            );
+            let payload = json!({
+                "error": format!("caller `{}` lacks `manage_rooms` capability", who.principal),
+                "code": "FORBIDDEN",
+            });
+            return tool_result(
+                id,
+                payload["error"].as_str().unwrap().to_owned(),
+                Some(payload),
+                true,
+            );
+        }
+        let opt_str = |key: &str| -> Result<Option<String>, Value> {
+            match args.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_str().map(|s| Some(s.to_owned())).ok_or_else(|| {
+                    rpc_error(id.clone(), -32602, &format!("`{key}` must be a string"))
+                }),
+            }
+        };
+        let title = match opt_str("title") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let description = match opt_str("description") {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let archived = match args.get("archived") {
+            None => None,
+            Some(v) => match v.as_bool() {
+                Some(b) => Some(b),
+                None => return rpc_error(id, -32602, "`archived` must be a boolean"),
+            },
+        };
+        match self
+            .chat
+            .update_runtime_room(name, &who.principal, title, description, archived)
+        {
+            Ok(summary) => {
+                self.audit.event(
+                    "room_update",
+                    json!({
+                        "principal": who.principal,
+                        "room": audit_room(&summary.name),
+                        "archived": summary.archived,
+                    }),
+                );
+                let payload = json!({ "room": summary });
+                tool_result(id, payload.to_string(), Some(payload), false)
+            }
+            Err(chat::UpdateRoomError::NotFound) => {
+                let payload = json!({ "error": format!("room `{name}` not found"), "code": "ROOM_NOT_FOUND" });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::UpdateRoomError::ConfigManaged) => {
+                let payload = json!({
+                    "error": format!("room `{name}` is managed by config and is read-only"),
+                    "code": "ROOM_CONFIG_MANAGED",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::UpdateRoomError::Forbidden) => {
+                self.audit.event(
+                    "room_update_denied",
+                    json!({
+                        "principal": who.principal,
+                        "room": audit_room(name),
+                        "reason": "not_room_creator",
+                    }),
+                );
+                let payload = json!({
+                    "error": format!("caller `{}` is not the creator of room `{name}`", who.principal),
+                    "code": "FORBIDDEN",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::UpdateRoomError::Closed) => {
+                tool_result(id, "switchboard is shutting down".to_owned(), None, true)
+            }
+        }
+    }
+
+    fn call_room_delete(&self, who: &Caller, id: Value, args: &Map<String, Value>) -> Value {
+        for key in args.keys() {
+            if !matches!(key.as_str(), "name" | "confirm") {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
+        }
+        let manage_rooms = self
+            .live_client_rooms(who)
+            .is_some_and(|(_, can_manage)| can_manage);
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "`name` must be a string");
+        };
+        if !manage_rooms {
+            self.audit.event(
+                "room_delete_denied",
+                json!({
+                    "principal": who.principal,
+                    "room": audit_room(name),
+                    "reason": "missing_manage_rooms_capability",
+                }),
+            );
+            let payload = json!({
+                "error": format!("caller `{}` lacks `manage_rooms` capability", who.principal),
+                "code": "FORBIDDEN",
+            });
+            return tool_result(
+                id,
+                payload["error"].as_str().unwrap().to_owned(),
+                Some(payload),
+                true,
+            );
+        }
+        let Some(confirm) = args.get("confirm").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "`confirm` must be a string");
+        };
+        match self.chat.delete_runtime_room(name, confirm, &who.principal) {
+            Ok(()) => {
+                self.audit.event(
+                    "room_delete",
+                    json!({
+                        "principal": who.principal,
+                        "room": audit_room(name),
+                    }),
+                );
+                let payload = json!({ "deleted": true, "room": name });
+                tool_result(id, payload.to_string(), Some(payload), false)
+            }
+            Err(chat::DeleteRoomError::NotFound) => {
+                let payload = json!({ "error": format!("room `{name}` not found"), "code": "ROOM_NOT_FOUND" });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::DeleteRoomError::ConfigManaged) => {
+                let payload = json!({
+                    "error": format!("room `{name}` is managed by config and is read-only"),
+                    "code": "ROOM_CONFIG_MANAGED",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::DeleteRoomError::Forbidden) => {
+                self.audit.event(
+                    "room_delete_denied",
+                    json!({
+                        "principal": who.principal,
+                        "room": audit_room(name),
+                        "reason": "not_room_creator",
+                    }),
+                );
+                let payload = json!({
+                    "error": format!("caller `{}` is not the creator of room `{name}`", who.principal),
+                    "code": "FORBIDDEN",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::DeleteRoomError::ConfirmationMismatch) => {
+                let payload = json!({
+                    "error": format!("confirm must echo room name `{name}`"),
+                    "code": "CONFIRMATION_MISMATCH",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::DeleteRoomError::NotArchived) => {
+                let payload = json!({
+                    "error": format!("room `{name}` must be archived before deletion"),
+                    "code": "ROOM_NOT_ARCHIVED",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::DeleteRoomError::Closed) => {
+                tool_result(id, "switchboard is shutting down".to_owned(), None, true)
+            }
+        }
+    }
+
     async fn call_room_send(
         &self,
         who: &Caller,
@@ -748,6 +1057,18 @@ impl Mcp {
         };
         if let Err(problem) = chat::validate(&post) {
             return tool_result(id, problem, None, true);
+        }
+        if self.chat.is_archived(room) {
+            let payload = json!({
+                "error": format!("room `{room}` is archived and read-only"),
+                "code": "ROOM_ARCHIVED",
+            });
+            return tool_result(
+                id,
+                payload["error"].as_str().unwrap().to_owned(),
+                Some(payload),
+                true,
+            );
         }
         let message = match self.post_as_member(who, room, post) {
             Ok(message) => message,
@@ -817,8 +1138,13 @@ impl Mcp {
         };
         let ticket = match self.open_member_for(who, room) {
             MemberTicket::Open(ticket) => ticket,
-            MemberTicket::Denied => return self.deny_room(who, id, room, ROOM_FETCH_TOOL),
-            MemberTicket::Unavailable => {
+            MemberTicket::Denied | MemberTicket::Unavailable => {
+                if self.chat.is_deleted(room) {
+                    return Self::room_deleted_result(id, room);
+                }
+                if matches!(self.open_member_for(who, room), MemberTicket::Denied) {
+                    return self.deny_room(who, id, room, ROOM_FETCH_TOOL);
+                }
                 return tool_result(id, format!("room `{room}` is unavailable"), None, true);
             }
         };
@@ -844,7 +1170,12 @@ impl Mcp {
                 });
                 tool_result(id, payload.to_string(), Some(payload), false)
             }
-            Err(StepError::Denied) => self.deny_room(who, id, room, ROOM_FETCH_TOOL),
+            Err(StepError::Denied) => {
+                if self.chat.is_deleted(room) {
+                    return Self::room_deleted_result(id, room);
+                }
+                self.deny_room(who, id, room, ROOM_FETCH_TOOL)
+            }
             Err(StepError::Message(problem)) => tool_result(id, problem, None, true),
         }
     }
@@ -885,8 +1216,16 @@ impl Mcp {
 
             let ticket = match self.open_member_for(who, room) {
                 MemberTicket::Open(ticket) => ticket,
-                MemberTicket::Denied => return self.deny_room(who, id, room, ROOM_POLL_TOOL),
+                MemberTicket::Denied => {
+                    if self.chat.is_deleted(room) {
+                        return Self::room_deleted_result(id, room);
+                    }
+                    return self.deny_room(who, id, room, ROOM_POLL_TOOL);
+                }
                 MemberTicket::Unavailable => {
+                    if self.chat.is_deleted(room) {
+                        return Self::room_deleted_result(id, room);
+                    }
                     return tool_result(id, format!("room `{room}` is unavailable"), None, true);
                 }
             };
@@ -908,7 +1247,12 @@ impl Mcp {
                 .await
             {
                 Ok(result) => result,
-                Err(StepError::Denied) => return self.deny_room(who, id, room, ROOM_POLL_TOOL),
+                Err(StepError::Denied) => {
+                    if self.chat.is_deleted(room) {
+                        return Self::room_deleted_result(id, room);
+                    }
+                    return self.deny_room(who, id, room, ROOM_POLL_TOOL);
+                }
                 Err(StepError::Message(problem)) => return tool_result(id, problem, None, true),
             };
 

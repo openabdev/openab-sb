@@ -75,10 +75,18 @@ enum RoomCommand {
     List(RoomListArgs),
     /// Create a runtime chat room (requires manage_rooms capability)
     Create(RoomCreateArgs),
+    /// Update a runtime chat room (title, description, archive/unarchive)
+    Update(RoomUpdateArgs),
+    /// Delete an archived runtime chat room (requires --confirm <name>)
+    Delete(RoomDeleteArgs),
 }
 
 #[derive(Args)]
 struct RoomListArgs {
+    /// Include archived rooms (default false)
+    #[arg(long)]
+    include_archived: bool,
+
     /// Output JSON instead of human-readable lines
     #[arg(long)]
     json: bool,
@@ -96,6 +104,46 @@ struct RoomCreateArgs {
     /// Optional room description
     #[arg(long)]
     description: Option<String>,
+
+    /// Output JSON instead of human-readable summary
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RoomUpdateArgs {
+    /// Room name
+    name: String,
+
+    /// Updated room title
+    #[arg(long)]
+    title: Option<String>,
+
+    /// Updated room description
+    #[arg(long)]
+    description: Option<String>,
+
+    /// Archive the room (makes it read-only and hides from default room list)
+    #[arg(long, conflicts_with = "unarchive")]
+    archive: bool,
+
+    /// Unarchive a previously archived room
+    #[arg(long, conflicts_with = "archive")]
+    unarchive: bool,
+
+    /// Output JSON instead of human-readable summary
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RoomDeleteArgs {
+    /// Room name
+    name: String,
+
+    /// Exact room name confirmation echo
+    #[arg(long)]
+    confirm: String,
 
     /// Output JSON instead of human-readable summary
     #[arg(long)]
@@ -241,12 +289,18 @@ struct FetchResponse {
 struct RoomSummary {
     name: String,
     config_managed: bool,
+    #[serde(default)]
+    created_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     description: Option<String>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    message_count: usize,
     epoch: u64,
     latest: u64,
 }
@@ -263,6 +317,22 @@ struct CreateRoomRequest<'a> {
     title: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct UpdateRoomRequest<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archived: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct DeleteRoomResponse {
+    deleted: bool,
+    room: String,
 }
 
 #[derive(Deserialize)]
@@ -465,6 +535,10 @@ fn fetch_once(
         .with_context(|| format!("GET {url} failed"))?;
 
     let status = resp.status();
+    if status == reqwest::StatusCode::GONE {
+        let text = resp.text().unwrap_or_default();
+        bail!("ROOM_DELETED: {text}");
+    }
     if !status.is_success() {
         let text = resp.text().unwrap_or_default();
         bail!("GET {url} returned {status}: {text}");
@@ -718,7 +792,11 @@ fn cmd_room_list(
     args: &RoomListArgs,
 ) -> Result<()> {
     let client = build_client(15, ca_cert)?;
-    let url = format!("{}/rooms", base.trim_end_matches('/'));
+    let url = if args.include_archived {
+        format!("{}/rooms?include_archived=true", base.trim_end_matches('/'))
+    } else {
+        format!("{}/rooms", base.trim_end_matches('/'))
+    };
     let resp = client
         .get(&url)
         .bearer_auth(token)
@@ -773,6 +851,85 @@ fn cmd_room_create(
     Ok(())
 }
 
+fn cmd_room_update(
+    base: &str,
+    token: &str,
+    ca_cert: Option<&Path>,
+    args: &RoomUpdateArgs,
+) -> Result<()> {
+    let client = build_client(15, ca_cert)?;
+    let url = format!("{}/rooms/{}", base.trim_end_matches('/'), args.name);
+    let archived = if args.archive {
+        Some(true)
+    } else if args.unarchive {
+        Some(false)
+    } else {
+        None
+    };
+    let payload = UpdateRoomRequest {
+        title: args.title.as_deref(),
+        description: args.description.as_deref(),
+        archived,
+    };
+    let resp = client
+        .patch(&url)
+        .bearer_auth(token)
+        .json(&payload)
+        .send()
+        .with_context(|| format!("PATCH {url} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("PATCH {url} returned {status}: {text}");
+    }
+    let parsed: RoomCreateResponse = resp
+        .json()
+        .context("invalid JSON response from PATCH /rooms")?;
+    if args.json {
+        println!("{}", serde_json::to_string(&parsed.room)?);
+    } else {
+        println!("{}", format_room(&parsed.room));
+    }
+    Ok(())
+}
+
+fn cmd_room_delete(
+    base: &str,
+    token: &str,
+    ca_cert: Option<&Path>,
+    args: &RoomDeleteArgs,
+) -> Result<()> {
+    let client = build_client(15, ca_cert)?;
+    let url = format!(
+        "{}/rooms/{}?confirm={}",
+        base.trim_end_matches('/'),
+        args.name,
+        encode_query_value(&args.confirm)
+    );
+    let resp = client
+        .delete(&url)
+        .bearer_auth(token)
+        .send()
+        .with_context(|| format!("DELETE {url} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("DELETE {url} returned {status}: {text}");
+    }
+    let parsed: DeleteRoomResponse = resp
+        .json()
+        .context("invalid JSON response from DELETE /rooms")?;
+    if args.json {
+        println!(
+            "{}",
+            serde_json::json!({ "deleted": parsed.deleted, "room": parsed.room })
+        );
+    } else {
+        println!("deleted {}", parsed.room);
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let base = base_url(&cli)?;
@@ -782,6 +939,8 @@ fn main() -> Result<()> {
         return match &room_args.command {
             RoomCommand::List(args) => cmd_room_list(base, &token, ca_cert, args),
             RoomCommand::Create(args) => cmd_room_create(base, &token, ca_cert, args),
+            RoomCommand::Update(args) => cmd_room_update(base, &token, ca_cert, args),
+            RoomCommand::Delete(args) => cmd_room_delete(base, &token, ca_cert, args),
         };
     }
     let room = room_name(&cli)?;
@@ -1169,9 +1328,66 @@ weIcCh7HAg==
         let args = RoomArgs {
             token_file: Some(tok_path.clone()),
             token: None,
-            command: RoomCommand::List(RoomListArgs { json: false }),
+            command: RoomCommand::List(RoomListArgs {
+                include_archived: false,
+                json: false,
+            }),
         };
         assert_eq!(load_client_token(&args).unwrap(), "secret-tok-abc");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_room_update_and_delete() {
+        let upd = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://sb.example.test",
+            "room",
+            "update",
+            "feature-53",
+            "--token",
+            "tok-1",
+            "--title",
+            "New Title",
+            "--archive",
+        ])
+        .unwrap();
+        match upd.command {
+            Command::Room(r) => match r.command {
+                RoomCommand::Update(a) => {
+                    assert_eq!(a.name, "feature-53");
+                    assert_eq!(a.title.as_deref(), Some("New Title"));
+                    assert!(a.archive);
+                    assert!(!a.unarchive);
+                }
+                _ => panic!("expected Update"),
+            },
+            _ => panic!("expected Room"),
+        }
+
+        let del = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://sb.example.test",
+            "room",
+            "delete",
+            "feature-53",
+            "--token",
+            "tok-1",
+            "--confirm",
+            "feature-53",
+        ])
+        .unwrap();
+        match del.command {
+            Command::Room(r) => match r.command {
+                RoomCommand::Delete(a) => {
+                    assert_eq!(a.name, "feature-53");
+                    assert_eq!(a.confirm, "feature-53");
+                }
+                _ => panic!("expected Delete"),
+            },
+            _ => panic!("expected Room"),
+        }
     }
 }

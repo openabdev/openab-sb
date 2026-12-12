@@ -1566,3 +1566,245 @@ manage_rooms = true
         .iter()
         .any(|e| e["event"] == "room_create_denied" && e["principal"] == "bob"));
 }
+
+#[tokio::test]
+async fn room_lifecycle_phase2_update_archive_delete_and_watcher_reset() {
+    let dir = TempDir::new("room-lifecycle-p2");
+    let audit_path = dir.path.join("audit.jsonl");
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+
+    let cfg_str = format!(
+        r#"
+audit_path = "{audit}"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{ops_sec}"
+
+[[client]]
+name = "alice"
+token_sha256 = "{alice_tok}"
+rooms = ["ops"]
+manage_rooms = true
+
+[[client]]
+name = "bob"
+token_sha256 = "{bob_tok}"
+rooms = ["ops"]
+
+[[client]]
+name = "creator2"
+token_sha256 = "{c2_tok}"
+manage_rooms = true
+"#,
+        audit = audit_path.display(),
+        ops_sec = verifier(OPS_ROOM_SECRET),
+        alice_tok = verifier(ALICE_TOKEN),
+        bob_tok = verifier(BOB_TOKEN),
+        c2_tok = verifier(NO_ROOMS_TOKEN),
+    );
+    let sb = start_sb_with_audit(&cfg_str, audit).await;
+
+    // 1. tools/list exposes room_update and room_delete only when manage_rooms=true.
+    let alice_tools = sb.tool_names("/mcp", ALICE_TOKEN).await;
+    assert!(alice_tools.contains(&"room_update".to_string()));
+    assert!(alice_tools.contains(&"room_delete".to_string()));
+    let bob_tools = sb.tool_names("/mcp", BOB_TOKEN).await;
+    assert!(!bob_tools.contains(&"room_update".to_string()));
+    assert!(!bob_tools.contains(&"room_delete".to_string()));
+
+    // 2. Alice creates runtime room; verify metadata includes created_at, archived=false, message_count=0.
+    let created = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_create",
+            json!({ "name": "p2-room", "title": "V1" }),
+        )
+        .await;
+    assert_ne!(created["result"]["isError"], true, "{created}");
+    let created_json: Value =
+        serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(!created_json["room"]["created_at"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+    assert_eq!(created_json["room"]["archived"], false);
+    assert_eq!(created_json["room"]["message_count"], 0);
+
+    // 3. Bob (no manage_rooms) and creator2 (manage_rooms=true, non-creator) are refused on update & delete.
+    let bob_upd = sb
+        .call_tool(
+            BOB_TOKEN,
+            "room_update",
+            json!({ "name": "p2-room", "title": "Nope" }),
+        )
+        .await;
+    assert_eq!(bob_upd["result"]["isError"], true);
+    let c2_upd = sb
+        .http
+        .patch(format!("http://{}/rooms/p2-room", sb.addr))
+        .bearer_auth(NO_ROOMS_TOKEN)
+        .json(&json!({ "title": "Nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2_upd.status(), StatusCode::FORBIDDEN);
+
+    let c2_del = sb
+        .http
+        .delete(format!("http://{}/rooms/p2-room?confirm=p2-room", sb.addr))
+        .bearer_auth(NO_ROOMS_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2_del.status(), StatusCode::FORBIDDEN);
+
+    // 4. Config-managed room update/delete returns 409 ROOM_CONFIG_MANAGED.
+    let cfg_upd = sb
+        .http
+        .patch(format!("http://{}/rooms/ops", sb.addr))
+        .bearer_auth(ALICE_TOKEN)
+        .json(&json!({ "title": "No" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cfg_upd.status(), StatusCode::CONFLICT);
+    let cfg_upd_json: Value = cfg_upd.json().await.unwrap();
+    assert_eq!(cfg_upd_json["code"], "ROOM_CONFIG_MANAGED");
+
+    // 5. Alice posts 1 message, edits title, archives -> read-only & hidden from default room_list.
+    let sent = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_send",
+            json!({ "room": "p2-room", "body": "msg-1" }),
+        )
+        .await;
+    assert_ne!(sent["result"]["isError"], true);
+
+    let archived = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_update",
+            json!({ "name": "p2-room", "title": "Archived Room", "archived": true }),
+        )
+        .await;
+    assert_ne!(archived["result"]["isError"], true, "{archived}");
+    let arch_json: Value =
+        serde_json::from_str(archived["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(arch_json["room"]["archived"], true);
+    assert_eq!(arch_json["room"]["message_count"], 1);
+
+    let send_archived = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_send",
+            json!({ "room": "p2-room", "body": "blocked" }),
+        )
+        .await;
+    assert_eq!(send_archived["result"]["isError"], true);
+    assert_eq!(
+        send_archived["result"]["structuredContent"]["code"],
+        "ROOM_ARCHIVED"
+    );
+
+    let list_default = sb.call_tool(ALICE_TOKEN, "room_list", json!({})).await;
+    let list_def_json: Value = serde_json::from_str(
+        list_default["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(!list_def_json["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "p2-room"));
+
+    let list_all = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_list",
+            json!({ "include_archived": true }),
+        )
+        .await;
+    let list_all_json: Value =
+        serde_json::from_str(list_all["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(list_all_json["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "p2-room"));
+
+    // 6. Unarchive restores write access, then delete requires archived + confirm.
+    let unarch = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_update",
+            json!({ "name": "p2-room", "archived": false }),
+        )
+        .await;
+    assert_ne!(unarch["result"]["isError"], true);
+    let del_active = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_delete",
+            json!({ "name": "p2-room", "confirm": "p2-room" }),
+        )
+        .await;
+    assert_eq!(del_active["result"]["isError"], true);
+    assert_eq!(
+        del_active["result"]["structuredContent"]["code"],
+        "ROOM_NOT_ARCHIVED"
+    );
+
+    // Re-archive, start a waiting room_poll, and delete -> watcher gets terminal ROOM_DELETED.
+    let _ = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_update",
+            json!({ "name": "p2-room", "archived": true }),
+        )
+        .await;
+    let poll_fut = sb.call_tool(
+        ALICE_TOKEN,
+        "room_poll",
+        json!({ "room": "p2-room", "wait_secs": 5 }),
+    );
+    let del_fut = async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        sb.call_tool(
+            ALICE_TOKEN,
+            "room_delete",
+            json!({ "name": "p2-room", "confirm": "p2-room" }),
+        )
+        .await
+    };
+    let (poll_resp, del_resp) = tokio::join!(poll_fut, del_fut);
+    assert_ne!(del_resp["result"]["isError"], true, "{del_resp}");
+    assert_eq!(poll_resp["result"]["isError"], true, "{poll_resp}");
+    assert_eq!(
+        poll_resp["result"]["structuredContent"]["code"],
+        "ROOM_DELETED"
+    );
+    assert_eq!(poll_resp["result"]["structuredContent"]["reset"], true);
+
+    // 7. Audit log records room_update, room_update_denied, room_delete, room_delete_denied.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| e["event"] == "room_update"
+        && e["room"] == "p2-room"
+        && e["principal"] == "alice"));
+    assert!(events.iter().any(|e| e["event"] == "room_update_denied"
+        && e["room"] == "p2-room"
+        && e["principal"] == "bob"));
+    assert!(events.iter().any(|e| e["event"] == "room_delete"
+        && e["room"] == "p2-room"
+        && e["principal"] == "alice"));
+    assert!(events.iter().any(|e| e["event"] == "room_delete_denied"
+        && e["room"] == "p2-room"
+        && e["principal"] == "creator2"));
+}
