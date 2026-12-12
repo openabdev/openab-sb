@@ -28,6 +28,8 @@ pub const STATUS_TOOL: &str = "vm_status";
 pub const ROOM_SEND_TOOL: &str = "room_send";
 pub const ROOM_FETCH_TOOL: &str = "room_fetch";
 pub const ROOM_POLL_TOOL: &str = "room_poll";
+pub const ROOM_LIST_TOOL: &str = "room_list";
+pub const ROOM_CREATE_TOOL: &str = "room_create";
 /// Server-side wait cap for `room_poll`, short enough to stay under typical
 /// MCP client tool-call timeouts.
 pub const MAX_ROOM_POLL_WAIT_SECS: u64 = 25;
@@ -36,7 +38,10 @@ pub const DEFAULT_ROOM_POLL_WAIT_SECS: u64 = 25;
 pub const MAX_TOOL_NAME_CHARS: usize = 128;
 
 pub fn is_room_tool(name: &str) -> bool {
-    matches!(name, ROOM_SEND_TOOL | ROOM_FETCH_TOOL | ROOM_POLL_TOOL)
+    matches!(
+        name,
+        ROOM_SEND_TOOL | ROOM_FETCH_TOOL | ROOM_POLL_TOOL | ROOM_LIST_TOOL | ROOM_CREATE_TOOL
+    )
 }
 
 #[derive(Clone)]
@@ -160,13 +165,17 @@ impl Mcp {
         })
     }
 
-    fn room_tools(rooms: &BTreeSet<String>) -> Vec<Value> {
-        if rooms.is_empty() {
+    fn room_tools(rooms: &BTreeSet<String>, manage_rooms: bool) -> Vec<Value> {
+        if rooms.is_empty() && !manage_rooms {
             return Vec::new();
         }
         let room_list: Vec<&str> = rooms.iter().map(String::as_str).collect();
-        let allowed = room_list.join(", ");
-        vec![
+        let allowed = if room_list.is_empty() {
+            "(runtime-created rooms)".to_owned()
+        } else {
+            room_list.join(", ")
+        };
+        let mut tools = vec![
             json!({
                 "name": ROOM_SEND_TOOL,
                 "description": format!(
@@ -240,7 +249,33 @@ impl Mcp {
                     "additionalProperties": false
                 }
             }),
-        ]
+        ];
+        if manage_rooms {
+            tools.push(json!({
+                "name": ROOM_LIST_TOOL,
+                "description": "List switchboard chat rooms visible to the caller.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }
+            }));
+            tools.push(json!({
+                "name": ROOM_CREATE_TOOL,
+                "description": "Create a new runtime-managed chat room (requires manage_rooms capability).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string", "description": "Lowercase room slug ([a-z0-9-]{1,64})" },
+                        "title": { "type": "string", "description": "Optional room title" },
+                        "description": { "type": "string", "description": "Optional room description" }
+                    },
+                    "required": ["name"],
+                    "additionalProperties": false
+                }
+            }));
+        }
+        tools
     }
 
     async fn tools_list(&self, who: &Caller, id: Value, request: Value) -> Value {
@@ -249,7 +284,7 @@ impl Mcp {
             if let Some(computer) = computer {
                 list.push(Self::status_tool(computer));
             }
-            list.extend(Self::room_tools(&who.rooms));
+            list.extend(Self::room_tools(&who.rooms, who.manage_rooms));
             list
         };
         let (Some(computer), Some(tools_allow)) = (&who.computer, &who.tools) else {
@@ -448,19 +483,33 @@ impl Mcp {
         }
     }
 
-    fn is_room_member(&self, who: &Caller, room: &str) -> bool {
+    fn live_client_rooms(&self, who: &Caller) -> Option<(BTreeSet<String>, bool)> {
         if let Some(token) = &who.client_token {
             let auth = self.auth.read();
-            return auth.clients.iter().any(|client| {
-                client.principal.name == who.principal
-                    && client.token.matches(token)
-                    && client.principal.rooms.contains(room)
-            });
+            return auth
+                .clients
+                .iter()
+                .find(|client| {
+                    client.principal.name == who.principal && client.token.matches(token)
+                })
+                .map(|client| {
+                    (
+                        client.principal.rooms.clone(),
+                        client.principal.manage_rooms,
+                    )
+                });
         }
         self.pty_rooms
             .read()
             .get(&who.principal)
-            .is_some_and(|rooms| rooms.contains(room))
+            .map(|rooms| (rooms.clone(), false))
+    }
+
+    fn is_room_member(&self, who: &Caller, room: &str) -> bool {
+        let Some((rooms, _)) = self.live_client_rooms(who) else {
+            return false;
+        };
+        rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
     }
 
     fn open_member_for(&self, who: &Caller, room: &str) -> MemberTicket {
@@ -479,30 +528,7 @@ impl Mcp {
         room: &str,
         post: chat::Post,
     ) -> Result<chat::Message, MemberTicket> {
-        if let Some(token) = &who.client_token {
-            let auth = self.auth.read();
-            let allowed = auth.clients.iter().any(|client| {
-                client.principal.name == who.principal
-                    && client.token.matches(token)
-                    && client.principal.rooms.contains(room)
-            });
-            if !allowed {
-                return Err(MemberTicket::Denied);
-            }
-            let ticket = self
-                .chat
-                .open_member(room)
-                .ok_or(MemberTicket::Unavailable)?;
-            return self
-                .chat
-                .post(&ticket, post)
-                .ok_or(MemberTicket::Unavailable);
-        }
-        let pty_rooms = self.pty_rooms.read();
-        let allowed = pty_rooms
-            .get(&who.principal)
-            .is_some_and(|rooms| rooms.contains(room));
-        if !allowed {
+        if !self.is_room_member(who, room) {
             return Err(MemberTicket::Denied);
         }
         let ticket = self
@@ -543,6 +569,12 @@ impl Mcp {
     ) -> Value {
         let empty = Map::new();
         let args = arguments.and_then(Value::as_object).unwrap_or(&empty);
+        if tool == ROOM_LIST_TOOL {
+            return self.call_room_list(who, id, args);
+        }
+        if tool == ROOM_CREATE_TOOL {
+            return self.call_room_create(who, id, args);
+        }
         let Some(room) = args.get("room").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "`room` must be a string");
         };
@@ -555,6 +587,111 @@ impl Mcp {
             ROOM_FETCH_TOOL => self.call_room_fetch(who, id, room, args).await,
             ROOM_POLL_TOOL => self.call_room_poll(who, id, room, args).await,
             _ => rpc_error(id, -32601, "unknown room tool"),
+        }
+    }
+
+    fn call_room_list(&self, who: &Caller, id: Value, args: &Map<String, Value>) -> Value {
+        if let Some(key) = args.keys().next() {
+            return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+        }
+        let allowlist = self
+            .live_client_rooms(who)
+            .map(|(rooms, _)| rooms)
+            .unwrap_or_default();
+        let rooms = self.chat.list_rooms_for(&who.principal, &allowlist);
+        let payload = json!({ "rooms": rooms });
+        tool_result(id, payload.to_string(), Some(payload), false)
+    }
+
+    fn call_room_create(&self, who: &Caller, id: Value, args: &Map<String, Value>) -> Value {
+        for key in args.keys() {
+            if !matches!(key.as_str(), "name" | "title" | "description") {
+                return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
+            }
+        }
+        let manage_rooms = self
+            .live_client_rooms(who)
+            .is_some_and(|(_, can_manage)| can_manage);
+        if !manage_rooms {
+            self.audit.event(
+                "room_create_denied",
+                json!({
+                    "principal": who.principal,
+                    "reason": "missing_manage_rooms_capability",
+                }),
+            );
+            let payload = json!({
+                "error": format!("caller `{}` lacks `manage_rooms` capability", who.principal),
+                "code": "FORBIDDEN",
+            });
+            return tool_result(
+                id,
+                payload["error"].as_str().unwrap().to_owned(),
+                Some(payload),
+                true,
+            );
+        }
+        let Some(name) = args.get("name").and_then(Value::as_str) else {
+            return rpc_error(id, -32602, "`name` must be a string");
+        };
+        let title = match args.get("title") {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some(s) => Some(s.to_owned()),
+                None => return rpc_error(id, -32602, "`title` must be a string"),
+            },
+        };
+        let description = match args.get("description") {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some(s) => Some(s.to_owned()),
+                None => return rpc_error(id, -32602, "`description` must be a string"),
+            },
+        };
+        match self
+            .chat
+            .create_runtime_room(name, &who.principal, title, description)
+        {
+            Ok(summary) => {
+                self.audit.event(
+                    "room_create",
+                    json!({
+                        "principal": who.principal,
+                        "room": audit_room(&summary.name),
+                        "config_managed": summary.config_managed,
+                    }),
+                );
+                let payload = json!({ "room": summary });
+                tool_result(id, payload.to_string(), Some(payload), false)
+            }
+            Err(chat::CreateRoomError::InvalidName(msg)) => rpc_error(id, -32602, msg),
+            Err(chat::CreateRoomError::ConfigManaged) => {
+                let payload = json!({
+                    "error": format!("room `{name}` is managed by config and is read-only"),
+                    "code": "ROOM_CONFIG_MANAGED",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::CreateRoomError::AlreadyExists) => {
+                let payload = json!({
+                    "error": format!("room `{name}` already exists"),
+                    "code": "ROOM_ALREADY_EXISTS",
+                });
+                tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                )
+            }
+            Err(chat::CreateRoomError::Closed) => {
+                tool_result(id, "switchboard is shutting down".to_owned(), None, true)
+            }
         }
     }
 

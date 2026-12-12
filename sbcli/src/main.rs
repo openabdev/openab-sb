@@ -51,6 +51,55 @@ enum Command {
     Fetch(FetchArgs),
     /// Continuously long-poll a chat room and persist inbox + watermark
     Poll(PollArgs),
+    /// List or create chat rooms using a client bearer token
+    Room(RoomArgs),
+}
+
+#[derive(Args)]
+struct RoomArgs {
+    /// Path to client bearer token file (defaults to ~/.config/openab-sb/client.token)
+    #[arg(long, env = "SB_TOKEN_FILE", global = true)]
+    token_file: Option<PathBuf>,
+
+    /// Client bearer token (overrides --token-file; prefer --token-file to avoid exposing tokens in process args)
+    #[arg(long, env = "SB_TOKEN", global = true)]
+    token: Option<String>,
+
+    #[command(subcommand)]
+    command: RoomCommand,
+}
+
+#[derive(Subcommand)]
+enum RoomCommand {
+    /// List chat rooms visible to this client
+    List(RoomListArgs),
+    /// Create a runtime chat room (requires manage_rooms capability)
+    Create(RoomCreateArgs),
+}
+
+#[derive(Args)]
+struct RoomListArgs {
+    /// Output JSON instead of human-readable lines
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+struct RoomCreateArgs {
+    /// Room name ([a-z0-9-], 1-64 chars)
+    name: String,
+
+    /// Optional human-readable room title
+    #[arg(long)]
+    title: Option<String>,
+
+    /// Optional room description
+    #[arg(long)]
+    description: Option<String>,
+
+    /// Output JSON instead of human-readable summary
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args)]
@@ -188,6 +237,39 @@ struct FetchResponse {
     cursor: Option<u64>,
 }
 
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct RoomSummary {
+    name: String,
+    config_managed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    epoch: u64,
+    latest: u64,
+}
+
+#[derive(Deserialize)]
+struct RoomListResponse {
+    rooms: Vec<RoomSummary>,
+}
+
+#[derive(Serialize)]
+struct CreateRoomRequest<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct RoomCreateResponse {
+    room: RoomSummary,
+}
+
 fn validate_identifier<'a>(kind: &str, value: &'a str) -> Result<&'a str> {
     if value.is_empty()
         || value.starts_with('.')
@@ -242,6 +324,27 @@ fn load_secret(cli: &Cli, room: &str) -> Result<String> {
     let trimmed = raw.trim().to_string();
     if trimmed.is_empty() {
         bail!("secret file {} is empty", path.display());
+    }
+    Ok(trimmed)
+}
+
+fn load_client_token(args: &RoomArgs) -> Result<String> {
+    if let Some(t) = &args.token {
+        let trimmed = t.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("SB_TOKEN / --token is empty");
+        }
+        return Ok(trimmed);
+    }
+    let path = match &args.token_file {
+        Some(p) => p.clone(),
+        None => config_dir()?.join("client.token"),
+    };
+    let raw = fs::read_to_string(&path)
+        .with_context(|| format!("failed to read client token file {}", path.display()))?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        bail!("client token file {} is empty", path.display());
     }
     Ok(trimmed)
 }
@@ -588,16 +691,106 @@ fn cmd_poll(
     Ok(())
 }
 
+fn format_room(r: &RoomSummary) -> String {
+    let origin = if r.config_managed {
+        "config".to_string()
+    } else if let Some(by) = &r.created_by {
+        format!("runtime:{by}")
+    } else {
+        "runtime".to_string()
+    };
+    match &r.title {
+        Some(t) => format!(
+            "{} [{}] (epoch={}, latest={}) - {}",
+            r.name, origin, r.epoch, r.latest, t
+        ),
+        None => format!(
+            "{} [{}] (epoch={}, latest={})",
+            r.name, origin, r.epoch, r.latest
+        ),
+    }
+}
+
+fn cmd_room_list(
+    base: &str,
+    token: &str,
+    ca_cert: Option<&Path>,
+    args: &RoomListArgs,
+) -> Result<()> {
+    let client = build_client(15, ca_cert)?;
+    let url = format!("{}/rooms", base.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .bearer_auth(token)
+        .send()
+        .with_context(|| format!("GET {url} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("GET {url} returned {status}: {text}");
+    }
+    let parsed: RoomListResponse = resp.json().context("invalid JSON response from /rooms")?;
+    if args.json {
+        println!("{}", serde_json::to_string(&parsed.rooms)?);
+    } else {
+        for r in &parsed.rooms {
+            println!("{}", format_room(r));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_room_create(
+    base: &str,
+    token: &str,
+    ca_cert: Option<&Path>,
+    args: &RoomCreateArgs,
+) -> Result<()> {
+    let client = build_client(15, ca_cert)?;
+    let url = format!("{}/rooms", base.trim_end_matches('/'));
+    let payload = CreateRoomRequest {
+        name: &args.name,
+        title: args.title.as_deref(),
+        description: args.description.as_deref(),
+    };
+    let resp = client
+        .post(&url)
+        .bearer_auth(token)
+        .json(&payload)
+        .send()
+        .with_context(|| format!("POST {url} failed"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().unwrap_or_default();
+        bail!("POST {url} returned {status}: {text}");
+    }
+    let parsed: RoomCreateResponse = resp.json().context("invalid JSON response from /rooms")?;
+    if args.json {
+        println!("{}", serde_json::to_string(&parsed.room)?);
+    } else {
+        println!("{}", format_room(&parsed.room));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let base = base_url(&cli)?;
+    let ca_cert = cli.ca_cert.as_deref();
+    if let Command::Room(room_args) = &cli.command {
+        let token = load_client_token(room_args)?;
+        return match &room_args.command {
+            RoomCommand::List(args) => cmd_room_list(base, &token, ca_cert, args),
+            RoomCommand::Create(args) => cmd_room_create(base, &token, ca_cert, args),
+        };
+    }
     let room = room_name(&cli)?;
     let secret = load_secret(&cli, room)?;
-    let ca_cert = cli.ca_cert.as_deref();
     match &cli.command {
         Command::Send(args) => cmd_send(base, room, &secret, ca_cert, args),
         Command::Fetch(args) => cmd_fetch(base, room, &secret, ca_cert, args),
         Command::Poll(args) => cmd_poll(base, room, &secret, ca_cert, args),
+        Command::Room(_) => unreachable!(),
     }
 }
 
@@ -906,6 +1099,79 @@ weIcCh7HAg==
         let persisted = read_watermark(&wm_path).unwrap();
         assert_eq!(persisted.id, 12);
         assert_eq!(persisted.epoch, Some(10));
+    }
+
+    #[test]
+    fn cli_parses_room_list_and_create() {
+        let cli = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://sb.example.test",
+            "room",
+            "list",
+            "--token",
+            "tok-1",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Room(room) => {
+                assert_eq!(room.token.as_deref(), Some("tok-1"));
+                match room.command {
+                    RoomCommand::List(args) => assert!(args.json),
+                    _ => panic!("expected RoomCommand::List"),
+                }
+            }
+            _ => panic!("expected Command::Room"),
+        }
+
+        let cli2 = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://sb.example.test",
+            "room",
+            "create",
+            "feature-53",
+            "--token-file",
+            "/tmp/client.token",
+            "--title",
+            "Feature 53",
+            "--description",
+            "Room lifecycle",
+            "--json",
+        ])
+        .unwrap();
+        match cli2.command {
+            Command::Room(room) => {
+                assert_eq!(
+                    room.token_file.as_deref(),
+                    Some(Path::new("/tmp/client.token"))
+                );
+                match room.command {
+                    RoomCommand::Create(args) => {
+                        assert_eq!(args.name, "feature-53");
+                        assert_eq!(args.title.as_deref(), Some("Feature 53"));
+                        assert_eq!(args.description.as_deref(), Some("Room lifecycle"));
+                        assert!(args.json);
+                    }
+                    _ => panic!("expected RoomCommand::Create"),
+                }
+            }
+            _ => panic!("expected Command::Room"),
+        }
+    }
+
+    #[test]
+    fn load_client_token_reads_file_and_trims() {
+        let dir = temp_dir("client-token");
+        let tok_path = dir.join("client.token");
+        fs::write(&tok_path, "  secret-tok-abc \n").unwrap();
+        let args = RoomArgs {
+            token_file: Some(tok_path.clone()),
+            token: None,
+            command: RoomCommand::List(RoomListArgs { json: false }),
+        };
+        assert_eq!(load_client_token(&args).unwrap(), "secret-tok-abc");
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -146,6 +146,7 @@ impl App {
                     .get(chat_fetch),
             )
             .route("/room/{room}/attach", get(chat_attach))
+            .route("/rooms", get(rooms_list).post(rooms_create))
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(readyz))
             .route("/readyz/{computer}", get(readyz_for))
@@ -607,6 +608,100 @@ async fn chat_send(
     };
     app.audit_chat_send(&message, ticket.room(), "http");
     Json(json!({ "id": message.id })).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateRoomRequest {
+    name: String,
+    title: Option<String>,
+    description: Option<String>,
+}
+
+fn authenticate_client(app: &App, headers: &HeaderMap) -> Option<Client> {
+    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let token = bearer(Some(raw))?;
+    app.auth.read().client_for(token).cloned()
+}
+
+async fn rooms_list(State(app): State<App>, headers: HeaderMap) -> Response {
+    let Some(client) = authenticate_client(&app, &headers) else {
+        return unauthorized();
+    };
+    let rooms = app
+        .chat
+        .list_rooms_for(&client.principal.name, &client.principal.rooms);
+    Json(serde_json::json!({ "rooms": rooms })).into_response()
+}
+
+async fn rooms_create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRoomRequest>,
+) -> Response {
+    let Some(client) = authenticate_client(&app, &headers) else {
+        return unauthorized();
+    };
+    if !client.principal.manage_rooms {
+        app.audit.event(
+            "room_create_denied",
+            serde_json::json!({
+                "principal": client.principal.name,
+                "reason": "missing_manage_rooms_capability",
+            }),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!("caller `{}` lacks `manage_rooms` capability", client.principal.name),
+                "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    }
+    match app.chat.create_runtime_room(
+        &req.name,
+        &client.principal.name,
+        req.title,
+        req.description,
+    ) {
+        Ok(summary) => {
+            app.audit.event(
+                "room_create",
+                serde_json::json!({
+                    "principal": client.principal.name,
+                    "room": audit_room(&summary.name),
+                    "config_managed": summary.config_managed,
+                }),
+            );
+            (StatusCode::CREATED, Json(serde_json::json!({ "room": summary }))).into_response()
+        }
+        Err(chat::CreateRoomError::InvalidName(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg, "code": "INVALID_NAME" })),
+        )
+            .into_response(),
+        Err(chat::CreateRoomError::ConfigManaged) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("room `{}` is managed by config and is read-only", req.name),
+                "code": "ROOM_CONFIG_MANAGED",
+            })),
+        )
+            .into_response(),
+        Err(chat::CreateRoomError::AlreadyExists) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("room `{}` already exists", req.name),
+                "code": "ROOM_ALREADY_EXISTS",
+            })),
+        )
+            .into_response(),
+        Err(chat::CreateRoomError::Closed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "switchboard is shutting down", "code": "SHUTTING_DOWN" })),
+        )
+            .into_response(),
+    }
 }
 
 async fn room_info(

@@ -1387,3 +1387,182 @@ async fn room_fetch_and_poll_support_from_allowlist_and_advance_cursor() {
     assert_eq!(http_filtered["messages"].as_array().unwrap().len(), 0);
     assert_eq!(http_filtered["cursor"].as_u64(), Some(latest_after_a1));
 }
+
+#[tokio::test]
+async fn room_lifecycle_phase1_mcp_http_and_audit() {
+    let dir = TempDir::new("room-lifecycle-p1");
+    let audit_path = dir.path.join("audit.jsonl");
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+
+    let cfg_str = format!(
+        r#"
+audit_path = "{audit}"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "{ops_sec}"
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = "{dev_sec}"
+
+[[client]]
+name = "alice"
+token_sha256 = "{alice_tok}"
+rooms = ["ops"]
+manage_rooms = true
+
+[[client]]
+name = "bob"
+token_sha256 = "{bob_tok}"
+rooms = ["dev"]
+
+[[client]]
+name = "creator"
+token_sha256 = "{creator_tok}"
+manage_rooms = true
+"#,
+        audit = audit_path.display(),
+        ops_sec = verifier(OPS_ROOM_SECRET),
+        dev_sec = verifier(DEV_ROOM_SECRET),
+        alice_tok = verifier(ALICE_TOKEN),
+        bob_tok = verifier(BOB_TOKEN),
+        creator_tok = verifier(NO_ROOMS_TOKEN),
+    );
+    let sb = start_sb_with_audit(&cfg_str, audit).await;
+
+    // 1. tools/list: manage_rooms=true exposes room_list + room_create; manage_rooms=false does not.
+    let alice_tools = sb.tool_names("/mcp", ALICE_TOKEN).await;
+    assert!(alice_tools.contains(&"room_list".to_string()));
+    assert!(alice_tools.contains(&"room_create".to_string()));
+
+    let bob_tools = sb.tool_names("/mcp", BOB_TOKEN).await;
+    assert!(!bob_tools.contains(&"room_list".to_string()));
+    assert!(!bob_tools.contains(&"room_create".to_string()));
+
+    let creator_tools = sb.tool_names("/mcp", NO_ROOMS_TOKEN).await;
+    assert!(creator_tools.contains(&"room_list".to_string()));
+    assert!(creator_tools.contains(&"room_create".to_string()));
+
+    // 2. Non-capable caller refused on room_create via MCP & HTTP.
+    let bob_denied = sb
+        .call_tool(BOB_TOKEN, "room_create", json!({ "name": "bob-room" }))
+        .await;
+    assert_eq!(bob_denied["result"]["isError"], true, "{bob_denied}");
+
+    let http_denied = sb
+        .http
+        .post(format!("http://{}/rooms", sb.addr))
+        .bearer_auth(BOB_TOKEN)
+        .json(&json!({ "name": "bob-room" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_denied.status(), StatusCode::FORBIDDEN);
+
+    // 3. Capable caller with empty allowlist creates runtime room via MCP and immediately uses it.
+    let created = sb
+        .call_tool(
+            NO_ROOMS_TOKEN,
+            "room_create",
+            json!({
+                "name": "rt-mcp",
+                "title": "Runtime MCP",
+                "description": "Created via MCP"
+            }),
+        )
+        .await;
+    assert_ne!(created["result"]["isError"], true, "{created}");
+    let created_json: Value =
+        serde_json::from_str(created["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(created_json["room"]["name"], "rt-mcp");
+    assert_eq!(created_json["room"]["config_managed"], false);
+    assert_eq!(created_json["room"]["created_by"], "creator");
+
+    let sent = sb
+        .call_tool(
+            NO_ROOMS_TOKEN,
+            "room_send",
+            json!({ "room": "rt-mcp", "body": "hello runtime" }),
+        )
+        .await;
+    assert_ne!(sent["result"]["isError"], true, "{sent}");
+
+    // 4. HTTP POST /rooms creates another runtime room for alice.
+    let http_created = sb
+        .http
+        .post(format!("http://{}/rooms", sb.addr))
+        .bearer_auth(ALICE_TOKEN)
+        .json(&json!({ "name": "rt-http", "title": "HTTP Room" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_created.status(), StatusCode::CREATED);
+    let http_body: Value = http_created.json().await.unwrap();
+    assert_eq!(http_body["room"]["name"], "rt-http");
+    assert_eq!(http_body["room"]["config_managed"], false);
+    assert_eq!(http_body["room"]["created_by"], "alice");
+
+    // 5. Collision with config room returns 409 ROOM_CONFIG_MANAGED.
+    let conflict = sb
+        .http
+        .post(format!("http://{}/rooms", sb.addr))
+        .bearer_auth(ALICE_TOKEN)
+        .json(&json!({ "name": "ops" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    let conflict_body: Value = conflict.json().await.unwrap();
+    assert_eq!(conflict_body["code"], "ROOM_CONFIG_MANAGED");
+
+    // 6. room_list & GET /rooms never leak outside caller allowlist + own runtime rooms.
+    let alice_http_list = sb
+        .http
+        .get(format!("http://{}/rooms", sb.addr))
+        .bearer_auth(ALICE_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_http_list.status(), StatusCode::OK);
+    let alice_rooms: Value = alice_http_list.json().await.unwrap();
+    let alice_names: Vec<&str> = alice_rooms["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(alice_names, vec!["ops", "rt-http"]);
+
+    let bob_mcp_list = sb.call_tool(BOB_TOKEN, "room_list", json!({})).await;
+    assert_ne!(bob_mcp_list["result"]["isError"], true, "{bob_mcp_list}");
+    let bob_rooms: Value = serde_json::from_str(
+        bob_mcp_list["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let bob_names: Vec<&str> = bob_rooms["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(bob_names, vec!["dev"]);
+
+    // 7. Audit log recorded room_create and room_create_denied.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| e["event"] == "room_create"
+        && e["room"] == "rt-mcp"
+        && e["principal"] == "creator"));
+    assert!(events.iter().any(|e| e["event"] == "room_create"
+        && e["room"] == "rt-http"
+        && e["principal"] == "alice"));
+    assert!(events
+        .iter()
+        .any(|e| e["event"] == "room_create_denied" && e["principal"] == "bob"));
+}

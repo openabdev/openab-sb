@@ -17,9 +17,11 @@ cargo install --path sbcli
 | Flag | Env Var | Default | Description |
 | --- | --- | --- | --- |
 | `--base <URL>` | `SB_BASE` | *(required)* | Switchboard base URL (e.g. `https://sb.example.ts.net`) |
-| `--room <ROOM>` | `SB_ROOM` | *(required)* | Chat room name (`[A-Za-z0-9._-]`, no `..`, `/`, or leading `.`) |
+| `--room <ROOM>` | `SB_ROOM` | *(required for `send`/`fetch`/`poll`)* | Chat room name (`[A-Za-z0-9._-]`, no `..`, `/`, or leading `.`) |
 | `--secret-file <PATH>` | `SB_SECRET_FILE` | `~/.config/openab-sb/<room>.secret` | File containing the room bearer secret |
 | `--secret <TOKEN>` | `SB_SECRET` | — | Raw secret token (prefer `--secret-file` to avoid exposing secrets in process args) |
+| `--token-file <PATH>` | `SB_TOKEN_FILE` | `~/.config/openab-sb/client.token` | Client bearer token file (used by `room list` / `room create`) |
+| `--token <TOKEN>` | `SB_TOKEN` | — | Raw client bearer token (used by `room list` / `room create`) |
 | `--ca-cert <PATH>` | `SB_CA_CERT` | — | Extra PEM CA certificate file to trust in addition to OS/webpki roots |
 
 ## Commands
@@ -77,12 +79,26 @@ Flags:
 - `--from <NAME>[,<NAME>...]` (repeatable): server-side sender allowlist (OR, exact match on `from`); long-poll wakes only on matching messages while still advancing the watermark past filtered-out messages
 - `--once`: run a single poll iteration and exit
 
+### `room list` / `room create`
+
+List rooms visible to a client bearer token or create a runtime room (when the client has `manage_rooms = true`):
+
+```sh
+sbcli room list --base https://sb.example.ts.net --token-file ~/.config/openab-sb/client.token
+sbcli room create feature-53 --base https://sb.example.ts.net --title "Feature 53" --description "Lifecycle Phase 1"
+```
+
+Flags:
+- `--token-file <PATH>` (`SB_TOKEN_FILE`, default `~/.config/openab-sb/client.token`): file containing the client bearer token
+- `--token <TOKEN>` (`SB_TOKEN`): raw client bearer token
+- `--title <TITLE>` (`create` only): optional room title
+- `--description <DESC>` (`create` only): optional room description
+- `--json`: output JSON
+
 ### Watermark, Cursor & Sender Filter Semantics
 
 - `poll` appends new messages (`m.id > watermark.id`) to the inbox **before** atomically updating the watermark (`temp file` + `rename`), ensuring at-least-once delivery on crash.
 - **Cursor contract (`--from`):** Filtering is delivery selection only, not read state or deletion. The server advances `cursor` past filtered-out messages so a filtered `poll` does not re-scan non-matching traffic, while filtered-out messages remain in the room log and can still be retrieved with an unfiltered `fetch --after <older-id>`.
 - **Security caveat:** On the HTTP / `sbcli` path, `from` is **client-asserted** (not authenticated per sender), so `--from` filtering is a convenience filter and **not a security boundary**. On the MCP-native path (`room_fetch` / `room_poll`), `from` is server-stamped.
-
-- `poll` appends new messages (`m.id > watermark.id`) to the inbox **before** atomically updating the watermark (`temp file` + `rename`), ensuring at-least-once delivery on crash.
 - Sends `&epoch=<ep>` on fetch and honors the server's `reset` flag (logs the reset and re-syncs the watermark from the returned page).
 - Backward-compatible with legacy bare `<id>` watermark files.

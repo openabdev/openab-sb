@@ -495,6 +495,8 @@ Practical notes, each following from the design above:
 | `GET /readyz` | none | 200 when any computer is ready, else 503 `vm offline`. No names, no counts, so an unauthenticated probe learns nothing about the fleet |
 | `GET /readyz/{computer}` | client token | 200 ready, 503 `vm offline` |
 | `GET /status` | client token | switchboard and per-computer state for this caller's computers |
+| `GET /rooms` | client token | `{ "rooms": [...] }` listing rooms visible to this caller (allowlisted rooms + runtime rooms created by this caller) |
+| `POST /rooms` | client token | create a runtime room `{ "name", "title"?, "description"? }` (`201`); requires `manage_rooms = true` on the client; returns `409 ROOM_CONFIG_MANAGED` if name matches a `[[chat_room]]` |
 | `GET /room/{room}` | room secret | room metadata: `name`, `latest`, `epoch`, `count` (messages held). Also a connectivity and auth check |
 | `POST /room/{room}/messages` | room secret | post one message (JSON envelope, below) |
 | `GET /room/{room}/messages` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100), plus the room's `latest` id; `&wait=<s>` long-polls (below) |
