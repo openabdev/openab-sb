@@ -35,7 +35,7 @@ use crate::auth::Verifier;
 use crate::config::ChatRoom;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -204,6 +204,10 @@ pub struct Page {
 
 struct Room {
     secret: Verifier,
+    config_managed: bool,
+    created_by: Option<String>,
+    title: Option<String>,
+    description: Option<String>,
     generation: u64,
     log: VecDeque<Arc<Message>>,
     /// Content bytes in `log`, see [`MAX_ROOM_BYTES`].
@@ -223,6 +227,10 @@ impl Room {
         let (live, _) = broadcast::channel(LIVE_CHANNEL);
         Self {
             secret,
+            config_managed: true,
+            created_by: None,
+            title: None,
+            description: None,
             generation,
             log: VecDeque::new(),
             bytes: 0,
@@ -231,6 +239,45 @@ impl Room {
             live,
             latest_watch: watch::channel(0).0,
             alive: watch::channel(()).0,
+        }
+    }
+
+    fn new_runtime(
+        created_by: String,
+        title: Option<String>,
+        description: Option<String>,
+        generation: u64,
+        epoch: u64,
+    ) -> Self {
+        let (live, _) = broadcast::channel(LIVE_CHANNEL);
+        let random_secret =
+            crate::auth::generate_secret().expect("OS entropy unavailable for runtime room");
+        Self {
+            secret: Verifier::of_secret(&random_secret),
+            config_managed: false,
+            created_by: Some(created_by),
+            title,
+            description,
+            generation,
+            log: VecDeque::new(),
+            bytes: 0,
+            epoch,
+            next_id: epoch,
+            live,
+            latest_watch: watch::channel(0).0,
+            alive: watch::channel(()).0,
+        }
+    }
+
+    fn summary(&self, name: &str) -> RoomSummary {
+        RoomSummary {
+            name: name.to_owned(),
+            config_managed: self.config_managed,
+            created_by: self.created_by.clone(),
+            title: self.title.clone(),
+            description: self.description.clone(),
+            epoch: self.epoch,
+            latest: self.log.back().map_or(0, |m| m.id),
         }
     }
 
@@ -252,6 +299,52 @@ pub struct RoomMeta {
     pub latest: u64,
     pub epoch: u64,
     pub count: usize,
+}
+
+/// Summary returned by `room_list` / `room_create` across MCP, HTTP, and `sbcli` (#53).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RoomSummary {
+    pub name: String,
+    pub config_managed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub epoch: u64,
+    pub latest: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateRoomError {
+    Closed,
+    InvalidName(&'static str),
+    ConfigManaged,
+    AlreadyExists,
+}
+
+const RESERVED_ROOM_NAMES: &[&str] = &[
+    "rooms", "chat", "room", "mcp", "attach", "healthz", "readyz", "status", "ws",
+];
+
+pub fn validate_runtime_room_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() || name.len() > 64 {
+        return Err("room name must be 1-64 characters of [a-z0-9-]");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err("room name must be 1-64 lowercase characters of [a-z0-9-]");
+    }
+    if name.starts_with('-') || name.ends_with('-') {
+        return Err("room name must not start or end with '-'");
+    }
+    if RESERVED_ROOM_NAMES.contains(&name) {
+        return Err("room name collides with a reserved endpoint path");
+    }
+    Ok(())
 }
 
 /// The `wait` query value (seconds) as a wait. Like `limit`, an invalid value
@@ -344,7 +437,11 @@ impl ChatStore {
             return Vec::new();
         }
         let mut revoked = Vec::new();
-        inner.rooms.retain(|name, _| {
+        inner.rooms.retain(|name, room| {
+            // Preserve API-created runtime rooms across SIGHUP config reloads (#53).
+            if !room.config_managed {
+                return true;
+            }
             let keep = configured.iter().any(|c| &c.name == name);
             if !keep {
                 revoked.push(name.clone());
@@ -352,13 +449,20 @@ impl ChatStore {
             keep
         });
         for c in configured {
-            let unchanged = inner.rooms.get(&c.name).map(|room| room.secret == c.secret);
-            match unchanged {
-                Some(true) => {}
-                Some(false) => {
+            let state = inner
+                .rooms
+                .get(&c.name)
+                .map(|room| (room.config_managed, room.secret == c.secret));
+            match state {
+                Some((true, true)) => {}
+                Some((config_managed, _)) => {
                     let generation = inner.next_generation();
                     let room = inner.rooms.get_mut(&c.name).expect("present");
                     room.secret = c.secret.clone();
+                    room.config_managed = true;
+                    if !config_managed {
+                        room.created_by = None;
+                    }
                     room.generation = generation;
                     room.close_live();
                     revoked.push(c.name.clone());
@@ -375,6 +479,58 @@ impl ChatStore {
         }
         revoked.sort();
         revoked
+    }
+
+    pub fn create_runtime_room(
+        &self,
+        name: &str,
+        created_by: &str,
+        title: Option<String>,
+        description: Option<String>,
+    ) -> Result<RoomSummary, CreateRoomError> {
+        validate_runtime_room_name(name).map_err(CreateRoomError::InvalidName)?;
+        let mut inner = self.inner.write();
+        if inner.closed {
+            return Err(CreateRoomError::Closed);
+        }
+        if let Some(existing) = inner.rooms.get(name) {
+            if existing.config_managed {
+                return Err(CreateRoomError::ConfigManaged);
+            }
+            return Err(CreateRoomError::AlreadyExists);
+        }
+        let generation = inner.next_generation();
+        let epoch = inner.next_epoch();
+        let room = Room::new_runtime(created_by.to_owned(), title, description, generation, epoch);
+        let summary = room.summary(name);
+        inner.rooms.insert(name.to_owned(), room);
+        Ok(summary)
+    }
+
+    pub fn list_rooms_for(
+        &self,
+        caller_name: &str,
+        allowlist: &BTreeSet<String>,
+    ) -> Vec<RoomSummary> {
+        let inner = self.inner.read();
+        let mut out: Vec<RoomSummary> = inner
+            .rooms
+            .iter()
+            .filter(|(name, room)| {
+                allowlist.contains(*name) || room.created_by.as_deref() == Some(caller_name)
+            })
+            .map(|(name, room)| room.summary(name))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+
+    pub fn is_runtime_creator(&self, room: &str, caller_name: &str) -> bool {
+        let inner = self.inner.read();
+        inner
+            .rooms
+            .get(room)
+            .is_some_and(|r| !r.config_managed && r.created_by.as_deref() == Some(caller_name))
     }
 
     /// A ticket for `room` when `presented` is its current secret. Unknown
@@ -957,5 +1113,82 @@ mod tests {
         assert_eq!(full.messages.len(), 2);
         assert_eq!(full.messages[0].id, m2.id);
         assert_eq!(full.messages[1].id, m3.id);
+    }
+
+    #[test]
+    fn runtime_room_lifecycle_create_list_and_reconcile() {
+        let store = ChatStore::new(&[room("ops", "s-ops"), room("dev", "s-dev")]);
+
+        // Invalid & reserved names are rejected.
+        assert!(matches!(
+            store.create_runtime_room("rooms", "alice", None, None),
+            Err(CreateRoomError::InvalidName(_))
+        ));
+        assert!(matches!(
+            store.create_runtime_room("BadName", "alice", None, None),
+            Err(CreateRoomError::InvalidName(_))
+        ));
+        assert!(matches!(
+            store.create_runtime_room("-bad", "alice", None, None),
+            Err(CreateRoomError::InvalidName(_))
+        ));
+
+        // Collision with config-managed room returns ConfigManaged.
+        assert_eq!(
+            store.create_runtime_room("ops", "alice", None, None),
+            Err(CreateRoomError::ConfigManaged)
+        );
+
+        // Create runtime room for alice.
+        let created = store
+            .create_runtime_room(
+                "feat-53",
+                "alice",
+                Some("Feature 53".to_owned()),
+                Some("Phase 1".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(created.name, "feat-53");
+        assert!(!created.config_managed);
+        assert_eq!(created.created_by.as_deref(), Some("alice"));
+        assert_eq!(created.title.as_deref(), Some("Feature 53"));
+
+        // Epoch/generation-derived secret strings must be rejected by ChatStore::open (F1).
+        for gen_guess in 0..=10 {
+            let guess = format!("rt-{}-{gen_guess}", created.epoch);
+            assert!(
+                open(&store, "feat-53", &guess).is_none(),
+                "deterministic secret guess {guess} must be rejected"
+            );
+        }
+
+        // Duplicate runtime room returns AlreadyExists.
+        assert_eq!(
+            store.create_runtime_room("feat-53", "bob", None, None),
+            Err(CreateRoomError::AlreadyExists)
+        );
+
+        // list_rooms_for scopes to allowlist + caller's own runtime rooms.
+        let mut alice_allowed = std::collections::BTreeSet::new();
+        alice_allowed.insert("ops".to_owned());
+        let alice_list = store.list_rooms_for("alice", &alice_allowed);
+        let alice_names: Vec<_> = alice_list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(alice_names, vec!["feat-53", "ops"]);
+
+        let mut bob_allowed = std::collections::BTreeSet::new();
+        bob_allowed.insert("dev".to_owned());
+        let bob_list = store.list_rooms_for("bob", &bob_allowed);
+        let bob_names: Vec<_> = bob_list.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(bob_names, vec!["dev"]);
+
+        // Reconcile preserves runtime rooms and lets config take over on name match.
+        store.reconcile(&[room("ops", "s-ops"), room("feat-53", "s-feat")]);
+        let feat = store
+            .list_rooms_for("bob", &["feat-53".to_owned()].into_iter().collect())
+            .into_iter()
+            .next()
+            .unwrap();
+        assert!(feat.config_managed);
+        assert!(feat.created_by.is_none());
     }
 }

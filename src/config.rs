@@ -99,6 +99,8 @@ struct RawClient {
     default_computer: Option<String>,
     #[serde(default)]
     rooms: Vec<String>,
+    #[serde(default)]
+    manage_rooms: bool,
     max_inflight: Option<usize>,
 }
 
@@ -242,6 +244,8 @@ pub struct Principal {
     pub default_computer: Option<String>,
     /// Chat rooms this caller is a member of for native MCP tools.
     pub rooms: BTreeSet<String>,
+    /// Whether this client can create and manage runtime-created rooms (#53).
+    pub manage_rooms: bool,
     /// This caller's in-flight cap on one computer. `None` = half the live
     /// socket's `max_inflight`, rounded up.
     pub max_inflight: Option<usize>,
@@ -261,6 +265,7 @@ impl Principal {
                     computer: Some(name.to_owned()),
                     tools: Some(tools.clone()),
                     rooms: self.rooms.clone(),
+                    manage_rooms: self.manage_rooms,
                     max_inflight: self.max_inflight,
                     wildcard: self.computers.is_any(),
                     client_token: None,
@@ -274,16 +279,18 @@ impl Principal {
                         computer: Some(name.to_owned()),
                         tools: Some(tools.clone()),
                         rooms: self.rooms.clone(),
+                        manage_rooms: self.manage_rooms,
                         max_inflight: self.max_inflight,
                         wildcard: self.computers.is_any(),
                         client_token: None,
                     })
                 }
-                None => (!self.rooms.is_empty()).then(|| Caller {
+                None => (!self.rooms.is_empty() || self.manage_rooms).then(|| Caller {
                     principal: self.name.clone(),
                     computer: None,
                     tools: None,
                     rooms: self.rooms.clone(),
+                    manage_rooms: self.manage_rooms,
                     max_inflight: self.max_inflight,
                     wildcard: false,
                     client_token: None,
@@ -301,6 +308,7 @@ pub struct Caller {
     pub computer: Option<String>,
     pub tools: Option<ToolAllow>,
     pub rooms: BTreeSet<String>,
+    pub manage_rooms: bool,
     pub max_inflight: Option<usize>,
     /// The principal's `computers` is `"*"`.
     pub wildcard: bool,
@@ -573,7 +581,7 @@ impl Config {
                 }
                 (None, Some(map)) => ComputerAccess::parse(map, &owner)?,
                 (None, None) => {
-                    if rooms.is_empty() {
+                    if rooms.is_empty() && !c.manage_rooms {
                         bail!(
                             "{owner}: no `computers` and no `rooms`; name at least one computer \
                              and its tools (or {{ \"*\" = [\"*\"] }}), or list `rooms`"
@@ -591,6 +599,7 @@ impl Config {
                     computers: access,
                     default_computer,
                     rooms,
+                    manage_rooms: c.manage_rooms,
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
                 },
                 token,
@@ -666,6 +675,7 @@ impl Config {
                     computers: access,
                     default_computer,
                     rooms,
+                    manage_rooms: false,
                     max_inflight: in_flight_cap(p.max_inflight, &owner)?,
                 },
                 url: p.url,
@@ -1509,5 +1519,29 @@ rooms = ["ops"]
             v("rs")
         );
         assert!(err(&text).contains("must configure `tools` (for a computer) or `rooms`"));
+    }
+
+    #[test]
+    fn manage_rooms_defaults_false_and_allows_empty_rooms() {
+        let text = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"a\"\ntoken_sha256 = \"{}\"\nrooms = [\"ops\"]\n\
+             [[client]]\nname = \"creator\"\ntoken_sha256 = \"{}\"\nmanage_rooms = true\n",
+            v("rs"),
+            v("ta"),
+            v("tb")
+        );
+        let c = Config::parse(&text).unwrap();
+        assert!(!c.auth.client_for("ta").unwrap().principal.manage_rooms);
+        let creator = c
+            .auth
+            .client_for("tb")
+            .unwrap()
+            .principal
+            .resolve(None)
+            .unwrap();
+        assert!(creator.manage_rooms);
+        assert!(creator.rooms.is_empty());
+        assert!(creator.computer.is_none());
     }
 }
