@@ -195,6 +195,11 @@ pub struct Page {
     /// set it at `after = 0` when the room's epoch changed during the wait.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
+    /// Present when a sender `from` filter is active: the highest message id
+    /// scanned while building this page (including filtered-out messages), so
+    /// filtered consumers can advance their cursor past non-matching traffic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<u64>,
 }
 
 struct Room {
@@ -464,6 +469,17 @@ impl ChatStore {
         epoch: Option<u64>,
         limit: usize,
     ) -> Option<Page> {
+        self.fetch_filtered(ticket, after, epoch, limit, None)
+    }
+
+    pub fn fetch_filtered(
+        &self,
+        ticket: &Ticket,
+        after: u64,
+        epoch: Option<u64>,
+        limit: usize,
+        from_allowlist: Option<&[String]>,
+    ) -> Option<Page> {
         let inner = self.inner.read();
         let entry = inner.current(ticket)?;
         // The newest id actually assigned; 0 for a room with no messages.
@@ -472,12 +488,34 @@ impl ChatStore {
         let reset = after > 0 && (other_sequence || after > latest);
         let after = if reset { 0 } else { after };
         let start = entry.log.partition_point(|m| m.id <= after);
+        let active_filter = from_allowlist.filter(|f| !f.is_empty());
+        let (messages, cursor) = match active_filter {
+            None => (
+                entry.log.range(start..).take(limit).cloned().collect(),
+                None,
+            ),
+            Some(allow) => {
+                let mut matched = Vec::new();
+                let mut scanned = after;
+                for m in entry.log.range(start..) {
+                    scanned = m.id;
+                    if allow.iter().any(|sender| sender == &m.from) {
+                        matched.push(m.clone());
+                        if matched.len() >= limit {
+                            break;
+                        }
+                    }
+                }
+                (matched, Some(scanned))
+            }
+        };
         Some(Page {
             room: ticket.room.clone(),
-            messages: entry.log.range(start..).take(limit).cloned().collect(),
+            messages,
             latest,
             epoch: entry.epoch,
             reset,
+            cursor,
         })
     }
 
@@ -888,5 +926,36 @@ mod tests {
         assert!(validate(&p).is_err());
         p.body.truncate(MAX_BODY_BYTES);
         assert!(validate(&p).is_ok());
+    }
+
+    #[test]
+    fn filtered_fetch_advances_cursor_past_non_matching_and_keeps_messages() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let m1 = store.post(&t, post("alice", "1")).unwrap();
+        let m2 = store.post(&t, post("bob", "2")).unwrap();
+        let m3 = store.post(&t, post("carol", "3")).unwrap();
+
+        // Filtered fetch for carol only returns m3 and sets cursor to m3.id.
+        let allow = vec!["carol".to_owned()];
+        let page = store.fetch_filtered(&t, 0, None, 10, Some(&allow)).unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, m3.id);
+        assert_eq!(page.cursor, Some(m3.id));
+
+        // Filtered fetch for nobody matching after m1 advances cursor past m2 and m3.
+        let none_allow = vec!["dave".to_owned()];
+        let empty_page = store
+            .fetch_filtered(&t, m1.id, None, 10, Some(&none_allow))
+            .unwrap();
+        assert!(empty_page.messages.is_empty());
+        assert_eq!(empty_page.cursor, Some(m3.id));
+
+        // Unfiltered fetch from m1.id still sees m2 and m3 and omits cursor.
+        let full = store.fetch(&t, m1.id, None, 10).unwrap();
+        assert_eq!(full.cursor, None);
+        assert_eq!(full.messages.len(), 2);
+        assert_eq!(full.messages[0].id, m2.id);
+        assert_eq!(full.messages[1].id, m3.id);
     }
 }

@@ -202,6 +202,11 @@ impl Mcp {
                             "minimum": 1,
                             "maximum": chat::MAX_FETCH_LIMIT,
                             "description": "Maximum messages to return (default 100)"
+                        },
+                        "from": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional sender allowlist (OR, exact match on `from`). Your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -224,6 +229,11 @@ impl Mcp {
                             "minimum": 0,
                             "maximum": MAX_ROOM_POLL_WAIT_SECS,
                             "description": format!("Seconds to wait for new messages (default {DEFAULT_ROOM_POLL_WAIT_SECS}, max {MAX_ROOM_POLL_WAIT_SECS})")
+                        },
+                        "from": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional sender allowlist (OR, exact match on `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -622,6 +632,29 @@ impl Mcp {
         tool_result(id, payload.to_string(), Some(payload), false)
     }
 
+    fn parse_from_arg(args: &Map<String, Value>) -> Result<Option<Vec<String>>, &'static str> {
+        let Some(raw) = args.get("from") else {
+            return Ok(None);
+        };
+        let Some(items) = raw.as_array() else {
+            return Err("`from` must be an array of non-empty sender strings");
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let Some(s) = item.as_str() else {
+                return Err("`from` must be an array of non-empty sender strings");
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err("`from` entries must be non-empty strings");
+            }
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        Ok(if out.is_empty() { None } else { Some(out) })
+    }
+
     async fn call_room_fetch(
         &self,
         who: &Caller,
@@ -630,10 +663,14 @@ impl Mcp {
         args: &Map<String, Value>,
     ) -> Value {
         for key in args.keys() {
-            if !matches!(key.as_str(), "room" | "limit") {
+            if !matches!(key.as_str(), "room" | "limit" | "from") {
                 return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
             }
         }
+        let from_filter = match Self::parse_from_arg(args) {
+            Ok(f) => f,
+            Err(msg) => return rpc_error(id, -32602, msg),
+        };
         let limit = match args.get("limit") {
             None => chat::DEFAULT_FETCH_LIMIT,
             Some(v) => match v.as_u64() {
@@ -648,7 +685,10 @@ impl Mcp {
                 return tool_result(id, format!("room `{room}` is unavailable"), None, true);
             }
         };
-        match self.fetch_unread_step(who, room, &ticket, limit).await {
+        match self
+            .fetch_unread_step(who, room, &ticket, limit, from_filter.as_deref())
+            .await
+        {
             Ok((messages, latest, epoch)) => {
                 self.audit.event(
                     "room_fetch",
@@ -680,10 +720,14 @@ impl Mcp {
         args: &Map<String, Value>,
     ) -> Value {
         for key in args.keys() {
-            if !matches!(key.as_str(), "room" | "wait_secs") {
+            if !matches!(key.as_str(), "room" | "wait_secs" | "from") {
                 return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
             }
         }
+        let from_filter = match Self::parse_from_arg(args) {
+            Ok(f) => f,
+            Err(msg) => return rpc_error(id, -32602, msg),
+        };
         let wait = match args.get("wait_secs") {
             None => Duration::from_secs(DEFAULT_ROOM_POLL_WAIT_SECS),
             Some(v) => match v.as_f64() {
@@ -717,7 +761,13 @@ impl Mcp {
             let _ = rx.borrow_and_update();
 
             let (messages, latest, epoch) = match self
-                .fetch_unread_step(who, room, &ticket, chat::DEFAULT_FETCH_LIMIT)
+                .fetch_unread_step(
+                    who,
+                    room,
+                    &ticket,
+                    chat::DEFAULT_FETCH_LIMIT,
+                    from_filter.as_deref(),
+                )
                 .await
             {
                 Ok(result) => result,
@@ -760,6 +810,7 @@ impl Mcp {
         room: &str,
         ticket: &chat::Ticket,
         limit: usize,
+        from_filter: Option<&[String]>,
     ) -> Result<(Vec<Arc<chat::Message>>, u64, u64), StepError> {
         let lock = self.cursors.step_lock(&who.principal, room);
         let _guard = lock.lock().await;
@@ -807,7 +858,10 @@ impl Mcp {
             let visible: Vec<Arc<chat::Message>> = page
                 .messages
                 .into_iter()
-                .filter(|m| m.from != who.principal)
+                .filter(|m| {
+                    m.from != who.principal
+                        && from_filter.is_none_or(|allow| allow.iter().any(|s| s == &m.from))
+                })
                 .collect();
             if !visible.is_empty() || page_len < limit {
                 return Ok((visible, page.latest, page.epoch));

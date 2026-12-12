@@ -1313,3 +1313,77 @@ async fn room_denied_audit_sanitizes_untrusted_room_name() {
     assert_eq!(logged_room.chars().count(), 64);
     assert!(logged_room.starts_with("ops-"));
 }
+
+#[tokio::test]
+async fn room_fetch_and_poll_support_from_allowlist_and_advance_cursor() {
+    let dir = TempDir::new("from-filter");
+    let sb = start_sb(&mixed_config(Some(&dir.path.join("cursors.json")), None)).await;
+
+    // Alice posts via HTTP/chat? No, Alice and Bob are MCP callers; Alice posts,
+    // wait: we also have HTTP /chat/{room}/send or Alice posts as alice & Bob posts as bob.
+    // Bob fetches with `from: ["carol"]`: sees 0 messages, cursor advances past Alice's post!
+    let a1 = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_send",
+            json!({ "room": "ops", "body": "from-alice-1" }),
+        )
+        .await;
+    assert_ne!(a1["result"]["isError"], true, "{a1}");
+
+    let bob_filtered = sb
+        .call_tool(
+            BOB_TOKEN,
+            "room_fetch",
+            json!({ "room": "ops", "from": ["carol"] }),
+        )
+        .await;
+    assert_ne!(bob_filtered["result"]["isError"], true, "{bob_filtered}");
+    let sc = &bob_filtered["result"]["structuredContent"];
+    assert_eq!(sc["messages"].as_array().unwrap().len(), 0);
+    let latest_after_a1 = sc["latest"].as_u64().unwrap();
+    assert!(latest_after_a1 > 0);
+
+    // Bob's cursor moved past Alice's message: subsequent unfiltered fetch does NOT re-deliver a1.
+    let bob_next = sb
+        .call_tool(BOB_TOKEN, "room_fetch", json!({ "room": "ops" }))
+        .await;
+    assert_eq!(
+        bob_next["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Unfiltered HTTP fetch from an earlier watermark (after=0) still retrieves Alice's message.
+    let http_page: Value = sb
+        .http
+        .get(format!("http://{}/chat/ops/fetch?after=0", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_page["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(http_page["messages"][0]["from"], "alice");
+
+    // HTTP fetch with ?from=carol filters out Alice's message and returns cursor past it.
+    let http_filtered: Value = sb
+        .http
+        .get(format!(
+            "http://{}/chat/ops/fetch?after=0&from=carol",
+            sb.addr
+        ))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(http_filtered["messages"].as_array().unwrap().len(), 0);
+    assert_eq!(http_filtered["cursor"].as_u64(), Some(latest_after_a1));
+}

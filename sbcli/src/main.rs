@@ -96,6 +96,10 @@ struct FetchArgs {
     /// Output each message as JSONL
     #[arg(long)]
     json: bool,
+
+    /// Sender allowlist (OR, exact match; repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    from: Vec<String>,
 }
 
 #[derive(Args)]
@@ -135,6 +139,10 @@ struct PollArgs {
     /// Run a single poll iteration and exit
     #[arg(long)]
     once: bool,
+
+    /// Sender allowlist (OR, exact match; repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    from: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -176,6 +184,8 @@ struct FetchResponse {
     epoch: Option<u64>,
     #[serde(default)]
     reset: bool,
+    #[serde(default)]
+    cursor: Option<u64>,
 }
 
 fn validate_identifier<'a>(kind: &str, value: &'a str) -> Result<&'a str> {
@@ -310,6 +320,20 @@ fn cmd_send(
     Ok(())
 }
 
+fn encode_query_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn fetch_once(
     client: &Client,
     base_url: &str,
@@ -318,10 +342,18 @@ fn fetch_once(
     epoch: Option<u64>,
     limit: u32,
     wait: u64,
+    from: &[String],
 ) -> Result<FetchResponse> {
     let mut url = format!("{base_url}/fetch?after={after}&limit={limit}&wait={wait}");
     if let Some(ep) = epoch {
         url.push_str(&format!("&epoch={ep}"));
+    }
+    for sender in from {
+        let trimmed = sender.trim();
+        if !trimmed.is_empty() {
+            url.push_str("&from=");
+            url.push_str(&encode_query_value(trimmed));
+        }
     }
     let resp = client
         .get(&url)
@@ -349,7 +381,7 @@ fn cmd_fetch(
     let client = build_client(wait.saturating_add(15), ca_cert)?;
     let url_base = room_base(base, room);
     let data = fetch_once(
-        &client, &url_base, secret, args.after, args.epoch, args.limit, wait,
+        &client, &url_base, secret, args.after, args.epoch, args.limit, wait, &args.from,
     )?;
 
     for msg in &data.messages {
@@ -455,10 +487,16 @@ fn persist_poll_page(
     let next_epoch = data.epoch.or(wm.epoch);
     let base_id = if data.reset { 0 } else { wm.id };
     let new_msgs: Vec<&ChatMessage> = data.messages.iter().filter(|m| m.id > base_id).collect();
+    let scanned_id = data.cursor.unwrap_or(0);
 
     if !new_msgs.is_empty() {
         append_inbox(inbox_path, &new_msgs)?;
-        let max_id = new_msgs.iter().map(|m| m.id).max().unwrap_or(base_id);
+        let max_id = new_msgs
+            .iter()
+            .map(|m| m.id)
+            .max()
+            .unwrap_or(base_id)
+            .max(scanned_id);
         let next_wm = Watermark {
             epoch: next_epoch,
             id: max_id,
@@ -475,10 +513,10 @@ fn persist_poll_page(
                 }
             }
         }
-    } else if data.reset || next_epoch != wm.epoch {
+    } else if data.reset || next_epoch != wm.epoch || scanned_id > wm.id {
         let next_wm = Watermark {
             epoch: next_epoch,
-            id: base_id,
+            id: base_id.max(scanned_id),
         };
         write_watermark(wm_path, &next_wm)?;
         *wm = next_wm;
@@ -511,7 +549,7 @@ fn cmd_poll(
 
     loop {
         match fetch_once(
-            &client, &url_base, secret, wm.id, wm.epoch, args.limit, wait,
+            &client, &url_base, secret, wm.id, wm.epoch, args.limit, wait, &args.from,
         ) {
             Ok(data) => {
                 if let Err(err) = persist_poll_page(
@@ -689,6 +727,7 @@ mod tests {
             latest: Some(11),
             epoch: Some(777),
             reset: false,
+            cursor: None,
         };
         persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false).unwrap();
         assert_eq!(wm.id, 11);
@@ -715,6 +754,7 @@ mod tests {
             latest: Some(1),
             epoch: Some(888),
             reset: true,
+            cursor: None,
         };
         persist_poll_page(&mut wm, &wm_path, &inbox, &reset_page, false, false).unwrap();
         assert_eq!(
@@ -821,6 +861,51 @@ weIcCh7HAg==
 
         assert!(build_client(5, Some(&pem_path)).is_ok());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_parses_from_allowlist_and_persists_cursor_past_filtered_messages() {
+        let cli = Cli::try_parse_from([
+            "sbcli",
+            "--base",
+            "https://example.ts.net",
+            "--room",
+            "agy-muse",
+            "poll",
+            "--from",
+            "ttmuse,b5-agy",
+            "--from",
+            "b2",
+            "--once",
+        ])
+        .unwrap();
+        match &cli.command {
+            Command::Poll(args) => {
+                assert_eq!(args.from, vec!["ttmuse", "b5-agy", "b2"]);
+            }
+            _ => panic!("expected Poll"),
+        }
+
+        let dir = temp_dir("poll-cursor");
+        let wm_path = dir.join("room.wm");
+        let inbox_path = dir.join("room.inbox.jsonl");
+        let mut wm = Watermark {
+            epoch: Some(10),
+            id: 5,
+        };
+        let page = FetchResponse {
+            messages: vec![],
+            latest: Some(12),
+            epoch: Some(10),
+            reset: false,
+            cursor: Some(12),
+        };
+        persist_poll_page(&mut wm, &wm_path, &inbox_path, &page, false, false).unwrap();
+        assert_eq!(wm.id, 12);
+        let persisted = read_watermark(&wm_path).unwrap();
+        assert_eq!(persisted.id, 12);
+        assert_eq!(persisted.epoch, Some(10));
         let _ = fs::remove_dir_all(&dir);
     }
 }
