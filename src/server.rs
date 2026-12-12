@@ -39,7 +39,7 @@ use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUp
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
@@ -147,6 +147,7 @@ impl App {
             )
             .route("/room/{room}/attach", get(chat_attach))
             .route("/rooms", get(rooms_list).post(rooms_create))
+            .route("/rooms/{name}", patch(rooms_update).delete(rooms_delete))
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(readyz))
             .route("/readyz/{computer}", get(readyz_for))
@@ -602,6 +603,16 @@ async fn chat_send(
     if let Err(problem) = chat::validate(&post) {
         return bad_post(problem);
     }
+    if app.chat.is_archived(&room) {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("room `{room}` is archived and read-only"),
+                "code": "ROOM_ARCHIVED",
+            })),
+        )
+            .into_response();
+    }
     // `None`: a reload revoked the secret between the check and the post.
     let Some(message) = app.chat.post(&ticket, post) else {
         return unauthorized();
@@ -617,19 +628,59 @@ struct CreateRoomRequest {
     description: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct ListRoomsParams {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+#[derive(Deserialize)]
+struct UpdateRoomRequest {
+    title: Option<String>,
+    description: Option<String>,
+    archived: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteRoomQuery {
+    confirm: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct DeleteRoomBody {
+    confirm: Option<String>,
+}
+
 fn authenticate_client(app: &App, headers: &HeaderMap) -> Option<Client> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let token = bearer(Some(raw))?;
     app.auth.read().client_for(token).cloned()
 }
 
-async fn rooms_list(State(app): State<App>, headers: HeaderMap) -> Response {
+fn forbidden_manage_rooms(principal: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": format!("caller `{principal}` lacks `manage_rooms` capability"),
+            "code": "FORBIDDEN",
+        })),
+    )
+        .into_response()
+}
+
+async fn rooms_list(
+    State(app): State<App>,
+    Query(params): Query<ListRoomsParams>,
+    headers: HeaderMap,
+) -> Response {
     let Some(client) = authenticate_client(&app, &headers) else {
         return unauthorized();
     };
-    let rooms = app
-        .chat
-        .list_rooms_for(&client.principal.name, &client.principal.rooms);
+    let rooms = app.chat.list_rooms_for(
+        &client.principal.name,
+        &client.principal.rooms,
+        params.include_archived,
+    );
     Json(serde_json::json!({ "rooms": rooms })).into_response()
 }
 
@@ -697,6 +748,181 @@ async fn rooms_create(
         )
             .into_response(),
         Err(chat::CreateRoomError::Closed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "switchboard is shutting down", "code": "SHUTTING_DOWN" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn rooms_update(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateRoomRequest>,
+) -> Response {
+    let Some(client) = authenticate_client(&app, &headers) else {
+        return unauthorized();
+    };
+    if !client.principal.manage_rooms {
+        app.audit.event(
+            "room_update_denied",
+            serde_json::json!({
+                "principal": client.principal.name,
+                "room": audit_room(&name),
+                "reason": "missing_manage_rooms_capability",
+            }),
+        );
+        return forbidden_manage_rooms(&client.principal.name);
+    }
+    match app.chat.update_runtime_room(
+        &name,
+        &client.principal.name,
+        req.title,
+        req.description,
+        req.archived,
+    ) {
+        Ok(summary) => {
+            app.audit.event(
+                "room_update",
+                serde_json::json!({
+                    "principal": client.principal.name,
+                    "room": audit_room(&summary.name),
+                    "archived": summary.archived,
+                }),
+            );
+            Json(serde_json::json!({ "room": summary })).into_response()
+        }
+        Err(chat::UpdateRoomError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("room `{name}` not found"), "code": "ROOM_NOT_FOUND" })),
+        )
+            .into_response(),
+        Err(chat::UpdateRoomError::ConfigManaged) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("room `{name}` is managed by config and is read-only"),
+                "code": "ROOM_CONFIG_MANAGED",
+            })),
+        )
+            .into_response(),
+        Err(chat::UpdateRoomError::Forbidden) => {
+            app.audit.event(
+                "room_update_denied",
+                serde_json::json!({
+                    "principal": client.principal.name,
+                    "room": audit_room(&name),
+                    "reason": "not_room_creator",
+                }),
+            );
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": format!("caller `{}` is not the creator of room `{name}`", client.principal.name),
+                    "code": "FORBIDDEN",
+                })),
+            )
+                .into_response()
+        }
+        Err(chat::UpdateRoomError::Closed) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({ "error": "switchboard is shutting down", "code": "SHUTTING_DOWN" })),
+        )
+            .into_response(),
+    }
+}
+
+async fn rooms_delete(
+    State(app): State<App>,
+    Path(name): Path<String>,
+    Query(query): Query<DeleteRoomQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let Some(client) = authenticate_client(&app, &headers) else {
+        return unauthorized();
+    };
+    if !client.principal.manage_rooms {
+        app.audit.event(
+            "room_delete_denied",
+            serde_json::json!({
+                "principal": client.principal.name,
+                "room": audit_room(&name),
+                "reason": "missing_manage_rooms_capability",
+            }),
+        );
+        return forbidden_manage_rooms(&client.principal.name);
+    }
+    let body_confirm = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<DeleteRoomBody>(&body)
+            .ok()
+            .and_then(|b| b.confirm)
+    };
+    let confirm = query.confirm.or(body_confirm).unwrap_or_default();
+    match app
+        .chat
+        .delete_runtime_room(&name, &confirm, &client.principal.name)
+    {
+        Ok(()) => {
+            app.audit.event(
+                "room_delete",
+                serde_json::json!({
+                    "principal": client.principal.name,
+                    "room": audit_room(&name),
+                }),
+            );
+            Json(serde_json::json!({ "deleted": true, "room": name })).into_response()
+        }
+        Err(chat::DeleteRoomError::NotFound) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("room `{name}` not found"), "code": "ROOM_NOT_FOUND" })),
+        )
+            .into_response(),
+        Err(chat::DeleteRoomError::ConfigManaged) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("room `{name}` is managed by config and is read-only"),
+                "code": "ROOM_CONFIG_MANAGED",
+            })),
+        )
+            .into_response(),
+        Err(chat::DeleteRoomError::Forbidden) => {
+            app.audit.event(
+                "room_delete_denied",
+                serde_json::json!({
+                    "principal": client.principal.name,
+                    "room": audit_room(&name),
+                    "reason": "not_room_creator",
+                }),
+            );
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": format!("caller `{}` is not the creator of room `{name}`", client.principal.name),
+                    "code": "FORBIDDEN",
+                })),
+            )
+                .into_response()
+        }
+        Err(chat::DeleteRoomError::ConfirmationMismatch) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("confirm must echo room name `{name}`"),
+                "code": "CONFIRMATION_MISMATCH",
+            })),
+        )
+            .into_response(),
+        Err(chat::DeleteRoomError::NotArchived) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("room `{name}` must be archived before deletion"),
+                "code": "ROOM_NOT_ARCHIVED",
+            })),
+        )
+            .into_response(),
+        Err(chat::DeleteRoomError::Closed) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "switchboard is shutting down", "code": "SHUTTING_DOWN" })),
         )
@@ -785,6 +1011,20 @@ async fn chat_fetch(
 ) -> Response {
     // Auth first: a wrong secret answers now, never after a wait.
     let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
+        if let Some(token) = authorization(&headers) {
+            if app.chat.verify_deleted(&room, &Verifier::of_secret(token)) {
+                return (
+                    StatusCode::GONE,
+                    Json(serde_json::json!({
+                        "error": format!("room `{room}` has been deleted"),
+                        "code": "ROOM_DELETED",
+                        "reset": true,
+                        "deleted": true,
+                    })),
+                )
+                    .into_response();
+            }
+        }
         return unauthorized();
     };
     let limit = params
@@ -862,6 +1102,18 @@ async fn chat_fetch_wait(
     let mut scan_after = after;
     loop {
         let Some(current) = current_ticket(store, &ticket, token) else {
+            if store.verify_deleted(ticket.room(), &Verifier::of_secret(token)) {
+                return (
+                    StatusCode::GONE,
+                    Json(serde_json::json!({
+                        "error": format!("room `{}` has been deleted", ticket.room()),
+                        "code": "ROOM_DELETED",
+                        "reset": true,
+                        "deleted": true,
+                    })),
+                )
+                    .into_response();
+            }
             return unauthorized();
         };
         ticket = current;
