@@ -2153,7 +2153,15 @@ secret_sha256 = {ops_ver:?}
             .unwrap()
     });
 
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait until `room_poll` is parked.
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
     // Post from `alice` (allowed by ?from=alice, but excluded by arguments.from=["eve"]).
     let alice_resp = sb
         .http
