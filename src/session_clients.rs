@@ -191,6 +191,39 @@ impl SessionClientStore {
         Ok(Some(removed))
     }
 
+    /// Cascade-delete all session clients bound to `room`.
+    pub fn delete_for_room(&self, room: &str) -> Result<Vec<SessionClientRecord>> {
+        self.prune_where(|rec| rec.room != room)
+    }
+
+    /// Remove any session clients for which `keep(rec)` returns `false`.
+    pub fn prune_where(
+        &self,
+        keep: impl Fn(&SessionClientRecord) -> bool,
+    ) -> Result<Vec<SessionClientRecord>> {
+        let mut guard = self.inner.lock();
+        let mut removed = Vec::new();
+        let mut retained = BTreeMap::new();
+        for (name, rec) in &guard.data.clients {
+            if keep(rec) {
+                retained.insert(name.clone(), rec.clone());
+            } else {
+                removed.push(rec.clone());
+            }
+        }
+        if removed.is_empty() {
+            return Ok(removed);
+        }
+        let prev = std::mem::replace(&mut guard.data.clients, retained);
+        if let Some(path) = guard.path.clone() {
+            if let Err(err) = write_atomic(&path, &guard.data) {
+                guard.data.clients = prev;
+                return Err(err);
+            }
+        }
+        Ok(removed)
+    }
+
     #[cfg(test)]
     fn delete_with_dir_sync(
         &self,

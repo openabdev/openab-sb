@@ -193,7 +193,7 @@ async fn session_client_provisioning_auth_scope_persistence_and_revocation() {
         .unwrap();
     assert_eq!(cross_admin.status().as_u16(), 403);
 
-    // Invalid client_name -> 400; missing room -> 404; static client collision -> 409.
+    // Invalid client_name -> 400; out-of-scope missing room -> 403 (R3-3); static client collision -> 409.
     let bad_name = sb
         .http
         .post(format!("http://{}/v1/session-clients", sb.addr))
@@ -212,7 +212,7 @@ async fn session_client_provisioning_auth_scope_persistence_and_revocation() {
         .send()
         .await
         .unwrap();
-    assert_eq!(missing_room.status().as_u16(), 404);
+    assert_eq!(missing_room.status().as_u16(), 403);
 
     let static_collision = sb
         .http
@@ -514,7 +514,7 @@ async fn f1_scoped_admin_cannot_delete_cross_room_session_client() {
         .unwrap();
     let dev_token = created["token"].as_str().unwrap();
 
-    // Ops-scoped admin (`rooms = ["ops"], manage_rooms = true`) tries to DELETE `sess-dev` -> 403.
+    // Ops-scoped admin (`rooms = ["ops"]`) tries to DELETE `sess-dev` -> uniform 404 (R3-3).
     let denied = sb
         .http
         .delete(format!("http://{}/v1/session-clients/sess-dev", sb.addr))
@@ -522,7 +522,7 @@ async fn f1_scoped_admin_cannot_delete_cross_room_session_client() {
         .send()
         .await
         .unwrap();
-    assert_eq!(denied.status().as_u16(), 403);
+    assert_eq!(denied.status().as_u16(), 404);
 
     // `dev_token` MUST still work afterward.
     let fetch = sb
@@ -535,7 +535,15 @@ async fn f1_scoped_admin_cannot_delete_cross_room_session_client() {
     assert_eq!(fetch.status().as_u16(), 200);
 
     let audit_text = std::fs::read_to_string(&audit_path).unwrap();
-    assert!(audit_text.contains("session_client_revoke_denied"));
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "ops-admin"
+            && e["reason"] == "room_not_allowed"
+    }));
 }
 
 #[tokio::test]
@@ -1283,9 +1291,25 @@ rooms = ["ops"]
         .unwrap();
     assert_eq!(check_still_disabled.status().as_u16(), 401);
 
+    // T2: colliding record must be removed from session-clients.json on disk.
+    let sc_disk = std::fs::read_to_string(dir.path.join("session-clients.json")).unwrap();
+    let sc_json: Value = serde_json::from_str(&sc_disk).unwrap();
+    assert!(sc_json["clients"].get("sess-collide").is_none());
+
+    // T2: structured audit assertions.
     let audit_text = std::fs::read_to_string(&audit_path).unwrap();
-    assert!(audit_text.contains("static_config_client"));
-    assert!(audit_text.contains("session_client_collision_disabled"));
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "admin"
+            && e["reason"] == "static_config_client"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_collision_disabled" && e["client_name"] == "sess-collide"
+    }));
 }
 
 #[tokio::test]
@@ -1325,8 +1349,18 @@ manage_rooms = true
 
     // No session_client_created audit and no store record.
     let audit_text = std::fs::read_to_string(&audit_path).unwrap();
-    assert!(!audit_text.contains("session_client_created"));
-    assert!(audit_text.contains("missing_provision_capability"));
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(!events
+        .iter()
+        .any(|e| e["event"] == "session_client_created"));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "room-mgr"
+            && e["reason"] == "missing_provision_capability"
+    }));
     assert!(!dir.path.join("session-clients.json").exists());
 }
 
@@ -1522,7 +1556,7 @@ manage_rooms = true
         .unwrap();
     assert_eq!(del_no_cap.status().as_u16(), 403);
 
-    // 2. Caller with `provision_session_clients` for `dev` only -> 403, reason = room_not_allowed.
+    // 2. Caller with `provision_session_clients` for `dev` only -> uniform 404 (R3-3), audit reason = room_not_allowed.
     let del_wrong_room = sb
         .http
         .delete(format!("http://{}/v1/session-clients/sess-f3-4", sb.addr))
@@ -1530,7 +1564,7 @@ manage_rooms = true
         .send()
         .await
         .unwrap();
-    assert_eq!(del_wrong_room.status().as_u16(), 403);
+    assert_eq!(del_wrong_room.status().as_u16(), 404);
 
     // 3. Authorized caller (`prov-ops`) -> 200.
     let del_ok = sb
@@ -1559,10 +1593,12 @@ manage_rooms = true
     }));
 }
 
+// Note: exercises `sb.app.reload_auth(...)` directly (same handler as SIGHUP).
 #[tokio::test]
 async fn f3_5_sighup_revokes_provision_cap_without_revoking_existing_session_tokens() {
     let dir = TempDir::new("f3-5-sighup");
     let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
     let toml_before = format!(
         r#"
 room_cursors_path = {cursors:?}
@@ -1570,6 +1606,10 @@ room_cursors_path = {cursors:?}
 [[chat_room]]
 name = "ops"
 secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
 
 [[client]]
 name = "prov"
@@ -1579,9 +1619,11 @@ provision_session_clients = true
 "#,
         cursors = cursors_path.to_string_lossy(),
         ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
         prov = verifier("prov-tok"),
     );
-    let sb = start_sb(&toml_before, Audit::null()).await;
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml_before, audit).await;
 
     let created: Value = sb
         .http
@@ -1596,7 +1638,61 @@ provision_session_clients = true
         .unwrap();
     let sess_token = created["token"].as_str().unwrap().to_owned();
 
-    // SIGHUP revokes `provision_session_clients` from `prov`.
+    // 1. Reload shrinks `rooms` from ["ops"] to ["dev"] (keeps provision_session_clients = true).
+    let toml_shrunk = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "prov"
+token_sha256 = {prov:?}
+rooms = ["dev"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
+        prov = verifier("prov-tok"),
+    );
+    let cfg_shrunk = Config::parse(&toml_shrunk).unwrap();
+    sb.app.reload_auth(cfg_shrunk.auth, &cfg_shrunk.pty_attach);
+
+    // DELETE `sess-survive` (in `ops`, now outside shrunk allowlist) -> uniform 404 (R3-3),
+    // audit `room_not_allowed`, token still 200, and store record still present.
+    let del_shrunk = sb
+        .http
+        .delete(format!(
+            "http://{}/v1/session-clients/sess-survive",
+            sb.addr
+        ))
+        .bearer_auth("prov-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_shrunk.status().as_u16(), 404);
+
+    let still_ok_1 = sb
+        .http
+        .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+        .bearer_auth(&sess_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_ok_1.status().as_u16(), 200);
+
+    let sc_disk = std::fs::read_to_string(dir.path.join("session-clients.json")).unwrap();
+    let sc_json: Value = serde_json::from_str(&sc_disk).unwrap();
+    assert!(sc_json["clients"].get("sess-survive").is_some());
+
+    // 2. Reload revokes `provision_session_clients` from `prov`.
     let toml_after = format!(
         r#"
 room_cursors_path = {cursors:?}
@@ -1604,6 +1700,10 @@ room_cursors_path = {cursors:?}
 [[chat_room]]
 name = "ops"
 secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
 
 [[client]]
 name = "prov"
@@ -1613,12 +1713,13 @@ provision_session_clients = false
 "#,
         cursors = cursors_path.to_string_lossy(),
         ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
         prov = verifier("prov-tok"),
     );
     let cfg_after = Config::parse(&toml_after).unwrap();
     sb.app.reload_auth(cfg_after.auth, &cfg_after.pty_attach);
 
-    // New POST returns 403.
+    // New POST returns 403, and DELETE returns 403 (`missing_provision_capability`).
     let new_post = sb
         .http
         .post(format!("http://{}/v1/session-clients", sb.addr))
@@ -1629,13 +1730,344 @@ provision_session_clients = false
         .unwrap();
     assert_eq!(new_post.status().as_u16(), 403);
 
+    let del_after = sb
+        .http
+        .delete(format!(
+            "http://{}/v1/session-clients/sess-survive",
+            sb.addr
+        ))
+        .bearer_auth("prov-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_after.status().as_u16(), 403);
+
     // Already-issued session token MUST still work.
-    let still_ok = sb
+    let still_ok_2 = sb
         .http
         .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
         .bearer_auth(&sess_token)
         .send()
         .await
         .unwrap();
-    assert_eq!(still_ok.status().as_u16(), 200);
+    assert_eq!(still_ok_2.status().as_u16(), 200);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "prov"
+            && e["reason"] == "room_not_allowed"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "prov"
+            && e["reason"] == "missing_provision_capability"
+    }));
+}
+
+#[tokio::test]
+async fn r3_1_runtime_room_delete_and_restart_recreate_do_not_readmit_session_token() {
+    let dir = TempDir::new("r3-1-runtime");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "creator-a"
+token_sha256 = {ca:?}
+manage_rooms = true
+provision_session_clients = true
+
+[[client]]
+name = "creator-b"
+token_sha256 = {cb:?}
+manage_rooms = true
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        ca = verifier("creator-a-tok"),
+        cb = verifier("creator-b-tok"),
+    );
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    // 1. `creator-a` creates runtime room `rt-1` and provisions `sess-rt-1`.
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .json(&json!({ "name": "rt-1" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let c1: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .json(&json!({ "room": "rt-1", "client_name": "sess-rt-1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok1 = c1["token"].as_str().unwrap().to_owned();
+
+    // Archive and delete `rt-1` -> cascade-revokes `sess-rt-1`.
+    assert_eq!(
+        sb.http
+            .patch(format!("http://{}/rooms/rt-1", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .json(&json!({ "archived": true }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        sb.http
+            .delete(format!("http://{}/rooms/rt-1?confirm=rt-1", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // `creator-b` recreates same-named `rt-1` -> old `tok1` MUST be 401 and record absent.
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-b-tok")
+            .json(&json!({ "name": "rt-1" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/rt-1/messages?after=0", sb.addr))
+            .bearer_auth(&tok1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let sc_disk = std::fs::read_to_string(dir.path.join("session-clients.json")).unwrap();
+    let sc_json: Value = serde_json::from_str(&sc_disk).unwrap();
+    assert!(sc_json["clients"].get("sess-rt-1").is_none());
+
+    // 2. Restart case: provision `sess-rt-2` on `rt-1`, then restart switchboard ->
+    // `sess-rt-2` is pruned on startup, and recreating `rt-1` does NOT re-admit `tok2`.
+    let c2: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("creator-b-tok")
+        .json(&json!({ "room": "rt-1", "client_name": "sess-rt-2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok2 = c2["token"].as_str().unwrap().to_owned();
+
+    drop(sb);
+    let sb2 = start_sb(&toml, Audit::null()).await;
+    assert_eq!(
+        sb2.http
+            .post(format!("http://{}/rooms", sb2.addr))
+            .bearer_auth("creator-b-tok")
+            .json(&json!({ "name": "rt-1" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        sb2.http
+            .get(format!("http://{}/room/rt-1/messages?after=0", sb2.addr))
+            .bearer_auth(&tok2)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn r3_1_config_room_remove_readd_does_not_readmit_session_token() {
+    let dir = TempDir::new("r3-1-config");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml_with_dev = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = ["ops", "dev"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
+        admin = verifier(ADMIN_TOKEN),
+    );
+    let sb = start_sb(&toml_with_dev, Audit::null()).await;
+
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "dev", "client_name": "sess-dev-cfg" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok = created["token"].as_str().unwrap().to_owned();
+
+    // Reload removes `dev`.
+    let toml_no_dev = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        admin = verifier(ADMIN_TOKEN),
+    );
+    let cfg_no_dev = Config::parse(&toml_no_dev).unwrap();
+    sb.app.reload_auth(cfg_no_dev.auth, &cfg_no_dev.pty_attach);
+
+    // Reload re-adds `dev`.
+    let cfg_readd = Config::parse(&toml_with_dev).unwrap();
+    sb.app.reload_auth(cfg_readd.auth, &cfg_readd.pty_attach);
+
+    // Old token MUST still be 401.
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/dev/messages?after=0", sb.addr))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+}
+
+#[tokio::test]
+async fn r3_3_session_client_provisioning_existence_responses_are_indistinguishable() {
+    let dir = TempDir::new("r3-3-oracle");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let sb = start_sb(&test_config(&cursors_path), Audit::null()).await;
+
+    // Admin creates `sess-dev` in `dev`.
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/v1/session-clients", sb.addr))
+            .bearer_auth(ADMIN_TOKEN)
+            .json(&json!({ "room": "dev", "client_name": "sess-dev" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+
+    // 1. POST by `ops-admin` (`rooms = ["ops"]`):
+    // out-of-scope existing room (`dev`) vs out-of-scope non-existent room (`no-such-room`)
+    // MUST return identical status (403) and identical JSON error shape.
+    let post_existing = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(OPS_ADMIN_TOKEN)
+        .json(&json!({ "room": "dev", "client_name": "probe-1" }))
+        .send()
+        .await
+        .unwrap();
+    let post_missing = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(OPS_ADMIN_TOKEN)
+        .json(&json!({ "room": "no-such-room", "client_name": "probe-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_existing.status().as_u16(), 403);
+    assert_eq!(post_missing.status().as_u16(), 403);
+
+    // 2. DELETE by `ops-admin`:
+    // out-of-scope existing `sess-dev` vs non-existent `no-such-client`
+    // MUST return identical status (404) and identical error code.
+    let del_existing = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-dev", sb.addr))
+        .bearer_auth(OPS_ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    let del_missing = sb
+        .http
+        .delete(format!(
+            "http://{}/v1/session-clients/no-such-client",
+            sb.addr
+        ))
+        .bearer_auth(OPS_ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_existing.status().as_u16(), 404);
+    assert_eq!(del_missing.status().as_u16(), 404);
+    let j1: Value = del_existing.json().await.unwrap();
+    let j2: Value = del_missing.json().await.unwrap();
+    assert_eq!(j1["code"], j2["code"]);
 }

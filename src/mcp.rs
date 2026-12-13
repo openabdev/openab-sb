@@ -62,6 +62,8 @@ pub struct Mcp {
     pub reload_tx: watch::Sender<u64>,
     pub timeouts: Timeouts,
     pub audit: Audit,
+    pub session_clients: crate::session_clients::SessionClientStore,
+    pub auth_mutation: Arc<parking_lot::Mutex<()>>,
 }
 
 enum MemberTicket {
@@ -959,6 +961,14 @@ impl Mcp {
         };
         match self.chat.delete_runtime_room(name, confirm, &who.principal) {
             Ok(()) => {
+                crate::server::revoke_session_clients_for_room(
+                    &self.auth_mutation,
+                    &self.session_clients,
+                    &self.auth,
+                    &self.reload_tx,
+                    &self.audit,
+                    name,
+                );
                 self.audit.event(
                     "room_delete",
                     json!({

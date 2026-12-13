@@ -73,6 +73,7 @@ pub struct App {
     /// `true` once shutdown has begun.
     lifecycle: Arc<parking_lot::Mutex<bool>>,
     auth_mutation: Arc<parking_lot::Mutex<()>>,
+    disabled_session_clients: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     session_clients: SessionClientStore,
 }
 
@@ -88,11 +89,33 @@ impl App {
         let session_clients = SessionClientStore::open(session_clients_path.as_deref())?;
         let pty_map = pty_rooms_map(&config.pty_attach);
         let pty_names: std::collections::HashSet<String> = pty_map.keys().cloned().collect();
+        let disabled_session_clients =
+            Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
+        let static_rooms: std::collections::HashSet<&str> = config
+            .auth
+            .chat_rooms
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect();
+        prune_session_clients_for_removed_rooms(
+            &session_clients,
+            |room| static_rooms.contains(room),
+            &disabled_session_clients,
+            &audit,
+            "startup_orphan_room",
+        );
         let mut initial_auth = config.auth.clone();
-        merge_session_clients(&mut initial_auth, &session_clients, &pty_names, &audit);
-        let pty_rooms = Arc::new(RwLock::new(pty_map));
+        merge_session_clients(
+            &mut initial_auth,
+            &session_clients,
+            &pty_names,
+            &disabled_session_clients,
+            &audit,
+        );
         let auth = Arc::new(RwLock::new(initial_auth));
+        let pty_rooms = Arc::new(RwLock::new(pty_map));
         let (reload_tx, _) = tokio::sync::watch::channel(0u64);
+        let auth_mutation = Arc::new(parking_lot::Mutex::new(()));
         Ok(Self {
             mcp: Mcp {
                 hub,
@@ -103,13 +126,16 @@ impl App {
                 reload_tx,
                 timeouts: config.timeouts.clone(),
                 audit: audit.clone(),
+                session_clients: session_clients.clone(),
+                auth_mutation: auth_mutation.clone(),
             },
             auth,
             attachers: Arc::new(RwLock::new(Vec::new())),
             audit,
             chat,
             lifecycle: Arc::new(parking_lot::Mutex::new(false)),
-            auth_mutation: Arc::new(parking_lot::Mutex::new(())),
+            auth_mutation,
+            disabled_session_clients,
             session_clients,
         })
     }
@@ -200,18 +226,40 @@ impl App {
         // Chat rooms carry their own verifiers in the store: a room whose
         // secret changed or that was removed revokes every ticket and live
         // socket opened with the old secret (closed with `4003`).
-        for room in self.chat.reconcile(&auth.chat_rooms) {
+        let _auth_guard = self.auth_mutation.lock();
+        let revoked_rooms = self.chat.reconcile(&auth.chat_rooms);
+        for room in &revoked_rooms {
             self.audit
                 .event("chat_room_revoked", json!({ "room": room }));
         }
-        let _auth_guard = self.auth_mutation.lock();
+        let configured_rooms: std::collections::HashSet<&str> =
+            auth.chat_rooms.iter().map(|r| r.name.as_str()).collect();
+        let revoked_set: std::collections::HashSet<&str> =
+            revoked_rooms.iter().map(String::as_str).collect();
+        prune_session_clients_for_removed_rooms(
+            &self.session_clients,
+            |room| {
+                !revoked_set.contains(room)
+                    && (configured_rooms.contains(room) || self.chat.open_member(room).is_some())
+            },
+            &self.disabled_session_clients,
+            &self.audit,
+            "room_removed_on_reload",
+        );
         let pty_names: std::collections::HashSet<String> = pty_attach
             .iter()
             .map(|p| p.principal.name.clone())
             .collect();
         let mut auth = auth;
-        merge_session_clients(&mut auth, &self.session_clients, &pty_names, &self.audit);
+        merge_session_clients(
+            &mut auth,
+            &self.session_clients,
+            &pty_names,
+            &self.disabled_session_clients,
+            &self.audit,
+        );
         *self.auth.write() = auth;
+        drop(_auth_guard);
         // A running attacher holds an attach name, not a computer, so follow
         // the label: otherwise a same-verifier rename leaves the pod's CLI
         // asking for a computer that no longer exists.
@@ -984,6 +1032,14 @@ async fn rooms_delete(
         .delete_runtime_room(&name, &confirm, &client.principal.name)
     {
         Ok(()) => {
+            revoke_session_clients_for_room(
+                &app.auth_mutation,
+                &app.session_clients,
+                &app.auth,
+                &app.mcp.reload_tx,
+                &app.audit,
+                &name,
+            );
             app.audit.event(
                 "room_delete",
                 serde_json::json!({
@@ -1048,31 +1104,115 @@ async fn rooms_delete(
     }
 }
 
+pub(crate) fn revoke_session_clients_for_room(
+    auth_mutation: &parking_lot::Mutex<()>,
+    store: &SessionClientStore,
+    auth: &RwLock<Auth>,
+    reload_tx: &tokio::sync::watch::Sender<u64>,
+    audit: &Audit,
+    room: &str,
+) {
+    let _guard = auth_mutation.lock();
+    match store.delete_for_room(room) {
+        Ok(removed) if !removed.is_empty() => {
+            auth.write()
+                .clients
+                .retain(|c| c.session_room.as_deref() != Some(room));
+            reload_tx.send_modify(|seq| *seq += 1);
+            for rec in removed {
+                audit.event(
+                    "session_client_revoked",
+                    serde_json::json!({
+                        "principal": "system",
+                        "client_name": rec.client_name,
+                        "room": audit_room(&rec.room),
+                        "reason": "room_deleted",
+                    }),
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::error!(error = %err, room = %room, "failed to persist cascade revocation");
+        }
+    }
+}
+
+fn prune_session_clients_for_removed_rooms(
+    store: &SessionClientStore,
+    keep_room: impl Fn(&str) -> bool,
+    disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    audit: &Audit,
+    reason: &str,
+) {
+    match store.prune_where(|rec| keep_room(&rec.room)) {
+        Ok(removed) => {
+            for rec in removed {
+                audit.event(
+                    "session_client_revoked",
+                    serde_json::json!({
+                        "principal": "system",
+                        "client_name": rec.client_name,
+                        "room": audit_room(&rec.room),
+                        "reason": reason,
+                    }),
+                );
+            }
+        }
+        Err(err) => {
+            tracing::error!(error = %err, reason = %reason, "failed to prune orphan session clients");
+            let mut dis = disabled.lock();
+            for sc in store.clients() {
+                if sc.session_room.as_deref().is_some_and(|r| !keep_room(r)) {
+                    dis.insert(sc.principal.name);
+                }
+            }
+        }
+    }
+}
+
 fn merge_session_clients(
     auth: &mut Auth,
     store: &SessionClientStore,
     pty_names: &std::collections::HashSet<String>,
+    disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
     audit: &Audit,
 ) {
     for sc in store.clients() {
+        let already_disabled = disabled.lock().contains(&sc.principal.name);
         let collides = auth
             .clients
             .iter()
             .any(|existing| existing.principal.name == sc.principal.name)
             || pty_names.contains(&sc.principal.name);
-        if collides {
-            tracing::error!(
-                client_name = %sc.principal.name,
-                "disabling session client due to namespace collision on config load/reload"
-            );
-            let _ = store.delete(&sc.principal.name);
-            audit.event(
-                "session_client_collision_disabled",
-                serde_json::json!({
-                    "client_name": sc.principal.name,
-                    "room": sc.session_room.as_deref().map(audit_room),
-                }),
-            );
+        if collides || already_disabled {
+            disabled.lock().insert(sc.principal.name.clone());
+            match store.delete(&sc.principal.name) {
+                Ok(Some(_)) => {
+                    disabled.lock().remove(&sc.principal.name);
+                    tracing::error!(
+                        client_name = %sc.principal.name,
+                        "disabled session client due to namespace collision on config load/reload"
+                    );
+                    audit.event(
+                        "session_client_collision_disabled",
+                        serde_json::json!({
+                            "client_name": sc.principal.name,
+                            "room": sc.session_room.as_deref().map(audit_room),
+                        }),
+                    );
+                }
+                Ok(None) => {
+                    disabled.lock().remove(&sc.principal.name);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        client_name = %sc.principal.name,
+                        "failed to persist collision disable; keeping in-memory tombstone"
+                    );
+                }
+            }
         } else {
             auth.clients.push(sc);
         }
@@ -1129,16 +1269,6 @@ async fn session_clients_create(
         )
             .into_response();
     }
-    if app.chat.open_member(&req.room).is_none() {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({
-                "error": format!("room `{}` not found", req.room),
-                "code": "ROOM_NOT_FOUND",
-            })),
-        )
-            .into_response();
-    }
     if !caller_may_access_session_room(&app, &caller, &req.room) {
         app.audit.event(
             "session_client_create_denied",
@@ -1156,6 +1286,16 @@ async fn session_clients_create(
                     caller.principal.name, req.room
                 ),
                 "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    }
+    if app.chat.open_member(&req.room).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("room `{}` not found", req.room),
+                "code": "ROOM_NOT_FOUND",
             })),
         )
             .into_response();
@@ -1331,13 +1471,10 @@ async fn session_clients_delete(
             }),
         );
         return (
-            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
             Json(serde_json::json!({
-                "error": format!(
-                    "caller `{}` does not have access to room `{}`",
-                    caller.principal.name, target.room
-                ),
-                "code": "FORBIDDEN",
+                "error": format!("session client `{client_name}` not found"),
+                "code": "CLIENT_NOT_FOUND",
             })),
         )
             .into_response();
@@ -2464,6 +2601,75 @@ manage_rooms = true
         assert!(reload_done.load(std::sync::atomic::Ordering::SeqCst));
         assert!(app.auth.read().client_for(token).is_none());
         assert!(app.session_clients.get("sess-det").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collision_delete_persist_failure_stays_permanently_disabled() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("oab-r3-2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cursors_path = dir.join("room-cursors.json");
+        let audit_path = dir.join("audit.jsonl");
+
+        let toml_base = format!(
+            r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+            cursors = cursors_path.to_string_lossy(),
+            ops = Verifier::of_secret("ops-secret").render(),
+            admin = Verifier::of_secret("admin-secret").render(),
+        );
+        let cfg = Config::parse(&toml_base).unwrap();
+        let audit = Audit::open(Some(&audit_path), true).unwrap();
+        let app = App::open(&cfg, audit).unwrap();
+
+        let token = "oab_sc_r3_2_persist_fail_token";
+        let verifier = Verifier::of_secret(token).render();
+        let rec = app
+            .session_clients
+            .create("sess-r3-2".to_owned(), "ops".to_owned(), verifier)
+            .unwrap();
+        app.auth.write().clients.push(rec.to_client().unwrap());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let toml_collide = format!(
+            r#"
+{toml_base}
+
+[[client]]
+name = "sess-r3-2"
+token_sha256 = {static_tok:?}
+rooms = ["ops"]
+"#,
+            static_tok = Verifier::of_secret("static-override").render(),
+        );
+        let cfg_collide = Config::parse(&toml_collide).unwrap();
+        app.reload_auth(cfg_collide.auth, &cfg_collide.pty_attach);
+
+        let audit_after_fail = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(!audit_after_fail.contains("session_client_collision_disabled"));
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg_clean = Config::parse(&toml_base).unwrap();
+        app.reload_auth(cfg_clean.auth, &cfg_clean.pty_attach);
+
+        assert!(app.auth.read().client_for(token).is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
