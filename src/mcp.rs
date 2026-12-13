@@ -79,6 +79,17 @@ impl Mcp {
     /// Answer one JSON-RPC message for one caller on one computer. `None` = it
     /// was a notification.
     pub async fn handle(&self, who: &Caller, request: Value) -> Option<Value> {
+        self.handle_with_from(who, request, None).await
+    }
+
+    /// Answer one JSON-RPC message with an optional request-level default
+    /// sender allowlist (from `?from=`) for `room_fetch` / `room_poll`.
+    pub async fn handle_with_from(
+        &self,
+        who: &Caller,
+        request: Value,
+        default_from: Option<&[String]>,
+    ) -> Option<Value> {
         let Some(object) = request.as_object() else {
             return Some(rpc_error(
                 Value::Null,
@@ -104,7 +115,7 @@ impl Mcp {
             "initialize" => Some(self.initialize(who, id, &request)),
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => Some(self.tools_list(who, id, request).await),
-            "tools/call" => Some(self.tools_call(who, id, request).await),
+            "tools/call" => Some(self.tools_call(who, id, request, default_from).await),
             _ => Some(rpc_error(
                 id,
                 -32601,
@@ -388,7 +399,13 @@ impl Mcp {
         response
     }
 
-    async fn tools_call(&self, who: &Caller, id: Value, request: Value) -> Value {
+    async fn tools_call(
+        &self,
+        who: &Caller,
+        id: Value,
+        request: Value,
+        default_from: Option<&[String]>,
+    ) -> Value {
         let params = request.get("params");
         let Some(name) = params
             .and_then(|p| p.get("name"))
@@ -406,7 +423,9 @@ impl Mcp {
         }
 
         if is_room_tool(&name) {
-            return self.call_room_tool(who, id, &name, arguments).await;
+            return self
+                .call_room_tool(who, id, &name, arguments, default_from)
+                .await;
         }
 
         let Some(computer) = &who.computer else {
@@ -610,6 +629,7 @@ impl Mcp {
         id: Value,
         tool: &str,
         arguments: Option<&Value>,
+        default_from: Option<&[String]>,
     ) -> Value {
         let empty = Map::new();
         let args = arguments.and_then(Value::as_object).unwrap_or(&empty);
@@ -638,8 +658,11 @@ impl Mcp {
 
         match tool {
             ROOM_SEND_TOOL => self.call_room_send(who, id, room, args).await,
-            ROOM_FETCH_TOOL => self.call_room_fetch(who, id, room, args).await,
-            ROOM_POLL_TOOL => self.call_room_poll(who, id, room, args).await,
+            ROOM_FETCH_TOOL => {
+                self.call_room_fetch(who, id, room, args, default_from)
+                    .await
+            }
+            ROOM_POLL_TOOL => self.call_room_poll(who, id, room, args, default_from).await,
             _ => rpc_error(id, -32601, "unknown room tool"),
         }
     }
@@ -1097,6 +1120,17 @@ impl Mcp {
         tool_result(id, payload.to_string(), Some(payload), false)
     }
 
+    fn resolve_from_filter(
+        args: &Map<String, Value>,
+        default_from: Option<&[String]>,
+    ) -> Result<Option<Vec<String>>, &'static str> {
+        if args.contains_key("from") {
+            Self::parse_from_arg(args)
+        } else {
+            Ok(default_from.map(<[String]>::to_vec))
+        }
+    }
+
     fn parse_from_arg(args: &Map<String, Value>) -> Result<Option<Vec<String>>, &'static str> {
         let Some(raw) = args.get("from") else {
             return Ok(None);
@@ -1126,13 +1160,14 @@ impl Mcp {
         id: Value,
         room: &str,
         args: &Map<String, Value>,
+        default_from: Option<&[String]>,
     ) -> Value {
         for key in args.keys() {
             if !matches!(key.as_str(), "room" | "limit" | "from") {
                 return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
             }
         }
-        let from_filter = match Self::parse_from_arg(args) {
+        let from_filter = match Self::resolve_from_filter(args, default_from) {
             Ok(f) => f,
             Err(msg) => return rpc_error(id, -32602, msg),
         };
@@ -1196,13 +1231,14 @@ impl Mcp {
         id: Value,
         room: &str,
         args: &Map<String, Value>,
+        default_from: Option<&[String]>,
     ) -> Value {
         for key in args.keys() {
             if !matches!(key.as_str(), "room" | "wait_secs" | "from") {
                 return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
             }
         }
-        let from_filter = match Self::parse_from_arg(args) {
+        let from_filter = match Self::resolve_from_filter(args, default_from) {
             Ok(f) => f,
             Err(msg) => return rpc_error(id, -32602, msg),
         };
@@ -1370,4 +1406,46 @@ fn tool_result(id: Value, text: String, structured: Option<Value>, is_error: boo
         result["structuredContent"] = structured;
     }
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_from_filter_uses_default_when_arg_absent() {
+        let args = Map::new();
+        assert_eq!(Mcp::resolve_from_filter(&args, None), Ok(None));
+
+        let default = vec!["alice".to_owned(), "bob".to_owned()];
+        assert_eq!(
+            Mcp::resolve_from_filter(&args, Some(&default)),
+            Ok(Some(vec!["alice".to_owned(), "bob".to_owned()]))
+        );
+    }
+
+    #[test]
+    fn resolve_from_filter_arg_takes_precedence_over_default() {
+        let default = vec!["alice".to_owned(), "bob".to_owned()];
+
+        let mut override_args = Map::new();
+        override_args.insert("from".into(), json!(["eve"]));
+        assert_eq!(
+            Mcp::resolve_from_filter(&override_args, Some(&default)),
+            Ok(Some(vec!["eve".to_owned()]))
+        );
+
+        // Explicit empty array clears the query default.
+        let mut clear_args = Map::new();
+        clear_args.insert("from".into(), json!([]));
+        assert_eq!(
+            Mcp::resolve_from_filter(&clear_args, Some(&default)),
+            Ok(None)
+        );
+
+        // Invalid `from` argument still errors even when a query default is present.
+        let mut bad_args = Map::new();
+        bad_args.insert("from".into(), json!("eve"));
+        assert!(Mcp::resolve_from_filter(&bad_args, Some(&default)).is_err());
+    }
 }

@@ -487,8 +487,8 @@ Practical notes, each following from the design above:
 
 | Route | Auth | |
 |---|---|---|
-| `POST /mcp/{computer}` | client token | MCP for one computer; tool names unchanged |
-| `POST /mcp` | client token | exactly `/mcp/{default_computer}` |
+| `POST /mcp/{computer}` | client token | MCP for one computer; tool names unchanged; optional `?from=a,b` sets default sender allowlist for `room_fetch`/`room_poll` |
+| `POST /mcp` | client token | exactly `/mcp/{default_computer}`; optional `?from=a,b` sets default sender allowlist for `room_fetch`/`room_poll` |
 | `GET /computers` | client token | `[{ "name", "default", "attached", "ready" }]` for this caller's computers |
 | `GET /vm/attach` | computer secret | southbound WebSocket |
 | `GET /healthz` | none | liveness; never depends on a computer |
@@ -501,7 +501,7 @@ Practical notes, each following from the design above:
 | `DELETE /rooms/{name}` | client token | delete an archived runtime room (`?confirm=<name>` or JSON `{"confirm": "<name>"}`); MCP `room_poll`/`room_fetch` watchers get `ROOM_DELETED` terminal reset (HTTP `410 ROOM_DELETED` applies only to callers authenticating with a deleted room's secret; random-secret runtime rooms do not expose secrets to external HTTP watchers) |
 | `GET /room/{room}` | room secret | room metadata: `name`, `latest`, `epoch`, `count` (messages held). Also a connectivity and auth check |
 | `POST /room/{room}/messages` | room secret | post one message (JSON envelope, below) |
-| `GET /room/{room}/messages` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100), plus the room's `latest` id; `&wait=<s>` long-polls (below) |
+| `GET /room/{room}/messages` | room secret | messages after `?after=<id>` (`&limit=` up to 500, default 100, `&from=a,b` sender allowlist), plus the room's `latest` id; `&wait=<s>` long-polls (below) |
 | `GET /room/{room}/attach` | room secret | live WebSocket: backlog after `?after=<id>`, then new posts as they land; posts sent on the socket join the same log; `429` when the room has 32 live members |
 | `POST /chat/{room}/send` | room secret | **deprecated alias** of `POST /room/{room}/messages`, same handler and responses |
 | `GET /chat/{room}/fetch` | room secret | **deprecated alias** of `GET /room/{room}/messages`, same handler and responses |
