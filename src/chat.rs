@@ -202,9 +202,23 @@ pub struct Page {
     pub cursor: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomKind {
+    Static,
+    Runtime,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RoomIdentity {
+    pub kind: RoomKind,
+    pub instance_id: String,
+}
+
 struct Room {
     secret: Verifier,
     config_managed: bool,
+    instance_id: String,
     created_at: String,
     created_by: Option<String>,
     title: Option<String>,
@@ -230,6 +244,7 @@ impl Room {
         Self {
             secret,
             config_managed: true,
+            instance_id: "static".to_owned(),
             created_at: chrono::Utc::now().to_rfc3339(),
             created_by: None,
             title: None,
@@ -256,9 +271,12 @@ impl Room {
         let (live, _) = broadcast::channel(LIVE_CHANNEL);
         let random_secret =
             crate::auth::generate_secret().expect("OS entropy unavailable for runtime room");
+        let instance_id =
+            crate::auth::generate_secret().expect("OS entropy unavailable for runtime room");
         Self {
             secret: Verifier::of_secret(&random_secret),
             config_managed: false,
+            instance_id,
             created_at: chrono::Utc::now().to_rfc3339(),
             created_by: Some(created_by),
             title,
@@ -527,6 +545,7 @@ impl ChatStore {
                     room.secret = c.secret.clone();
                     room.config_managed = true;
                     if !config_managed {
+                        room.instance_id = "static".to_owned();
                         room.created_by = None;
                         room.archived = false;
                         room.title = None;
@@ -632,13 +651,27 @@ impl ChatStore {
         Ok(room.summary(name))
     }
 
-    pub fn delete_runtime_room(
-        &self,
+    pub fn room_identity(&self, name: &str) -> Option<RoomIdentity> {
+        let inner = self.inner.read();
+        if inner.closed {
+            return None;
+        }
+        inner.rooms.get(name).map(|room| RoomIdentity {
+            kind: if room.config_managed {
+                RoomKind::Static
+            } else {
+                RoomKind::Runtime
+            },
+            instance_id: room.instance_id.clone(),
+        })
+    }
+
+    fn validate_delete_runtime_room(
+        inner: &Inner,
         name: &str,
         confirm: &str,
         caller_name: &str,
     ) -> Result<(), DeleteRoomError> {
-        let mut inner = self.inner.write();
         if inner.closed {
             return Err(DeleteRoomError::Closed);
         }
@@ -657,6 +690,27 @@ impl ChatStore {
         if !room.archived {
             return Err(DeleteRoomError::NotArchived);
         }
+        Ok(())
+    }
+
+    pub fn check_delete_runtime_room(
+        &self,
+        name: &str,
+        confirm: &str,
+        caller_name: &str,
+    ) -> Result<(), DeleteRoomError> {
+        let inner = self.inner.read();
+        Self::validate_delete_runtime_room(&inner, name, confirm, caller_name)
+    }
+
+    pub fn delete_runtime_room(
+        &self,
+        name: &str,
+        confirm: &str,
+        caller_name: &str,
+    ) -> Result<(), DeleteRoomError> {
+        let mut inner = self.inner.write();
+        Self::validate_delete_runtime_room(&inner, name, confirm, caller_name)?;
         let removed = inner.rooms.remove(name).expect("checked above");
         inner.insert_tombstone(
             name.to_owned(),

@@ -568,8 +568,13 @@ impl Mcp {
         let Some((rooms, _)) = self.live_client_rooms(who) else {
             return false;
         };
-        rooms.contains(room)
-            || (!who.is_session && self.chat.is_runtime_creator(room, &who.principal))
+        if who.is_session {
+            let live_id = self.chat.room_identity(room);
+            return rooms.contains(room)
+                && live_id.is_some()
+                && live_id == who.session_room_identity;
+        }
+        rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
     }
 
     fn is_deleted_for_caller(&self, who: &Caller, room: &str) -> bool {
@@ -959,15 +964,36 @@ impl Mcp {
         let Some(confirm) = args.get("confirm").and_then(Value::as_str) else {
             return rpc_error(id, -32602, "`confirm` must be a string");
         };
+        let _auth_guard = self.auth_mutation.lock();
+        if let Err(err) = self
+            .chat
+            .check_delete_runtime_room(name, confirm, &who.principal)
+        {
+            return self.delete_room_error_result(who, id, name, err);
+        }
+        let revoked_sessions = match self.session_clients.delete_for_room(name) {
+            Ok(removed) => removed,
+            Err(err) => {
+                let payload = json!({
+                    "error": format!("failed to revoke room session clients: {err}"),
+                    "code": "INTERNAL_ERROR",
+                });
+                return tool_result(
+                    id,
+                    payload["error"].as_str().unwrap().to_owned(),
+                    Some(payload),
+                    true,
+                );
+            }
+        };
         match self.chat.delete_runtime_room(name, confirm, &who.principal) {
             Ok(()) => {
-                crate::server::revoke_session_clients_for_room(
-                    &self.auth_mutation,
-                    &self.session_clients,
+                crate::server::finish_room_session_revocation(
                     &self.auth,
                     &self.reload_tx,
                     &self.audit,
                     name,
+                    revoked_sessions,
                 );
                 self.audit.event(
                     "room_delete",
@@ -979,7 +1005,19 @@ impl Mcp {
                 let payload = json!({ "deleted": true, "room": name });
                 tool_result(id, payload.to_string(), Some(payload), false)
             }
-            Err(chat::DeleteRoomError::NotFound) => {
+            Err(err) => self.delete_room_error_result(who, id, name, err),
+        }
+    }
+
+    fn delete_room_error_result(
+        &self,
+        who: &Caller,
+        id: Value,
+        name: &str,
+        err: chat::DeleteRoomError,
+    ) -> Value {
+        match err {
+            chat::DeleteRoomError::NotFound => {
                 let payload = json!({ "error": format!("room `{name}` not found"), "code": "ROOM_NOT_FOUND" });
                 tool_result(
                     id,
@@ -988,7 +1026,7 @@ impl Mcp {
                     true,
                 )
             }
-            Err(chat::DeleteRoomError::ConfigManaged) => {
+            chat::DeleteRoomError::ConfigManaged => {
                 let payload = json!({
                     "error": format!("room `{name}` is managed by config and is read-only"),
                     "code": "ROOM_CONFIG_MANAGED",
@@ -1000,7 +1038,7 @@ impl Mcp {
                     true,
                 )
             }
-            Err(chat::DeleteRoomError::Forbidden) => {
+            chat::DeleteRoomError::Forbidden => {
                 self.audit.event(
                     "room_delete_denied",
                     json!({
@@ -1020,7 +1058,7 @@ impl Mcp {
                     true,
                 )
             }
-            Err(chat::DeleteRoomError::ConfirmationMismatch) => {
+            chat::DeleteRoomError::ConfirmationMismatch => {
                 let payload = json!({
                     "error": format!("confirm must echo room name `{name}`"),
                     "code": "CONFIRMATION_MISMATCH",
@@ -1032,7 +1070,7 @@ impl Mcp {
                     true,
                 )
             }
-            Err(chat::DeleteRoomError::NotArchived) => {
+            chat::DeleteRoomError::NotArchived => {
                 let payload = json!({
                     "error": format!("room `{name}` must be archived before deletion"),
                     "code": "ROOM_NOT_ARCHIVED",
@@ -1044,7 +1082,7 @@ impl Mcp {
                     true,
                 )
             }
-            Err(chat::DeleteRoomError::Closed) => {
+            chat::DeleteRoomError::Closed => {
                 tool_result(id, "switchboard is shutting down".to_owned(), None, true)
             }
         }

@@ -1368,6 +1368,7 @@ manage_rooms = true
 async fn f3_2_provision_capability_decoupled_from_manage_rooms() {
     let dir = TempDir::new("f3-2");
     let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
     let toml = format!(
         r#"
 room_cursors_path = {cursors:?}
@@ -1391,7 +1392,8 @@ provision_session_clients = true
         dev = verifier(DEV_ROOM_SECRET),
         prov = verifier("prov-ops-token"),
     );
-    let sb = start_sb(&toml, Audit::null()).await;
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
 
     // `ops` succeeds (201) even with manage_rooms = false.
     let ok_resp = sb
@@ -1414,12 +1416,29 @@ provision_session_clients = true
         .await
         .unwrap();
     assert_eq!(denied_resp.status().as_u16(), 403);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_created"
+            && e["principal"] == "prov-ops"
+            && e["client_name"] == "sess-ops-only"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "prov-ops"
+            && e["reason"] == "room_not_allowed"
+    }));
 }
 
 #[tokio::test]
 async fn f3_3_empty_rooms_denies_static_allows_self_created_runtime_denies_others() {
     let dir = TempDir::new("f3-3");
     let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
     let toml = format!(
         r#"
 room_cursors_path = {cursors:?}
@@ -1445,7 +1464,8 @@ provision_session_clients = true
         pa = verifier("prov-a-token"),
         pb = verifier("prov-b-token"),
     );
-    let sb = start_sb(&toml, Audit::null()).await;
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
 
     // 1. Static config room `ops` is denied (403) when `rooms = []`.
     let static_denied = sb
@@ -1489,6 +1509,27 @@ provision_session_clients = true
         .await
         .unwrap();
     assert_eq!(other_rt_denied.status().as_u16(), 403);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "prov-a"
+            && e["reason"] == "room_not_allowed"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_created"
+            && e["principal"] == "prov-a"
+            && e["client_name"] == "sess-rt-a"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "prov-b"
+            && e["reason"] == "room_not_allowed"
+    }));
 }
 
 #[tokio::test]
@@ -2070,4 +2111,309 @@ async fn r3_3_session_client_provisioning_existence_responses_are_indistinguisha
     let j1: Value = del_existing.json().await.unwrap();
     let j2: Value = del_missing.json().await.unwrap();
     assert_eq!(j1["code"], j2["code"]);
+}
+
+#[tokio::test]
+async fn r4_runtime_to_static_restart_does_not_readmit() {
+    let dir = TempDir::new("r4-1-rt-to-static");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml_rt = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "creator"
+token_sha256 = {creator:?}
+manage_rooms = true
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        creator = verifier("creator-tok"),
+    );
+    let sb = start_sb(&toml_rt, Audit::null()).await;
+
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-tok")
+            .json(&json!({ "name": "rt" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("creator-tok")
+        .json(&json!({ "room": "rt", "client_name": "sess-rt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok = created["token"].as_str().unwrap().to_owned();
+
+    // Shutdown and restart with `rt` added as a static [[chat_room]].
+    drop(sb);
+    let toml_static = format!(
+        r#"
+{toml_rt}
+
+[[chat_room]]
+name = "rt"
+secret_sha256 = {rt_sec:?}
+"#,
+        rt_sec = verifier("rt-static-secret"),
+    );
+    let sb2 = start_sb(&toml_static, Audit::null()).await;
+
+    // Old runtime session token MUST return 401 and record MUST be pruned.
+    assert_eq!(
+        sb2.http
+            .get(format!("http://{}/room/rt/messages?after=0", sb2.addr))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let sc_disk = std::fs::read_to_string(dir.path.join("session-clients.json")).unwrap();
+    let sc_json: Value = serde_json::from_str(&sc_disk).unwrap();
+    assert!(sc_json["clients"].get("sess-rt").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn r4_cascade_persist_failure_no_resurrect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("r4-2-cascade-fail");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "creator-a"
+token_sha256 = {ca:?}
+manage_rooms = true
+provision_session_clients = true
+
+[[client]]
+name = "creator-b"
+token_sha256 = {cb:?}
+manage_rooms = true
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        ca = verifier("creator-a-tok"),
+        cb = verifier("creator-b-tok"),
+    );
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    // --- Part 1: HTTP DELETE /rooms/{name} ---
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .json(&json!({ "name": "rt-http" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let c1: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .json(&json!({ "room": "rt-http", "client_name": "sess-http" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok_http = c1["token"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        sb.http
+            .patch(format!("http://{}/rooms/rt-http", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .json(&json!({ "archived": true }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Inject persist failure (0500 dir) -> HTTP DELETE /rooms/rt-http must fail (500) and NOT delete room.
+    std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let del_http_fail = sb
+        .http
+        .delete(format!("http://{}/rooms/rt-http?confirm=rt-http", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_http_fail.status().as_u16(), 500);
+
+    // Restore permissions -> DELETE succeeds -> creator-b recreates `rt-http` -> old token MUST be 401.
+    std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        sb.http
+            .delete(format!("http://{}/rooms/rt-http?confirm=rt-http", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-b-tok")
+            .json(&json!({ "name": "rt-http" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/rt-http/messages?after=0", sb.addr))
+            .bearer_auth(&tok_http)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // --- Part 2: MCP room_delete ---
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .json(&json!({ "name": "rt-mcp" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    let c2: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .json(&json!({ "room": "rt-mcp", "client_name": "sess-mcp-del" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok_mcp = c2["token"].as_str().unwrap().to_owned();
+
+    assert_eq!(
+        sb.http
+            .patch(format!("http://{}/rooms/rt-mcp", sb.addr))
+            .bearer_auth("creator-a-tok")
+            .json(&json!({ "archived": true }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    // Inject persist failure -> MCP room_delete must fail (isError: true).
+    std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let del_mcp_fail: Value = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": { "name": "room_delete", "arguments": { "name": "rt-mcp", "confirm": "rt-mcp" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(del_mcp_fail["result"]["isError"], true);
+
+    // Restore permissions -> MCP room_delete succeeds -> creator-b recreates `rt-mcp` -> old token MUST be 401.
+    std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let del_mcp_ok: Value = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "room_delete", "arguments": { "name": "rt-mcp", "confirm": "rt-mcp" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_ne!(del_mcp_ok["result"]["isError"], true, "{del_mcp_ok}");
+
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/rooms", sb.addr))
+            .bearer_auth("creator-b-tok")
+            .json(&json!({ "name": "rt-mcp" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/rt-mcp/messages?after=0", sb.addr))
+            .bearer_auth(&tok_mcp)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
 }

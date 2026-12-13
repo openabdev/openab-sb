@@ -91,27 +91,21 @@ impl App {
         let pty_names: std::collections::HashSet<String> = pty_map.keys().cloned().collect();
         let disabled_session_clients =
             Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
-        let static_rooms: std::collections::HashSet<&str> = config
-            .auth
-            .chat_rooms
-            .iter()
-            .map(|r| r.name.as_str())
-            .collect();
         prune_session_clients_for_removed_rooms(
             &session_clients,
-            |room| static_rooms.contains(room),
+            |rec| chat.room_identity(&rec.room).as_ref() == Some(&rec.room_identity()),
             &disabled_session_clients,
             &audit,
             "startup_orphan_room",
-        );
+        )?;
         let mut initial_auth = config.auth.clone();
-        merge_session_clients(
+        merge_session_clients_strict(
             &mut initial_auth,
             &session_clients,
             &pty_names,
             &disabled_session_clients,
             &audit,
-        );
+        )?;
         let auth = Arc::new(RwLock::new(initial_auth));
         let pty_rooms = Arc::new(RwLock::new(pty_map));
         let (reload_tx, _) = tokio::sync::watch::channel(0u64);
@@ -232,15 +226,13 @@ impl App {
             self.audit
                 .event("chat_room_revoked", json!({ "room": room }));
         }
-        let configured_rooms: std::collections::HashSet<&str> =
-            auth.chat_rooms.iter().map(|r| r.name.as_str()).collect();
         let revoked_set: std::collections::HashSet<&str> =
             revoked_rooms.iter().map(String::as_str).collect();
-        prune_session_clients_for_removed_rooms(
+        let _ = prune_session_clients_for_removed_rooms(
             &self.session_clients,
-            |room| {
-                !revoked_set.contains(room)
-                    && (configured_rooms.contains(room) || self.chat.open_member(room).is_some())
+            |rec| {
+                !revoked_set.contains(rec.room.as_str())
+                    && self.chat.room_identity(&rec.room).as_ref() == Some(&rec.room_identity())
             },
             &self.disabled_session_clients,
             &self.audit,
@@ -654,6 +646,10 @@ impl App {
             .cloned();
         if let Some(client) = session_client {
             if client.session_room.as_deref() == Some(room) {
+                let live_id = self.chat.room_identity(room);
+                if live_id.is_none() || live_id != client.session_room_identity {
+                    return Err(Box::new(unauthorized()));
+                }
                 if let Some(ticket) = self.chat.open_member(room) {
                     return Ok(OpenedTicket {
                         ticket,
@@ -716,6 +712,27 @@ impl App {
     /// socket closes with `1001` and every chat socket with `1001`. Waits for
     /// a reload that is already under way.
     pub fn shut_down(&self) {
+        {
+            let _auth_guard = self.auth_mutation.lock();
+            let pending: Vec<String> = self
+                .disabled_session_clients
+                .lock()
+                .iter()
+                .cloned()
+                .collect();
+            for name in pending {
+                if let Ok(Some(rec)) = self.session_clients.delete(&name) {
+                    self.disabled_session_clients.lock().remove(&name);
+                    self.audit.event(
+                        "session_client_collision_disabled",
+                        serde_json::json!({
+                            "client_name": rec.client_name,
+                            "room": audit_room(&rec.room),
+                        }),
+                    );
+                }
+            }
+        }
         let mut shutting_down = self.lifecycle.lock();
         *shutting_down = true;
         self.mcp.hub.close_all(crate::hub::close_code::GOING_AWAY);
@@ -1027,18 +1044,37 @@ async fn rooms_delete(
             .and_then(|b| b.confirm)
     };
     let confirm = query.confirm.or(body_confirm).unwrap_or_default();
+    let _auth_guard = app.auth_mutation.lock();
+    if let Err(err) = app
+        .chat
+        .check_delete_runtime_room(&name, &confirm, &client.principal.name)
+    {
+        return delete_room_error_response(&app, &client.principal.name, &name, err);
+    }
+    let revoked_sessions = match app.session_clients.delete_for_room(&name) {
+        Ok(removed) => removed,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to revoke room session clients: {err}"),
+                    "code": "INTERNAL_ERROR",
+                })),
+            )
+                .into_response();
+        }
+    };
     match app
         .chat
         .delete_runtime_room(&name, &confirm, &client.principal.name)
     {
         Ok(()) => {
-            revoke_session_clients_for_room(
-                &app.auth_mutation,
-                &app.session_clients,
+            finish_room_session_revocation(
                 &app.auth,
                 &app.mcp.reload_tx,
                 &app.audit,
                 &name,
+                revoked_sessions,
             );
             app.audit.event(
                 "room_delete",
@@ -1049,12 +1085,23 @@ async fn rooms_delete(
             );
             Json(serde_json::json!({ "deleted": true, "room": name })).into_response()
         }
-        Err(chat::DeleteRoomError::NotFound) => (
+        Err(err) => delete_room_error_response(&app, &client.principal.name, &name, err),
+    }
+}
+
+fn delete_room_error_response(
+    app: &App,
+    principal: &str,
+    name: &str,
+    err: chat::DeleteRoomError,
+) -> Response {
+    match err {
+        chat::DeleteRoomError::NotFound => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("room `{name}` not found"), "code": "ROOM_NOT_FOUND" })),
         )
             .into_response(),
-        Err(chat::DeleteRoomError::ConfigManaged) => (
+        chat::DeleteRoomError::ConfigManaged => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": format!("room `{name}` is managed by config and is read-only"),
@@ -1062,25 +1109,25 @@ async fn rooms_delete(
             })),
         )
             .into_response(),
-        Err(chat::DeleteRoomError::Forbidden) => {
+        chat::DeleteRoomError::Forbidden => {
             app.audit.event(
                 "room_delete_denied",
                 serde_json::json!({
-                    "principal": client.principal.name,
-                    "room": audit_room(&name),
+                    "principal": principal,
+                    "room": audit_room(name),
                     "reason": "not_room_creator",
                 }),
             );
             (
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
-                    "error": format!("caller `{}` is not the creator of room `{name}`", client.principal.name),
+                    "error": format!("caller `{principal}` is not the creator of room `{name}`"),
                     "code": "FORBIDDEN",
                 })),
             )
                 .into_response()
         }
-        Err(chat::DeleteRoomError::ConfirmationMismatch) => (
+        chat::DeleteRoomError::ConfirmationMismatch => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!("confirm must echo room name `{name}`"),
@@ -1088,7 +1135,7 @@ async fn rooms_delete(
             })),
         )
             .into_response(),
-        Err(chat::DeleteRoomError::NotArchived) => (
+        chat::DeleteRoomError::NotArchived => (
             StatusCode::CONFLICT,
             Json(serde_json::json!({
                 "error": format!("room `{name}` must be archived before deletion"),
@@ -1096,7 +1143,7 @@ async fn rooms_delete(
             })),
         )
             .into_response(),
-        Err(chat::DeleteRoomError::Closed) => (
+        chat::DeleteRoomError::Closed => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": "switchboard is shutting down", "code": "SHUTTING_DOWN" })),
         )
@@ -1104,49 +1151,48 @@ async fn rooms_delete(
     }
 }
 
-pub(crate) fn revoke_session_clients_for_room(
-    auth_mutation: &parking_lot::Mutex<()>,
-    store: &SessionClientStore,
+pub(crate) fn finish_room_session_revocation(
     auth: &RwLock<Auth>,
     reload_tx: &tokio::sync::watch::Sender<u64>,
     audit: &Audit,
     room: &str,
+    removed: Vec<crate::session_clients::SessionClientRecord>,
 ) {
-    let _guard = auth_mutation.lock();
-    match store.delete_for_room(room) {
-        Ok(removed) if !removed.is_empty() => {
-            auth.write()
-                .clients
-                .retain(|c| c.session_room.as_deref() != Some(room));
-            reload_tx.send_modify(|seq| *seq += 1);
-            for rec in removed {
-                audit.event(
-                    "session_client_revoked",
-                    serde_json::json!({
-                        "principal": "system",
-                        "client_name": rec.client_name,
-                        "room": audit_room(&rec.room),
-                        "reason": "room_deleted",
-                    }),
-                );
-            }
-        }
-        Ok(_) => {}
-        Err(err) => {
-            tracing::error!(error = %err, room = %room, "failed to persist cascade revocation");
-        }
+    if removed.is_empty() {
+        return;
+    }
+    auth.write()
+        .clients
+        .retain(|c| c.session_room.as_deref() != Some(room));
+    reload_tx.send_modify(|seq| *seq += 1);
+    for rec in removed {
+        audit.event(
+            "session_client_revoked",
+            serde_json::json!({
+                "principal": "system",
+                "client_name": rec.client_name,
+                "room": audit_room(&rec.room),
+                "reason": "room_deleted",
+            }),
+        );
     }
 }
 
 fn prune_session_clients_for_removed_rooms(
     store: &SessionClientStore,
-    keep_room: impl Fn(&str) -> bool,
+    keep_rec: impl Fn(&crate::session_clients::SessionClientRecord) -> bool,
     disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
     audit: &Audit,
     reason: &str,
-) {
-    match store.prune_where(|rec| keep_room(&rec.room)) {
+) -> anyhow::Result<()> {
+    match store.prune_where(keep_rec) {
         Ok(removed) => {
+            if !removed.is_empty() {
+                let mut dis = disabled.lock();
+                for rec in &removed {
+                    dis.remove(&rec.client_name);
+                }
+            }
             for rec in removed {
                 audit.event(
                     "session_client_revoked",
@@ -1158,17 +1204,27 @@ fn prune_session_clients_for_removed_rooms(
                     }),
                 );
             }
+            Ok(())
         }
         Err(err) => {
             tracing::error!(error = %err, reason = %reason, "failed to prune orphan session clients");
             let mut dis = disabled.lock();
             for sc in store.clients() {
-                if sc.session_room.as_deref().is_some_and(|r| !keep_room(r)) {
-                    dis.insert(sc.principal.name);
-                }
+                dis.insert(sc.principal.name);
             }
+            Err(err)
         }
     }
+}
+
+fn merge_session_clients_strict(
+    auth: &mut Auth,
+    store: &SessionClientStore,
+    pty_names: &std::collections::HashSet<String>,
+    disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    audit: &Audit,
+) -> anyhow::Result<()> {
+    merge_session_clients_inner(auth, store, pty_names, disabled, audit, true)
 }
 
 fn merge_session_clients(
@@ -1178,6 +1234,17 @@ fn merge_session_clients(
     disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
     audit: &Audit,
 ) {
+    let _ = merge_session_clients_inner(auth, store, pty_names, disabled, audit, false);
+}
+
+fn merge_session_clients_inner(
+    auth: &mut Auth,
+    store: &SessionClientStore,
+    pty_names: &std::collections::HashSet<String>,
+    disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    audit: &Audit,
+    fail_on_persist_err: bool,
+) -> anyhow::Result<()> {
     for sc in store.clients() {
         let already_disabled = disabled.lock().contains(&sc.principal.name);
         let collides = auth
@@ -1211,12 +1278,16 @@ fn merge_session_clients(
                         client_name = %sc.principal.name,
                         "failed to persist collision disable; keeping in-memory tombstone"
                     );
+                    if fail_on_persist_err {
+                        return Err(err);
+                    }
                 }
             }
         } else {
             auth.clients.push(sc);
         }
     }
+    Ok(())
 }
 
 fn caller_may_access_session_room(app: &App, caller: &Client, room: &str) -> bool {
@@ -1269,6 +1340,25 @@ async fn session_clients_create(
         )
             .into_response();
     }
+
+    let secret = match crate::auth::generate_secret() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to mint session token: {err}"),
+                    "code": "INTERNAL_ERROR",
+                })),
+            )
+                .into_response();
+        }
+    };
+    let token = format!("oab_sc_{secret}");
+    let verifier = Verifier::of_secret(&token);
+    let token_sha256 = verifier.render();
+
+    let _auth_guard = app.auth_mutation.lock();
     if !caller_may_access_session_room(&app, &caller, &req.room) {
         app.audit.event(
             "session_client_create_denied",
@@ -1290,7 +1380,7 @@ async fn session_clients_create(
         )
             .into_response();
     }
-    if app.chat.open_member(&req.room).is_none() {
+    let Some(room_identity) = app.chat.room_identity(&req.room) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
@@ -1299,26 +1389,7 @@ async fn session_clients_create(
             })),
         )
             .into_response();
-    }
-
-    let secret = match crate::auth::generate_secret() {
-        Ok(s) => s,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({
-                    "error": format!("failed to mint session token: {err}"),
-                    "code": "INTERNAL_ERROR",
-                })),
-            )
-                .into_response();
-        }
     };
-    let token = format!("oab_sc_{secret}");
-    let verifier = Verifier::of_secret(&token);
-    let token_sha256 = verifier.render();
-
-    let _auth_guard = app.auth_mutation.lock();
     if app
         .auth
         .read()
@@ -1337,33 +1408,34 @@ async fn session_clients_create(
             .into_response();
     }
 
-    let record =
-        match app
-            .session_clients
-            .create(req.client_name.clone(), req.room.clone(), token_sha256)
-        {
-            Ok(rec) => rec,
-            Err(CreateSessionClientError::AlreadyExists) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "error": format!("client `{}` already exists", req.client_name),
-                        "code": "CLIENT_NAME_TAKEN",
-                    })),
-                )
-                    .into_response();
-            }
-            Err(CreateSessionClientError::Io(err)) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(serde_json::json!({
-                        "error": format!("failed to persist session client: {err}"),
-                        "code": "INTERNAL_ERROR",
-                    })),
-                )
-                    .into_response();
-            }
-        };
+    let record = match app.session_clients.create(
+        req.client_name.clone(),
+        req.room.clone(),
+        room_identity,
+        token_sha256,
+    ) {
+        Ok(rec) => rec,
+        Err(CreateSessionClientError::AlreadyExists) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("client `{}` already exists", req.client_name),
+                    "code": "CLIENT_NAME_TAKEN",
+                })),
+            )
+                .into_response();
+        }
+        Err(CreateSessionClientError::Io(err)) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to persist session client: {err}"),
+                    "code": "INTERNAL_ERROR",
+                })),
+            )
+                .into_response();
+        }
+    };
 
     let new_client = match record.to_client() {
         Ok(c) => c,
@@ -2115,11 +2187,13 @@ fn session_ticket_still_valid(app: &App, room: &str, session_verifier: Option<&V
     let Some(verifier) = session_verifier else {
         return true;
     };
-    app.auth
-        .read()
-        .clients
-        .iter()
-        .any(|c| c.session_room.as_deref() == Some(room) && c.token.matches(verifier))
+    let live_id = app.chat.room_identity(room);
+    live_id.is_some()
+        && app.auth.read().clients.iter().any(|c| {
+            c.session_room.as_deref() == Some(room)
+                && c.session_room_identity == live_id
+                && c.token.matches(verifier)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2569,7 +2643,12 @@ manage_rooms = true
         let verifier = Verifier::of_secret(token).render();
         let rec = app
             .session_clients
-            .create("sess-det".to_owned(), "ops".to_owned(), verifier)
+            .create(
+                "sess-det".to_owned(),
+                "ops".to_owned(),
+                app.chat.room_identity("ops").unwrap(),
+                verifier,
+            )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
 
@@ -2642,7 +2721,12 @@ provision_session_clients = true
         let verifier = Verifier::of_secret(token).render();
         let rec = app
             .session_clients
-            .create("sess-r3-2".to_owned(), "ops".to_owned(), verifier)
+            .create(
+                "sess-r3-2".to_owned(),
+                "ops".to_owned(),
+                app.chat.room_identity("ops").unwrap(),
+                verifier,
+            )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
 
@@ -2670,6 +2754,133 @@ rooms = ["ops"]
         app.reload_auth(cfg_clean.auth, &cfg_clean.pty_attach);
 
         assert!(app.auth.read().client_for(token).is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r4_collision_tombstone_survives_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("oab-r4-4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cursors_path = dir.join("room-cursors.json");
+
+        let toml_base = format!(
+            r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+            cursors = cursors_path.to_string_lossy(),
+            ops = Verifier::of_secret("ops-secret").render(),
+            admin = Verifier::of_secret("admin-secret").render(),
+        );
+        let cfg = Config::parse(&toml_base).unwrap();
+        let app = App::open(&cfg, Audit::null()).unwrap();
+
+        let token = "oab_sc_r4_4_restart_token";
+        let verifier = Verifier::of_secret(token).render();
+        let rec = app
+            .session_clients
+            .create(
+                "sess-r4-4".to_owned(),
+                "ops".to_owned(),
+                app.chat.room_identity("ops").unwrap(),
+                verifier,
+            )
+            .unwrap();
+        app.auth.write().clients.push(rec.to_client().unwrap());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let toml_collide = format!(
+            r#"
+{toml_base}
+
+[[client]]
+name = "sess-r4-4"
+token_sha256 = {static_tok:?}
+rooms = ["ops"]
+"#,
+            static_tok = Verifier::of_secret("static-override").render(),
+        );
+        let cfg_collide = Config::parse(&toml_collide).unwrap();
+        app.reload_auth(cfg_collide.auth, &cfg_collide.pty_attach);
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        app.shut_down();
+        drop(app);
+
+        let app2 = App::open(&cfg, Audit::null()).unwrap();
+        assert!(app2.auth.read().client_for(token).is_none());
+        assert!(app2.session_clients.get("sess-r4-4").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r4_3_post_and_room_delete_serialization() {
+        let dir = std::env::temp_dir().join(format!("oab-r4-3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cursors_path = dir.join("room-cursors.json");
+
+        let toml = format!(
+            r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "creator"
+token_sha256 = {creator:?}
+manage_rooms = true
+provision_session_clients = true
+"#,
+            cursors = cursors_path.to_string_lossy(),
+            ops = Verifier::of_secret("ops-secret").render(),
+            creator = Verifier::of_secret("creator-secret").render(),
+        );
+        let cfg = Config::parse(&toml).unwrap();
+        let app = App::open(&cfg, Audit::null()).unwrap();
+        app.chat
+            .create_runtime_room("rt-race", "creator", None, None)
+            .unwrap();
+        app.chat
+            .update_runtime_room("rt-race", "creator", None, None, Some(true))
+            .unwrap();
+
+        let guard = app.auth_mutation.lock();
+        let app_bg = app.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            let _g = app_bg.auth_mutation.lock();
+            app_bg.chat.room_identity("rt-race")
+        });
+
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+
+        app.chat
+            .delete_runtime_room("rt-race", "rt-race", "creator")
+            .unwrap();
+        drop(guard);
+
+        let seen_identity = handle.join().unwrap();
+        assert!(seen_identity.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

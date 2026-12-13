@@ -19,11 +19,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct SessionClientRecord {
     pub client_name: String,
     pub room: String,
+    pub room_kind: crate::chat::RoomKind,
+    pub room_instance_id: String,
     pub token_sha256: String,
     pub created_at: u64,
 }
 
 impl SessionClientRecord {
+    pub fn room_identity(&self) -> crate::chat::RoomIdentity {
+        crate::chat::RoomIdentity {
+            kind: self.room_kind,
+            instance_id: self.room_instance_id.clone(),
+        }
+    }
+
     pub fn to_client(&self) -> Result<Client> {
         let token = Verifier::parse(&self.token_sha256).with_context(|| {
             format!("invalid verifier for session client `{}`", self.client_name)
@@ -40,6 +49,7 @@ impl SessionClientRecord {
             },
             token,
             session_room: Some(self.room.clone()),
+            session_room_identity: Some(self.room_identity()),
         })
     }
 }
@@ -148,6 +158,7 @@ impl SessionClientStore {
         &self,
         client_name: String,
         room: String,
+        room_identity: crate::chat::RoomIdentity,
         token_sha256: String,
     ) -> std::result::Result<SessionClientRecord, CreateSessionClientError> {
         let mut guard = self.inner.lock();
@@ -161,6 +172,8 @@ impl SessionClientStore {
         let record = SessionClientRecord {
             client_name: client_name.clone(),
             room,
+            room_kind: room_identity.kind,
+            room_instance_id: room_identity.instance_id,
             token_sha256,
             created_at,
         };
@@ -269,7 +282,15 @@ mod tests {
         let token = format!("oab_sc_{}", generate_secret().unwrap());
         let verifier = Verifier::of_secret(&token).render();
         let rec = store
-            .create("sess-1".to_owned(), "ops".to_owned(), verifier.clone())
+            .create(
+                "sess-1".to_owned(),
+                "ops".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "static".to_owned(),
+                },
+                verifier.clone(),
+            )
             .unwrap();
         assert_eq!(rec.client_name, "sess-1");
         assert_eq!(rec.room, "ops");
@@ -282,7 +303,15 @@ mod tests {
 
         // Duplicate create fails with AlreadyExists.
         assert!(matches!(
-            store.create("sess-1".to_owned(), "ops".to_owned(), verifier),
+            store.create(
+                "sess-1".to_owned(),
+                "ops".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "static".to_owned()
+                },
+                verifier
+            ),
             Err(CreateSessionClientError::AlreadyExists)
         ));
 
@@ -314,7 +343,15 @@ mod tests {
         let store = SessionClientStore::open(Some(&path)).unwrap();
         let verifier = Verifier::of_secret("tok").render();
         store
-            .create("sess-fail".to_owned(), "ops".to_owned(), verifier)
+            .create(
+                "sess-fail".to_owned(),
+                "ops".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "static".to_owned(),
+                },
+                verifier,
+            )
             .unwrap();
 
         fn fail_sync(_parent: &Path) -> Result<()> {
