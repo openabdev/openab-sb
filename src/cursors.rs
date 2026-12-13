@@ -69,32 +69,20 @@ impl CursorStore {
         let Some(path) = path else {
             return Ok(Self::in_memory());
         };
-        crate::persist::ensure_private_parent_dir(path, "cursor")?;
-        let data = if path.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                    .with_context(|| format!("setting permissions on {}", path.display()))?;
-            }
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading room cursors from {}", path.display()))?;
-            if text.trim().is_empty() {
-                CursorFile::default()
-            } else {
+        let data = match crate::persist::read_private_file_if_exists(path, "room cursors")? {
+            Some(text) if !text.trim().is_empty() => {
                 let parsed: CursorFile = serde_json::from_str(&text)
-                    .with_context(|| format!("parsing room cursors in {}", path.display()))?;
+                    .with_context(|| format!("parsing room cursors from {}", path.display()))?;
                 if parsed.version != 1 {
                     bail!(
-                        "unsupported room cursors version {} in {}",
+                        "unsupported room cursor file version {} in {}",
                         parsed.version,
                         path.display()
                     );
                 }
                 parsed
             }
-        } else {
-            CursorFile::default()
+            _ => CursorFile::default(),
         };
         Ok(Self {
             inner: Arc::new(Mutex::new(CursorState {

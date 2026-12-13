@@ -35,6 +35,7 @@ impl SessionClientRecord {
                 default_computer: None,
                 rooms: BTreeSet::from([self.room.clone()]),
                 manage_rooms: false,
+                provision_session_clients: false,
                 max_inflight: None,
             },
             token,
@@ -88,10 +89,8 @@ impl SessionClientStore {
         let Some(path) = path else {
             return Ok(Self::in_memory());
         };
-        crate::persist::ensure_private_parent_dir(path, "session clients")?;
-
-        let data = match std::fs::read_to_string(path) {
-            Ok(text) => {
+        let data = match crate::persist::read_private_file_if_exists(path, "session clients")? {
+            Some(text) if !text.trim().is_empty() => {
                 let parsed: SessionClientsFile = serde_json::from_str(&text)
                     .with_context(|| format!("parsing session clients file {}", path.display()))?;
                 if parsed.version != 1 {
@@ -119,13 +118,8 @@ impl SessionClientStore {
                 }
                 parsed
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => SessionClientsFile::default(),
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("reading session clients file {}", path.display()));
-            }
+            _ => SessionClientsFile::default(),
         };
-
         Ok(Self {
             inner: Arc::new(Mutex::new(StoreState {
                 path: Some(path.to_path_buf()),
@@ -196,6 +190,31 @@ impl SessionClientStore {
         }
         Ok(Some(removed))
     }
+
+    #[cfg(test)]
+    fn delete_with_dir_sync(
+        &self,
+        client_name: &str,
+        sync_dir: fn(&Path) -> Result<()>,
+    ) -> Result<Option<SessionClientRecord>> {
+        let mut guard = self.inner.lock();
+        let Some(removed) = guard.data.clients.remove(client_name) else {
+            return Ok(None);
+        };
+        if let Some(path) = guard.path.clone() {
+            if let Err(err) = crate::persist::write_atomic_json_with_dir_sync(
+                &path,
+                &guard.data,
+                "session-clients.json",
+                "session clients",
+                sync_dir,
+            ) {
+                guard.data.clients.insert(client_name.to_owned(), removed);
+                return Err(err);
+            }
+        }
+        Ok(Some(removed))
+    }
 }
 
 fn write_atomic(path: &Path, data: &SessionClientsFile) -> Result<()> {
@@ -249,6 +268,58 @@ mod tests {
         assert!(reopened.delete("sess-1").unwrap().is_none());
         let reopened2 = SessionClientStore::open(Some(&path)).unwrap();
         assert!(reopened2.clients().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delete_does_not_rollback_when_parent_dir_fsync_fails() {
+        let dir = std::env::temp_dir().join(format!("oab-sc-fsync-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("session-clients.json");
+
+        let store = SessionClientStore::open(Some(&path)).unwrap();
+        let verifier = Verifier::of_secret("tok").render();
+        store
+            .create("sess-fail".to_owned(), "ops".to_owned(), verifier)
+            .unwrap();
+
+        fn fail_sync(_parent: &Path) -> Result<()> {
+            anyhow::bail!("injected parent dir fsync failure")
+        }
+
+        let removed = store.delete_with_dir_sync("sess-fail", fail_sync).unwrap();
+        assert!(removed.is_some());
+        // In-memory state must stay deleted (not rolled back) and agree with disk.
+        assert!(store.get("sess-fail").is_none());
+        let reopened = SessionClientStore::open(Some(&path)).unwrap();
+        assert!(reopened.get("sess-fail").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preexisting_0644_file_is_tightened_to_0600_on_open() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("oab-sc-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-clients.json");
+
+        std::fs::write(&path, r#"{"version":1,"clients":{}}"#).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _store = SessionClientStore::open(Some(&path)).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

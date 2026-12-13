@@ -101,6 +101,8 @@ struct RawClient {
     rooms: Vec<String>,
     #[serde(default)]
     manage_rooms: bool,
+    #[serde(default)]
+    provision_session_clients: bool,
     max_inflight: Option<usize>,
 }
 
@@ -246,6 +248,8 @@ pub struct Principal {
     pub rooms: BTreeSet<String>,
     /// Whether this client can create and manage runtime-created rooms (#53).
     pub manage_rooms: bool,
+    /// Whether this client can provision/revoke session-scoped room clients (#50).
+    pub provision_session_clients: bool,
     /// This caller's in-flight cap on one computer. `None` = half the live
     /// socket's `max_inflight`, rounded up.
     pub max_inflight: Option<usize>,
@@ -266,6 +270,7 @@ impl Principal {
                     tools: Some(tools.clone()),
                     rooms: self.rooms.clone(),
                     manage_rooms: self.manage_rooms,
+                    provision_session_clients: self.provision_session_clients,
                     max_inflight: self.max_inflight,
                     wildcard: self.computers.is_any(),
                     client_token: None,
@@ -281,6 +286,7 @@ impl Principal {
                         tools: Some(tools.clone()),
                         rooms: self.rooms.clone(),
                         manage_rooms: self.manage_rooms,
+                        provision_session_clients: self.provision_session_clients,
                         max_inflight: self.max_inflight,
                         wildcard: self.computers.is_any(),
                         client_token: None,
@@ -293,6 +299,7 @@ impl Principal {
                     tools: None,
                     rooms: self.rooms.clone(),
                     manage_rooms: self.manage_rooms,
+                    provision_session_clients: self.provision_session_clients,
                     max_inflight: self.max_inflight,
                     wildcard: false,
                     client_token: None,
@@ -312,6 +319,7 @@ pub struct Caller {
     pub tools: Option<ToolAllow>,
     pub rooms: BTreeSet<String>,
     pub manage_rooms: bool,
+    pub provision_session_clients: bool,
     pub max_inflight: Option<usize>,
     /// The principal's `computers` is `"*"`.
     pub wildcard: bool,
@@ -593,7 +601,7 @@ impl Config {
                 }
                 (None, Some(map)) => ComputerAccess::parse(map, &owner)?,
                 (None, None) => {
-                    if rooms.is_empty() && !c.manage_rooms {
+                    if rooms.is_empty() && !c.manage_rooms && !c.provision_session_clients {
                         bail!(
                             "{owner}: no `computers` and no `rooms`; name at least one computer \
                              and its tools (or {{ \"*\" = [\"*\"] }}), or list `rooms`"
@@ -612,6 +620,7 @@ impl Config {
                     default_computer,
                     rooms,
                     manage_rooms: c.manage_rooms,
+                    provision_session_clients: c.provision_session_clients,
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
                 },
                 token,
@@ -689,6 +698,7 @@ impl Config {
                     default_computer,
                     rooms,
                     manage_rooms: false,
+                    provision_session_clients: false,
                     max_inflight: in_flight_cap(p.max_inflight, &owner)?,
                 },
                 url: p.url,
@@ -1559,7 +1569,24 @@ rooms = ["ops"]
             .resolve(None)
             .unwrap();
         assert!(creator.manage_rooms);
+        assert!(!creator.provision_session_clients);
         assert!(creator.rooms.is_empty());
         assert!(creator.computer.is_none());
+    }
+
+    #[test]
+    fn provision_session_clients_defaults_false_and_allows_provision_only_client() {
+        let text = format!(
+            "[[computer]]\nname = \"m1\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"prov\"\ntoken_sha256 = \"{}\"\nprovision_session_clients = true\n",
+            v("m1"),
+            v("prov"),
+        );
+        let c = Config::parse(&text).unwrap();
+        let prov = &c.auth.client_for("prov").unwrap().principal;
+        assert!(prov.provision_session_clients);
+        assert!(!prov.manage_rooms);
+        assert!(prov.rooms.is_empty());
+        assert!(prov.computers.is_none());
     }
 }

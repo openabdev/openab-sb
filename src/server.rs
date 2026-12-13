@@ -86,10 +86,12 @@ impl App {
             .as_deref()
             .map(|p| p.with_file_name("session-clients.json"));
         let session_clients = SessionClientStore::open(session_clients_path.as_deref())?;
+        let pty_map = pty_rooms_map(&config.pty_attach);
+        let pty_names: std::collections::HashSet<String> = pty_map.keys().cloned().collect();
         let mut initial_auth = config.auth.clone();
-        merge_session_clients(&mut initial_auth, &session_clients);
+        merge_session_clients(&mut initial_auth, &session_clients, &pty_names, &audit);
+        let pty_rooms = Arc::new(RwLock::new(pty_map));
         let auth = Arc::new(RwLock::new(initial_auth));
-        let pty_rooms = Arc::new(RwLock::new(pty_rooms_map(&config.pty_attach)));
         let (reload_tx, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
             mcp: Mcp {
@@ -203,8 +205,12 @@ impl App {
                 .event("chat_room_revoked", json!({ "room": room }));
         }
         let _auth_guard = self.auth_mutation.lock();
+        let pty_names: std::collections::HashSet<String> = pty_attach
+            .iter()
+            .map(|p| p.principal.name.clone())
+            .collect();
         let mut auth = auth;
-        merge_session_clients(&mut auth, &self.session_clients);
+        merge_session_clients(&mut auth, &self.session_clients, &pty_names, &self.audit);
         *self.auth.write() = auth;
         // A running attacher holds an attach name, not a computer, so follow
         // the label: otherwise a same-verifier rename leaves the pod's CLI
@@ -1042,22 +1048,51 @@ async fn rooms_delete(
     }
 }
 
-fn merge_session_clients(auth: &mut Auth, store: &SessionClientStore) {
+fn merge_session_clients(
+    auth: &mut Auth,
+    store: &SessionClientStore,
+    pty_names: &std::collections::HashSet<String>,
+    audit: &Audit,
+) {
     for sc in store.clients() {
-        if !auth
+        let collides = auth
             .clients
             .iter()
             .any(|existing| existing.principal.name == sc.principal.name)
-        {
+            || pty_names.contains(&sc.principal.name);
+        if collides {
+            tracing::error!(
+                client_name = %sc.principal.name,
+                "disabling session client due to namespace collision on config load/reload"
+            );
+            let _ = store.delete(&sc.principal.name);
+            audit.event(
+                "session_client_collision_disabled",
+                serde_json::json!({
+                    "client_name": sc.principal.name,
+                    "room": sc.session_room.as_deref().map(audit_room),
+                }),
+            );
+        } else {
             auth.clients.push(sc);
         }
     }
 }
 
 fn caller_may_access_session_room(app: &App, caller: &Client, room: &str) -> bool {
-    caller.principal.rooms.is_empty()
-        || caller.principal.rooms.contains(room)
+    caller.principal.rooms.contains(room)
         || app.chat.is_runtime_creator(room, &caller.principal.name)
+}
+
+fn forbidden_provision_session_clients(principal: &str) -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": format!("caller `{principal}` lacks `provision_session_clients` capability"),
+            "code": "FORBIDDEN",
+        })),
+    )
+        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1074,15 +1109,15 @@ async fn session_clients_create(
     let Some(caller) = authenticate_client(&app, &headers) else {
         return unauthorized();
     };
-    if !caller.principal.manage_rooms {
+    if !caller.principal.provision_session_clients {
         app.audit.event(
             "session_client_create_denied",
             serde_json::json!({
                 "principal": caller.principal.name,
-                "reason": "missing_manage_rooms_capability",
+                "reason": "missing_provision_capability",
             }),
         );
-        return forbidden_manage_rooms(&caller.principal.name);
+        return forbidden_provision_session_clients(&caller.principal.name);
     }
     if !crate::config::is_valid_client_name(&req.client_name) {
         return (
@@ -1150,6 +1185,7 @@ async fn session_clients_create(
         .clients
         .iter()
         .any(|c| c.principal.name == req.client_name)
+        || app.mcp.pty_rooms.read().contains_key(&req.client_name)
     {
         return (
             StatusCode::CONFLICT,
@@ -1236,36 +1272,45 @@ async fn session_clients_delete(
     let Some(caller) = authenticate_client(&app, &headers) else {
         return unauthorized();
     };
-    if !caller.principal.manage_rooms {
+    if !caller.principal.provision_session_clients {
         app.audit.event(
             "session_client_revoke_denied",
             serde_json::json!({
                 "principal": caller.principal.name,
                 "client_name": client_name,
-                "reason": "missing_manage_rooms_capability",
+                "reason": "missing_provision_capability",
             }),
         );
-        return forbidden_manage_rooms(&caller.principal.name);
+        return forbidden_provision_session_clients(&caller.principal.name);
     }
 
     let _auth_guard = app.auth_mutation.lock();
-    if app
-        .auth
-        .read()
-        .clients
-        .iter()
-        .any(|c| c.principal.name == client_name && !c.is_session_client())
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": format!("cannot delete static config client `{client_name}`"),
-                "code": "FORBIDDEN",
-            })),
-        )
-            .into_response();
-    }
     let Some(target) = app.session_clients.get(&client_name) else {
+        let is_static = app
+            .auth
+            .read()
+            .clients
+            .iter()
+            .any(|c| c.principal.name == client_name && !c.is_session_client())
+            || app.mcp.pty_rooms.read().contains_key(&client_name);
+        if is_static {
+            app.audit.event(
+                "session_client_revoke_denied",
+                serde_json::json!({
+                    "principal": caller.principal.name,
+                    "client_name": client_name,
+                    "reason": "static_config_client",
+                }),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": format!("cannot delete static config client `{client_name}`"),
+                    "code": "FORBIDDEN",
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
@@ -1702,15 +1747,55 @@ const CHAT_CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// [`CHAT_SEND_TIMEOUT`] (`Gone`), or as soon as the ticket is revoked or
 /// the switchboard shuts down (`4003` / `1001`) — a send blocked on a peer
 /// that stopped reading must not outlive the credential.
+struct ChatSession<'a> {
+    app: &'a App,
+    room: &'a str,
+    verifier: Option<&'a Verifier>,
+}
+
+impl<'a> ChatSession<'a> {
+    fn is_valid(&self) -> bool {
+        session_ticket_still_valid(self.app, self.room, self.verifier)
+    }
+}
+
+async fn wait_session_revoked(
+    session: &ChatSession<'_>,
+    reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
+) {
+    let Some(rx) = reload_rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    loop {
+        if !session.is_valid() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+            return;
+        }
+    }
+}
+
+/// Send one frame, giving up when the peer has not taken it within
+/// [`CHAT_SEND_TIMEOUT`] (`Gone`), or as soon as the ticket or session
+/// credential is revoked or the switchboard shuts down (`4003` / `1001`).
 async fn chat_send_frame(
     sink: &mut ChatSink,
     store: &ChatStore,
     ticket: &chat::Ticket,
+    session: &ChatSession<'_>,
+    reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
     frame: WsMessage,
 ) -> Result<(), ChatEnd> {
+    if !session.is_valid() {
+        return Err(ChatEnd::Close(close_code::REVOKED));
+    }
     tokio::select! {
         biased;
         () = ticket.revoked() => Err(revoked_or_going_away(store)),
+        () = wait_session_revoked(session, reload_rx) => Err(ChatEnd::Close(close_code::REVOKED)),
         sent = tokio::time::timeout(CHAT_SEND_TIMEOUT, sink.send(frame)) => match sent {
             Ok(Ok(())) => Ok(()),
             Ok(Err(_)) | Err(_) => Err(ChatEnd::Gone),
@@ -1761,24 +1846,32 @@ impl ChatReader {
         Ok(self.admit(id))
     }
 
-    /// Deliver one message unless it is already delivered or our own. The
-    /// ticket is re-checked first: a revoked receiver still holds messages
-    /// queued before the revocation, and an old holder must not get them.
+    /// Deliver one message if it belongs to this reader's stream.
     async fn deliver(
         &mut self,
         sink: &mut ChatSink,
         store: &ChatStore,
         ticket: &chat::Ticket,
+        session: &ChatSession<'_>,
+        reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
         message: &chat::Message,
     ) -> Result<(), ChatEnd> {
+        if !session.is_valid() {
+            return Err(ChatEnd::Close(close_code::REVOKED));
+        }
         if !self.admit_current(store, ticket, message.id)? {
             return Ok(());
         }
+        let Ok(text) = serde_json::to_string(message) else {
+            return Ok(());
+        };
         chat_send_frame(
             sink,
             store,
             ticket,
-            WsMessage::Text(json!(message).to_string().into()),
+            session,
+            reload_rx,
+            WsMessage::Text(text.into()),
         )
         .await
     }
@@ -1793,9 +1886,14 @@ impl ChatReader {
         sink: &mut ChatSink,
         store: &ChatStore,
         ticket: &chat::Ticket,
+        session: &ChatSession<'_>,
+        mut reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
     ) -> Result<(), ChatEnd> {
         let mut target = None;
         loop {
+            if !session.is_valid() {
+                return Err(ChatEnd::Close(close_code::REVOKED));
+            }
             let Some(page) = store.fetch(ticket, self.sent_upto, None, chat::MAX_FETCH_LIMIT)
             else {
                 return Err(revoked_or_going_away(store));
@@ -1804,7 +1902,15 @@ impl ChatReader {
             let mut in_range = 0;
             for message in page.messages.iter().filter(|m| m.id <= target) {
                 in_range += 1;
-                self.deliver(sink, store, ticket, message).await?;
+                self.deliver(
+                    sink,
+                    store,
+                    ticket,
+                    session,
+                    reload_rx.as_deref_mut(),
+                    message,
+                )
+                .await?;
             }
             // Done at the target, or when nothing up to it is left (evicted).
             if in_range == 0 || self.sent_upto >= target {
@@ -1828,8 +1934,9 @@ fn revoked_or_going_away(store: &ChatStore) -> ChatEnd {
 /// One live room member: send the backlog after its watermark, then every
 /// new post as it lands; posts arriving on the socket go into the same log.
 /// The socket closes with `4003` when a reload rotates or removes the room's
-/// secret, with `1001` on shutdown, and is dropped when the peer stays silent
-/// past the ping budget or stops reading for [`CHAT_SEND_TIMEOUT`].
+/// secret or revokes the session token, with `1001` on shutdown, and is dropped
+/// when the peer stays silent past the ping budget or stops reading for
+/// [`CHAT_SEND_TIMEOUT`].
 #[allow(clippy::too_many_arguments)]
 async fn serve_chat(
     socket: WebSocket,
@@ -1891,10 +1998,15 @@ async fn run_chat(
     mut reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> ChatEnd {
     let store = &app.chat;
+    let session = ChatSession {
+        app,
+        room: ticket.room(),
+        verifier: session_verifier.as_ref(),
+    };
     if let Some(rx) = reload_rx.as_mut() {
         let _ = rx.borrow_and_update();
     }
-    if !session_ticket_still_valid(app, ticket.room(), session_verifier.as_ref()) {
+    if !session.is_valid() {
         return ChatEnd::Close(close_code::REVOKED);
     }
     // The first frame says which sequence this is, and whether the
@@ -1909,6 +2021,8 @@ async fn run_chat(
         sink,
         store,
         ticket,
+        &session,
+        reload_rx.as_mut(),
         WsMessage::Text(hello.to_string().into()),
     )
     .await
@@ -1919,7 +2033,10 @@ async fn run_chat(
         sent_upto: if head.reset { 0 } else { after },
         own: Default::default(),
     };
-    if let Err(end) = reader.drain(sink, store, ticket).await {
+    if let Err(end) = reader
+        .drain(sink, store, ticket, &session, reload_rx.as_mut())
+        .await
+    {
         return end;
     }
     let mut ping = tokio::time::interval(PING_INTERVAL);
@@ -1928,10 +2045,9 @@ async fn run_chat(
     let mut silent: u32 = 0;
     loop {
         tokio::select! {
-            _ = wait_reload(reload_rx.as_mut()) => {
-                if !session_ticket_still_valid(app, ticket.room(), session_verifier.as_ref()) {
-                    return ChatEnd::Close(close_code::REVOKED);
-                }
+            biased;
+            () = wait_session_revoked(&session, reload_rx.as_mut()) => {
+                return ChatEnd::Close(close_code::REVOKED);
             }
             incoming = stream.next() => {
                 let Some(Ok(frame)) = incoming else { return ChatEnd::Gone };
@@ -1941,7 +2057,16 @@ async fn run_chat(
                     WsMessage::Binary(bytes) => match String::from_utf8(bytes.to_vec()) {
                         Ok(text) => text,
                         Err(_) => {
-                            if let Err(end) = chat_error(sink, store, ticket, "message is not UTF-8".to_owned()).await {
+                            if let Err(end) = chat_error(
+                                sink,
+                                store,
+                                ticket,
+                                &session,
+                                reload_rx.as_mut(),
+                                "message is not UTF-8".to_owned(),
+                            )
+                            .await
+                            {
                                 return end;
                             }
                             continue;
@@ -1953,17 +2078,38 @@ async fn run_chat(
                 let post: chat::Post = match serde_json::from_str(&text) {
                     Ok(post) => post,
                     Err(error) => {
-                        if let Err(end) = chat_error(sink, store, ticket, format!("invalid message: {error}")).await {
+                        if let Err(end) = chat_error(
+                            sink,
+                            store,
+                            ticket,
+                            &session,
+                            reload_rx.as_mut(),
+                            format!("invalid message: {error}"),
+                        )
+                        .await
+                        {
                             return end;
                         }
                         continue;
                     }
                 };
                 if let Err(problem) = chat::validate(&post) {
-                    if let Err(end) = chat_error(sink, store, ticket, problem).await {
+                    if let Err(end) = chat_error(
+                        sink,
+                        store,
+                        ticket,
+                        &session,
+                        reload_rx.as_mut(),
+                        problem,
+                    )
+                    .await
+                    {
                         return end;
                     }
                     continue;
+                }
+                if !session.is_valid() {
+                    return ChatEnd::Close(close_code::REVOKED);
                 }
                 let Some(posted) = store.post(ticket, post) else {
                     return revoked_or_going_away(store);
@@ -1974,14 +2120,20 @@ async fn run_chat(
             received = live.recv() => {
                 match received {
                     Ok(message) => {
-                        if let Err(end) = reader.deliver(sink, store, ticket, &message).await {
+                        if let Err(end) = reader
+                            .deliver(sink, store, ticket, &session, reload_rx.as_mut(), &message)
+                            .await
+                        {
                             return end;
                         }
                     }
                     // The reader fell a whole channel behind: resync from
                     // the log by watermark.
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if let Err(end) = reader.drain(sink, store, ticket).await {
+                        if let Err(end) = reader
+                            .drain(sink, store, ticket, &session, reload_rx.as_mut())
+                            .await
+                        {
                             return end;
                         }
                     }
@@ -1990,13 +2142,13 @@ async fn run_chat(
                     }
                 }
             }
-            _ = ping.tick() => {
+        _ = ping.tick() => {
                 silent += 1;
                 if silent >= MAX_SILENT_INTERVALS {
                     tracing::info!(room = %ticket.room(), "chat member silent past the ping budget");
                     return ChatEnd::Gone;
                 }
-                if let Err(end) = chat_send_frame(sink, store, ticket, WsMessage::Ping(Vec::new().into())).await {
+                if let Err(end) = chat_send_frame(sink, store, ticket, &session, reload_rx.as_mut(), WsMessage::Ping(Vec::new().into())).await {
                     return end;
                 }
             }
@@ -2008,6 +2160,8 @@ async fn chat_error(
     sink: &mut ChatSink,
     store: &ChatStore,
     ticket: &chat::Ticket,
+    session: &ChatSession<'_>,
+    reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
     problem: String,
 ) -> Result<(), ChatEnd> {
     let note = json!({ "error": problem });
@@ -2015,6 +2169,8 @@ async fn chat_error(
         sink,
         store,
         ticket,
+        session,
+        reload_rx,
         WsMessage::Text(note.to_string().into()),
     )
     .await
@@ -2243,5 +2399,72 @@ mod tests {
         // Unfiltered fetch still sees both messages.
         let full = store.fetch(&ticket, 0, None, 10).unwrap();
         assert_eq!(full.messages.len(), 2);
+    }
+
+    #[test]
+    fn r2_3_deterministic_reload_auth_and_delete_serialization() {
+        let dir = std::env::temp_dir().join(format!("oab-r2-3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cursors_path = dir.join("room-cursors.json");
+
+        let toml = format!(
+            r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+manage_rooms = true
+"#,
+            cursors = cursors_path.to_string_lossy(),
+            ops = Verifier::of_secret("ops-secret").render(),
+            admin = Verifier::of_secret("admin-secret").render(),
+        );
+        let cfg = Config::parse(&toml).unwrap();
+        let app = App::open(&cfg, Audit::null()).unwrap();
+
+        let token = "oab_sc_deterministic_test_token";
+        let verifier = Verifier::of_secret(token).render();
+        let rec = app
+            .session_clients
+            .create("sess-det".to_owned(), "ops".to_owned(), verifier)
+            .unwrap();
+        app.auth.write().clients.push(rec.to_client().unwrap());
+
+        let guard = app.auth_mutation.lock();
+        let app_reload = app.clone();
+        let reload_cfg = cfg.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reload_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reload_done_bg = reload_done.clone();
+
+        let handle = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            app_reload.reload_auth(reload_cfg.auth, &reload_cfg.pty_attach);
+            reload_done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+
+        rx.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!reload_done.load(std::sync::atomic::Ordering::SeqCst));
+
+        app.session_clients.delete("sess-det").unwrap();
+        app.auth
+            .write()
+            .clients
+            .retain(|c| !(c.principal.name == "sess-det" && c.is_session_client()));
+        drop(guard);
+
+        handle.join().unwrap();
+        assert!(reload_done.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(app.auth.read().client_for(token).is_none());
+        assert!(app.session_clients.get("sess-det").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

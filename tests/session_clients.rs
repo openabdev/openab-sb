@@ -110,13 +110,16 @@ secret_sha256 = {dev:?}
 [[client]]
 name = "admin"
 token_sha256 = {admin:?}
+rooms = ["ops", "dev"]
 manage_rooms = true
+provision_session_clients = true
 
 [[client]]
 name = "ops-admin"
 token_sha256 = {ops_admin:?}
 rooms = ["ops"]
 manage_rooms = true
+provision_session_clients = true
 
 [[client]]
 name = "plain"
@@ -453,16 +456,6 @@ async fn session_client_provisioning_auth_scope_persistence_and_revocation() {
         .unwrap();
     assert_eq!(del_ok.status().as_u16(), 200);
 
-    // Repeat DELETE returns 404 (already revoked) and token remains 401.
-    let del_again = sb2
-        .http
-        .delete(format!("http://{}/v1/session-clients/sess-ops", sb2.addr))
-        .bearer_auth(ADMIN_TOKEN)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(del_again.status().as_u16(), 404);
-
     let revoked_http = sb2
         .http
         .get(format!("http://{}/room/ops/messages?after=0", sb2.addr))
@@ -481,6 +474,16 @@ async fn session_client_provisioning_auth_scope_persistence_and_revocation() {
         .await
         .unwrap();
     assert_eq!(revoked_mcp.status().as_u16(), 401);
+
+    // Repeat DELETE returns 404 (already revoked) and token remains 401.
+    let del_again = sb2
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-ops", sb2.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_again.status().as_u16(), 404);
 
     // Audit log must contain create & revoke events, and NEVER the plaintext token.
     let audit_text = std::fs::read_to_string(&audit_path).unwrap();
@@ -679,7 +682,9 @@ secret_sha256 = {ops:?}
 [[client]]
 name = "admin"
 token_sha256 = {admin:?}
+rooms = ["ops"]
 manage_rooms = true
+provision_session_clients = true
 
 [[client]]
 name = "owner"
@@ -716,7 +721,9 @@ secret_sha256 = {ops:?}
 [[client]]
 name = "admin"
 token_sha256 = {admin:?}
+rooms = ["ops"]
 manage_rooms = true
+provision_session_clients = true
 "#,
         cursors = cursors_path.to_string_lossy(),
         ops = verifier(OPS_ROOM_SECRET),
@@ -873,6 +880,28 @@ async fn f10_mcp_room_send_poll_spoof_rejection_and_reprovision_after_delete() {
         .await
         .unwrap();
     assert_eq!(spoof["result"]["isError"], true, "{spoof}");
+    assert!(
+        spoof["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("cannot set `from`"),
+        "{spoof}"
+    );
+    let check_no_spoof: Value = sb
+        .http
+        .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(check_no_spoof["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|m| m["from"] != "admin"));
 
     // 2. Valid room_send stamps `from` = `sess-mcp`.
     let send_ok: Value = sb
@@ -912,6 +941,14 @@ async fn f10_mcp_room_send_poll_spoof_rejection_and_reprovision_after_delete() {
         .await
         .unwrap();
     assert_eq!(cross_poll["result"]["isError"], true);
+    assert!(
+        cross_poll["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not a member of room"),
+        "{cross_poll}"
+    );
+    assert!(cross_poll["result"].get("structuredContent").is_none());
 
     // 4. Target-room room_poll wakes on message from another sender.
     let http = sb.http.clone();
@@ -998,4 +1035,607 @@ async fn f10_mcp_room_send_poll_spoof_rejection_and_reprovision_after_delete() {
         .await
         .unwrap();
     assert_eq!(new_check.status().as_u16(), 200);
+}
+
+#[tokio::test]
+async fn r2_1_ws_backlog_drain_and_inbound_post_stop_immediately_on_revoke() {
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::HeaderValue;
+
+    let dir = TempDir::new("r2-1-ws-dataplane");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let sb = start_sb(&test_config(&cursors_path), Audit::null()).await;
+
+    // Prefill >1 page backlog (510 messages; MAX_FETCH_LIMIT is 500).
+    let mut last_id = 0u64;
+    for i in 0..510 {
+        let resp: Value = sb
+            .http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth(OPS_ROOM_SECRET)
+            .json(&json!({ "from": "alice", "body": format!("backlog-{i}") }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        last_id = resp["id"].as_u64().unwrap();
+    }
+
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "sess-ws-dp" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = created["token"].as_str().unwrap().to_owned();
+
+    let mut req = format!("ws://{}/chat/ops/attach?after=0", sb.addr)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+    // Read hello frame.
+    let hello = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(hello, WsMsg::Text(_)));
+
+    // Revoke immediately while >1 page backlog is available, then send an inbound WS post.
+    let del = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-ws-dp", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status().as_u16(), 200);
+
+    let _ = ws
+        .send(WsMsg::Text(
+            json!({ "from": "sess-ws-dp", "body": "post-after-revoke" })
+                .to_string()
+                .into(),
+        ))
+        .await;
+
+    // Drain any already-in-flight frames until Close(4003), ensuring it ends with Close(4003)
+    // and does NOT deliver all 510 backlog messages.
+    let mut delivered = 0usize;
+    let mut saw_close_4003 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+            Ok(Some(Ok(WsMsg::Text(_)))) => delivered += 1,
+            Ok(Some(Ok(WsMsg::Close(Some(frame))))) => {
+                assert_eq!(u16::from(frame.code), 4003);
+                saw_close_4003 = true;
+                break;
+            }
+            Ok(Some(Ok(WsMsg::Close(None)))) | Ok(None) | Ok(Some(Err(_))) => break,
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => break,
+        }
+    }
+    assert!(saw_close_4003, "expected Close(4003) after revocation");
+    assert!(
+        delivered < 510,
+        "backlog continued delivering all {delivered} messages after revocation"
+    );
+
+    // Independent room-secret observer verifies zero session messages entered after `last_id`.
+    let after_page: Value = sb
+        .http
+        .get(format!(
+            "http://{}/room/ops/messages?after={last_id}",
+            sb.addr
+        ))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        after_page["messages"].as_array().unwrap().is_empty(),
+        "session post entered room after revocation: {after_page}"
+    );
+}
+
+#[tokio::test]
+async fn r2_2_and_r2_5_pty_attach_collision_reload_disable_and_audited_403() {
+    let dir = TempDir::new("r2-2-r2-5");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let pty_secret_file = dir.path.join("pty.secret");
+    std::fs::write(&pty_secret_file, "pty-attach-secret").unwrap();
+
+    let toml_with_pty = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[computer]]
+name = "m1"
+secret_sha256 = {m1:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = ["ops"]
+manage_rooms = true
+provision_session_clients = true
+
+[[client]]
+name = "plain"
+token_sha256 = {plain:?}
+rooms = ["ops"]
+
+[[pty_attach]]
+name = "kiro-direct"
+computer = "m1"
+tools = ["sys_info"]
+url = "ws://127.0.0.1:9999/tools/attach/s1"
+secret_file = {pty_secret:?}
+rooms = ["ops"]
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        m1 = verifier(M1_SECRET),
+        ops = verifier(OPS_ROOM_SECRET),
+        admin = verifier(ADMIN_TOKEN),
+        plain = verifier(PLAIN_TOKEN),
+        pty_secret = pty_secret_file.to_string_lossy(),
+    );
+
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml_with_pty, audit).await;
+
+    // R2-2: POST /v1/session-clients with name colliding with [[pty_attach]] -> 409.
+    let pty_coll = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "kiro-direct" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pty_coll.status().as_u16(), 409);
+
+    // R2-5: DELETE static [[client]] and [[pty_attach]] -> audited 403 (`static_config_client`).
+    for static_name in ["plain", "kiro-direct"] {
+        let resp = sb
+            .http
+            .delete(format!(
+                "http://{}/v1/session-clients/{static_name}",
+                sb.addr
+            ))
+            .bearer_auth(ADMIN_TOKEN)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 403);
+    }
+
+    // R2-2: Provision `sess-collide`, then reload introducing a static [[client]] `sess-collide`.
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "sess-collide" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_token = created["token"].as_str().unwrap().to_owned();
+
+    let toml_with_collision = format!(
+        r#"
+{toml_with_pty}
+
+[[client]]
+name = "sess-collide"
+token_sha256 = {sc_static:?}
+rooms = ["ops"]
+"#,
+        sc_static = verifier("static-collide-token"),
+    );
+    let cfg_coll = Config::parse(&toml_with_collision).unwrap();
+    sb.app.reload_auth(cfg_coll.auth, &cfg_coll.pty_attach);
+
+    // Colliding dynamic credential is permanently disabled (401) and removed from disk.
+    let check_disabled = sb
+        .http
+        .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+        .bearer_auth(&sess_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check_disabled.status().as_u16(), 401);
+
+    // Even after another reload removing the static client, the disabled dynamic token stays 401.
+    let cfg_orig = Config::parse(&toml_with_pty).unwrap();
+    sb.app.reload_auth(cfg_orig.auth, &cfg_orig.pty_attach);
+    let check_still_disabled = sb
+        .http
+        .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+        .bearer_auth(&sess_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(check_still_disabled.status().as_u16(), 401);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_text.contains("static_config_client"));
+    assert!(audit_text.contains("session_client_collision_disabled"));
+}
+
+#[tokio::test]
+async fn f3_1_manage_rooms_without_provision_capability_denied() {
+    let dir = TempDir::new("f3-1");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "room-mgr"
+token_sha256 = {mgr:?}
+manage_rooms = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        mgr = verifier("room-mgr-token"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    let resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("room-mgr-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-blocked" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 403);
+
+    // No session_client_created audit and no store record.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!audit_text.contains("session_client_created"));
+    assert!(audit_text.contains("missing_provision_capability"));
+    assert!(!dir.path.join("session-clients.json").exists());
+}
+
+#[tokio::test]
+async fn f3_2_provision_capability_decoupled_from_manage_rooms() {
+    let dir = TempDir::new("f3-2");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "prov-ops"
+token_sha256 = {prov:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
+        prov = verifier("prov-ops-token"),
+    );
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    // `ops` succeeds (201) even with manage_rooms = false.
+    let ok_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-ops-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-ops-only" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status().as_u16(), 201);
+
+    // `dev` is outside `rooms` allowlist -> 403.
+    let denied_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-ops-token")
+        .json(&json!({ "room": "dev", "client_name": "sess-dev-nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn f3_3_empty_rooms_denies_static_allows_self_created_runtime_denies_others() {
+    let dir = TempDir::new("f3-3");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "prov-a"
+token_sha256 = {pa:?}
+manage_rooms = true
+provision_session_clients = true
+
+[[client]]
+name = "prov-b"
+token_sha256 = {pb:?}
+manage_rooms = true
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        pa = verifier("prov-a-token"),
+        pb = verifier("prov-b-token"),
+    );
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    // 1. Static config room `ops` is denied (403) when `rooms = []`.
+    let static_denied = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-a-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-static-nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(static_denied.status().as_u16(), 403);
+
+    // 2. `prov-a` creates runtime room `rt-a` -> `prov-a` CAN provision for `rt-a` (201).
+    let rt_a = sb
+        .http
+        .post(format!("http://{}/rooms", sb.addr))
+        .bearer_auth("prov-a-token")
+        .json(&json!({ "name": "rt-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rt_a.status().as_u16(), 201);
+
+    let self_rt_ok = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-a-token")
+        .json(&json!({ "room": "rt-a", "client_name": "sess-rt-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(self_rt_ok.status().as_u16(), 201);
+
+    // 3. `prov-b` CANNOT provision for `prov-a`'s runtime room `rt-a` (403).
+    let other_rt_denied = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-b-token")
+        .json(&json!({ "room": "rt-a", "client_name": "sess-rt-a-steal" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_rt_denied.status().as_u16(), 403);
+}
+
+#[tokio::test]
+async fn f3_4_delete_same_matrix_and_distinct_audit_reasons() {
+    let dir = TempDir::new("f3-4");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "prov-ops"
+token_sha256 = {po:?}
+rooms = ["ops"]
+provision_session_clients = true
+
+[[client]]
+name = "prov-dev"
+token_sha256 = {pd:?}
+rooms = ["dev"]
+provision_session_clients = true
+
+[[client]]
+name = "mgr-only"
+token_sha256 = {mo:?}
+rooms = ["ops"]
+manage_rooms = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        dev = verifier(DEV_ROOM_SECRET),
+        po = verifier("prov-ops-tok"),
+        pd = verifier("prov-dev-tok"),
+        mo = verifier("mgr-only-tok"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    let created = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-ops-tok")
+        .json(&json!({ "room": "ops", "client_name": "sess-f3-4" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status().as_u16(), 201);
+
+    // 1. Caller without `provision_session_clients` -> 403, reason = missing_provision_capability.
+    let del_no_cap = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-f3-4", sb.addr))
+        .bearer_auth("mgr-only-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_no_cap.status().as_u16(), 403);
+
+    // 2. Caller with `provision_session_clients` for `dev` only -> 403, reason = room_not_allowed.
+    let del_wrong_room = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-f3-4", sb.addr))
+        .bearer_auth("prov-dev-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_wrong_room.status().as_u16(), 403);
+
+    // 3. Authorized caller (`prov-ops`) -> 200.
+    let del_ok = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-f3-4", sb.addr))
+        .bearer_auth("prov-ops-tok")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_ok.status().as_u16(), 200);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "mgr-only"
+            && e["reason"] == "missing_provision_capability"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "prov-dev"
+            && e["reason"] == "room_not_allowed"
+    }));
+}
+
+#[tokio::test]
+async fn f3_5_sighup_revokes_provision_cap_without_revoking_existing_session_tokens() {
+    let dir = TempDir::new("f3-5-sighup");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml_before = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "prov"
+token_sha256 = {prov:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        prov = verifier("prov-tok"),
+    );
+    let sb = start_sb(&toml_before, Audit::null()).await;
+
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-tok")
+        .json(&json!({ "room": "ops", "client_name": "sess-survive" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sess_token = created["token"].as_str().unwrap().to_owned();
+
+    // SIGHUP revokes `provision_session_clients` from `prov`.
+    let toml_after = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "prov"
+token_sha256 = {prov:?}
+rooms = ["ops"]
+provision_session_clients = false
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        prov = verifier("prov-tok"),
+    );
+    let cfg_after = Config::parse(&toml_after).unwrap();
+    sb.app.reload_auth(cfg_after.auth, &cfg_after.pty_attach);
+
+    // New POST returns 403.
+    let new_post = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-tok")
+        .json(&json!({ "room": "ops", "client_name": "sess-after-sighup" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_post.status().as_u16(), 403);
+
+    // Already-issued session token MUST still work.
+    let still_ok = sb
+        .http
+        .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+        .bearer_auth(&sess_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(still_ok.status().as_u16(), 200);
 }
