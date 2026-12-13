@@ -310,20 +310,22 @@ fn authorization(headers: &HeaderMap) -> Option<&str> {
 async fn post_mcp(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mcp_request(app, addr, headers, None, body).await
+    mcp_request(app, addr, headers, None, raw_query, body).await
 }
 
 async fn post_mcp_for(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(computer): Path<String>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    mcp_request(app, addr, headers, Some(computer), body).await
+    mcp_request(app, addr, headers, Some(computer), raw_query, body).await
 }
 
 async fn mcp_request(
@@ -331,6 +333,7 @@ async fn mcp_request(
     addr: SocketAddr,
     headers: HeaderMap,
     computer: Option<String>,
+    raw_query: Option<String>,
     body: Bytes,
 ) -> Response {
     // 1. The token, before the path is even looked at.
@@ -367,7 +370,12 @@ async fn mcp_request(
         )
             .into_response();
     }
-    match app.mcp.handle(&caller, request).await {
+    let default_from = parse_from_query(raw_query.as_deref());
+    match app
+        .mcp
+        .handle_with_from(&caller, request, default_from.as_deref())
+        .await
+    {
         Some(response) => Json(response).into_response(),
         None => StatusCode::ACCEPTED.into_response(),
     }
@@ -1625,12 +1633,23 @@ mod tests {
 
     #[test]
     fn parse_from_query_supports_repeated_and_comma_separated() {
+        assert_eq!(parse_from_query(None), None);
+        assert_eq!(parse_from_query(Some("")), None);
         assert_eq!(parse_from_query(Some("after=0&wait=25")), None);
+        assert_eq!(parse_from_query(Some("from=&from=%20,")), None);
         assert_eq!(
             parse_from_query(Some("after=0&from=alice,bob&from=carol&from=alice")),
             Some(vec![
                 "alice".to_owned(),
                 "bob".to_owned(),
+                "carol".to_owned()
+            ])
+        );
+        assert_eq!(
+            parse_from_query(Some("from=alice%201,bob+2&from=%20carol%20")),
+            Some(vec![
+                "alice 1".to_owned(),
+                "bob 2".to_owned(),
                 "carol".to_owned()
             ])
         );

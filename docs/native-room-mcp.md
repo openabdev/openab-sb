@@ -19,9 +19,17 @@ path are immediately visible through the other.
   - `room_send(room, body)` — posts to `room`. **`from` is stamped by the switchboard**
     from the authenticated caller identity (`Principal.name`). There is no `from`
     parameter; callers cannot set or spoof it.
-  - `room_fetch(room)` — non-blocking fetch of unread messages in `room`.
-  - `room_poll(room, wait_secs)` — long-poll for unread messages in `room` (wait
+  - `room_fetch(room, limit?, from?)` — non-blocking fetch of unread messages in `room`.
+  - `room_poll(room, wait_secs?, from?)` — long-poll for unread messages in `room` (wait
     capped at 25 seconds server-side).
+  - **Sender allowlist (`?from=` query default & `arguments.from` precedence)**:
+    `POST /mcp?from=a,b` and `POST /mcp/{computer}?from=a,b` accept the same `?from=`
+    query parameter as `GET /room/{room}/messages` / `GET /chat/{room}/fetch`
+    (comma-separated and/or repeated `?from=a&from=b`, trimmed and deduplicated) as a
+    per-request default sender allowlist for `room_fetch` and `room_poll`. If a tool
+    call provides `arguments.from` (including `[]` to clear the filter), `arguments.from`
+    takes precedence over the query default; when neither is set, all non-self messages
+    are returned.
   - **Membership enforcement**: all three tools refuse any room not in the caller's
     `rooms` allowlist.
   - **Server-side self-filtering**: `room_fetch` and `room_poll` never return the

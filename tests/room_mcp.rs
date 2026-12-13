@@ -1897,3 +1897,202 @@ manage_rooms = true
         && e["room"] == "p2-room"
         && e["principal"] == "creator2"));
 }
+
+#[tokio::test]
+async fn mcp_query_from_default_and_argument_precedence() {
+    let dir = TempDir::new("mcp-from-query");
+    let cursors_path = dir.path.join("cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[computer]]
+name = "m1"
+secret_sha256 = {m1_ver:?}
+
+[[client]]
+name = "r1"
+token_sha256 = {r1_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[client]]
+name = "r2"
+token_sha256 = {r2_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[client]]
+name = "r3"
+token_sha256 = {r3_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[client]]
+name = "r4"
+token_sha256 = {r4_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[client]]
+name = "r5"
+token_sha256 = {r5_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[client]]
+name = "r6"
+token_sha256 = {r6_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops_ver:?}
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        m1_ver = verifier(M1_SECRET),
+        r1_ver = verifier("r1-token"),
+        r2_ver = verifier("r2-token"),
+        r3_ver = verifier("r3-token"),
+        r4_ver = verifier("r4-token"),
+        r5_ver = verifier("r5-token"),
+        r6_ver = verifier("r6-token"),
+        ops_ver = verifier(OPS_ROOM_SECRET),
+    );
+    let sb = start_sb(&toml).await;
+
+    // Seed room `ops` with messages from alice, eve, and bob.
+    for (sender, body) in [
+        ("alice", "msg-from-alice"),
+        ("eve", "msg-from-eve"),
+        ("bob", "msg-from-bob"),
+    ] {
+        let resp = sb
+            .http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth(OPS_ROOM_SECRET)
+            .json(&json!({ "from": sender, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    let senders = |res: &Value| -> Vec<String> {
+        res["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["from"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // 1. POST /mcp?from=alice,bob without arguments.from -> only alice and bob.
+    let res1 = sb
+        .call_tool_at(
+            "/mcp?from=alice,bob",
+            "r1-token",
+            "room_fetch",
+            json!({ "room": "ops" }),
+        )
+        .await;
+    assert_ne!(res1["result"]["isError"], true, "{res1}");
+    assert_eq!(senders(&res1), vec!["alice", "bob"]);
+
+    // 2. POST /mcp?from=alice,bob with arguments.from=["eve"] -> precedence returns only eve.
+    let res2 = sb
+        .call_tool_at(
+            "/mcp?from=alice,bob",
+            "r2-token",
+            "room_fetch",
+            json!({ "room": "ops", "from": ["eve"] }),
+        )
+        .await;
+    assert_ne!(res2["result"]["isError"], true, "{res2}");
+    assert_eq!(senders(&res2), vec!["eve"]);
+
+    // 3. No query and no arguments.from -> returns all three (alice, eve, bob).
+    let res3 = sb
+        .call_tool_at("/mcp", "r3-token", "room_fetch", json!({ "room": "ops" }))
+        .await;
+    assert_ne!(res3["result"]["isError"], true, "{res3}");
+    assert_eq!(senders(&res3), vec!["alice", "eve", "bob"]);
+
+    // 4. POST /mcp/<computer>?from=alice,bob without arguments.from -> only alice and bob.
+    let res4 = sb
+        .call_tool_at(
+            "/mcp/m1?from=alice,bob",
+            "r4-token",
+            "room_fetch",
+            json!({ "room": "ops" }),
+        )
+        .await;
+    assert_ne!(res4["result"]["isError"], true, "{res4}");
+    assert_eq!(senders(&res4), vec!["alice", "bob"]);
+
+    // 5. POST /mcp?from=alice,bob with arguments.from=[] -> explicit empty clears default.
+    let res5 = sb
+        .call_tool_at(
+            "/mcp?from=alice,bob",
+            "r5-token",
+            "room_fetch",
+            json!({ "room": "ops", "from": [] }),
+        )
+        .await;
+    assert_ne!(res5["result"]["isError"], true, "{res5}");
+    assert_eq!(senders(&res5), vec!["alice", "eve", "bob"]);
+
+    // 6. room_poll on POST /mcp?from=alice,bob skips eve and wakes on alice.
+    // First drain existing 3 messages for r6.
+    let drain = sb
+        .call_tool_at("/mcp", "r6-token", "room_fetch", json!({ "room": "ops" }))
+        .await;
+    assert_eq!(senders(&drain), vec!["alice", "eve", "bob"]);
+
+    let poll_http = sb.http.clone();
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        poll_http
+            .post(format!("http://{poll_addr}/mcp?from=alice,bob"))
+            .bearer_auth("r6-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "room_poll", "arguments": { "room": "ops", "wait_secs": 5 } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Post from eve (should be skipped by ?from=alice,bob)
+    sb.http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "eve", "body": "noise" }))
+        .send()
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Post from alice (should wake room_poll)
+    sb.http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "alice", "body": "signal" }))
+        .send()
+        .await
+        .unwrap();
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(3), poll_task)
+        .await
+        .expect("room_poll timed out")
+        .unwrap();
+    assert_ne!(poll_res["result"]["isError"], true, "{poll_res}");
+    assert_eq!(senders(&poll_res), vec!["alice"]);
+}
