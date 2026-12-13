@@ -100,3 +100,28 @@ openab-sb relay \
   --mcp-url "https://sb.<tailnet>.ts.net/mcp" \
   --client-token-file ~/.config/openab-sb/pty-1040.client.token
 ```
+
+## 5. Session-Scoped Room Client Provisioning (`/v1/session-clients`)
+
+Callers with `manage_rooms = true` can dynamically provision and revoke
+single-room session clients without editing `openab-sb.toml`:
+
+- `POST /v1/session-clients` with JSON `{ "room": "<room>", "client_name": "<name>" }`:
+  - Requires a `[[client]]` bearer token with `manage_rooms = true` (`401` if
+    unauthenticated, `403` if `manage_rooms = false` or if the caller has a
+    non-empty `rooms` allowlist that excludes `room`).
+  - Validates `client_name` (`1–64` chars of `[A-Za-z0-9._-]`), checks that `room`
+    exists (`404` otherwise) and `client_name` does not collide with any static or
+    session client (`409` otherwise).
+  - Mints a random token, stores only its `sha256:` verifier (persisted atomically
+    to `session-clients.json` next to `room_cursors_path` when configured), and
+    returns `{ "client_name", "room", "token", "created_at" }` once (`201`).
+  - **Permission boundary**: the issued token can access only that single `room`
+    (`/room/{room}/*`, `/chat/{room}/*`, and MCP `room_fetch`/`room_poll`/`room_send`).
+    Cross-room access, `/rooms` management, `/v1/session-clients`, and `/mcp/{computer}`
+    are rejected with `403`.
+- `DELETE /v1/session-clients/{client_name}`:
+  - Requires `manage_rooms = true` (`401`/`403`).
+  - Revokes a provisioned session client (`200`), returns `404` if not found, and
+    returns `403` if `client_name` refers to a static config client.
+  - The revoked token is rejected immediately (`401`) on subsequent requests.

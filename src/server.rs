@@ -34,12 +34,13 @@ use crate::hub::{
 };
 use crate::mcp::Mcp;
 use crate::pty::Attacher;
+use crate::session_clients::{CreateSessionClientError, SessionClientStore};
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
@@ -71,6 +72,7 @@ pub struct App {
     /// reload either finishes before shutdown starts or does not start.
     /// `true` once shutdown has begun.
     lifecycle: Arc<parking_lot::Mutex<bool>>,
+    session_clients: SessionClientStore,
 }
 
 impl App {
@@ -78,7 +80,14 @@ impl App {
         let hub = Hub::new(&config.auth.computers, audit.clone());
         let chat = ChatStore::new(&config.auth.chat_rooms);
         let cursors = CursorStore::open(config.room_cursors_path.as_deref())?;
-        let auth = Arc::new(RwLock::new(config.auth.clone()));
+        let session_clients_path = config
+            .room_cursors_path
+            .as_deref()
+            .map(|p| p.with_file_name("session-clients.json"));
+        let session_clients = SessionClientStore::open(session_clients_path.as_deref())?;
+        let mut initial_auth = config.auth.clone();
+        merge_session_clients(&mut initial_auth, &session_clients);
+        let auth = Arc::new(RwLock::new(initial_auth));
         let pty_rooms = Arc::new(RwLock::new(pty_rooms_map(&config.pty_attach)));
         let (reload_tx, _) = tokio::sync::watch::channel(0u64);
         Ok(Self {
@@ -97,6 +106,7 @@ impl App {
             audit,
             chat,
             lifecycle: Arc::new(parking_lot::Mutex::new(false)),
+            session_clients,
         })
     }
 
@@ -148,6 +158,11 @@ impl App {
             .route("/room/{room}/attach", get(chat_attach))
             .route("/rooms", get(rooms_list).post(rooms_create))
             .route("/rooms/{name}", patch(rooms_update).delete(rooms_delete))
+            .route("/v1/session-clients", post(session_clients_create))
+            .route(
+                "/v1/session-clients/{client_name}",
+                delete(session_clients_delete),
+            )
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(readyz))
             .route("/readyz/{computer}", get(readyz_for))
@@ -185,6 +200,8 @@ impl App {
             self.audit
                 .event("chat_room_revoked", json!({ "room": room }));
         }
+        let mut auth = auth;
+        merge_session_clients(&mut auth, &self.session_clients);
         *self.auth.write() = auth;
         // A running attacher holds an attach name, not a computer, so follow
         // the label: otherwise a same-verifier rename leaves the pod's CLI
@@ -345,6 +362,19 @@ async fn mcp_request(
         return unauthorized();
     };
     // 2. The computer, against this caller's allowlist.
+    if computer.is_some() && client.is_session_client() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!(
+                    "session-scoped client `{}` cannot access computers",
+                    client.principal.name
+                ),
+                "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    }
     let Some(caller) = app.resolve_client(&client, computer.as_deref()) else {
         return no_such_computer();
     };
@@ -533,22 +563,78 @@ fn pty_rooms_map(attaches: &[PtyAttach]) -> HashMap<String, BTreeSet<String>> {
 }
 
 impl App {
-    /// The ticket a bearer token opens for `room`, or `None` (audited).
-    fn chat_ticket(
+    /// Open a chat ticket for `room` using either a room secret or a
+    /// session-scoped client token bound to `room`.
+    fn open_chat_ticket(
         &self,
         addr: SocketAddr,
         headers: &HeaderMap,
         room: &str,
-    ) -> Option<chat::Ticket> {
-        let ticket = authorization(headers)
-            .and_then(|token| self.chat.open(room, &Verifier::of_secret(token)));
-        if ticket.is_none() {
+    ) -> Result<chat::Ticket, Box<Response>> {
+        let Some(token) = authorization(headers) else {
             self.audit.auth_failure(
                 "chat_auth_fail",
                 json!({ "peer": peer_label(addr, headers), "room": audit_room(room) }),
             );
+            return Err(Box::new(unauthorized()));
+        };
+        if let Some(ticket) = self.chat.open(room, &Verifier::of_secret(token)) {
+            return Ok(ticket);
         }
-        ticket
+        let session_client = self
+            .auth
+            .read()
+            .client_for(token)
+            .filter(|c| c.is_session_client())
+            .cloned();
+        if let Some(client) = session_client {
+            if client.session_room.as_deref() == Some(room) {
+                if let Some(ticket) = self.chat.open_member(room) {
+                    return Ok(ticket);
+                }
+                if self.chat.is_deleted(room) {
+                    return Err(Box::new(
+                        (
+                            StatusCode::GONE,
+                            Json(serde_json::json!({
+                                "error": format!("room `{room}` has been deleted"),
+                                "code": "ROOM_DELETED",
+                                "reset": true,
+                                "deleted": true,
+                            })),
+                        )
+                            .into_response(),
+                    ));
+                }
+                return Err(Box::new(unauthorized()));
+            }
+            self.audit.auth_failure(
+                "chat_cross_room_denied",
+                json!({
+                    "principal": client.principal.name,
+                    "allowed_room": client.session_room.as_deref().map(audit_room),
+                    "room": audit_room(room),
+                }),
+            );
+            return Err(Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({
+                        "error": format!(
+                            "session client `{}` is not scoped to room `{room}`",
+                            client.principal.name
+                        ),
+                        "code": "FORBIDDEN",
+                    })),
+                )
+                    .into_response(),
+            ));
+        }
+        self.audit.auth_failure(
+            "chat_auth_fail",
+            json!({ "peer": peer_label(addr, headers), "room": audit_room(room) }),
+        );
+        Err(Box::new(unauthorized()))
     }
 
     fn audit_chat_send(&self, message: &chat::Message, room: &str, via: &str) {
@@ -601,8 +687,9 @@ async fn chat_send(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
-        return unauthorized();
+    let ticket = match app.open_chat_ticket(addr, &headers, &room) {
+        Ok(ticket) => ticket,
+        Err(resp) => return *resp,
     };
     let post: chat::Post = match serde_json::from_slice(&body) {
         Ok(post) => post,
@@ -938,14 +1025,294 @@ async fn rooms_delete(
     }
 }
 
+fn merge_session_clients(auth: &mut Auth, store: &SessionClientStore) {
+    for sc in store.clients() {
+        if !auth
+            .clients
+            .iter()
+            .any(|existing| existing.principal.name == sc.principal.name)
+        {
+            auth.clients.push(sc);
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateSessionClientRequest {
+    room: String,
+    client_name: String,
+}
+
+async fn session_clients_create(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSessionClientRequest>,
+) -> Response {
+    let Some(caller) = authenticate_client(&app, &headers) else {
+        return unauthorized();
+    };
+    if !caller.principal.manage_rooms {
+        app.audit.event(
+            "session_client_create_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "reason": "missing_manage_rooms_capability",
+            }),
+        );
+        return forbidden_manage_rooms(&caller.principal.name);
+    }
+    if !crate::config::is_valid_client_name(&req.client_name) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "client_name must be 1-64 chars of [A-Za-z0-9._-]",
+                "code": "INVALID_CLIENT_NAME",
+            })),
+        )
+            .into_response();
+    }
+    if app.chat.open_member(&req.room).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("room `{}` not found", req.room),
+                "code": "ROOM_NOT_FOUND",
+            })),
+        )
+            .into_response();
+    }
+    if !caller.principal.rooms.is_empty()
+        && !caller.principal.rooms.contains(&req.room)
+        && !app
+            .chat
+            .is_runtime_creator(&req.room, &caller.principal.name)
+    {
+        app.audit.event(
+            "session_client_create_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "room": audit_room(&req.room),
+                "reason": "room_not_allowed",
+            }),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!(
+                    "caller `{}` does not have access to room `{}`",
+                    caller.principal.name, req.room
+                ),
+                "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    }
+
+    let secret = match crate::auth::generate_secret() {
+        Ok(s) => s,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to mint session token: {err}"),
+                    "code": "INTERNAL_ERROR",
+                })),
+            )
+                .into_response();
+        }
+    };
+    let token = format!("oab_sc_{secret}");
+    let verifier = Verifier::of_secret(&token);
+    let token_sha256 = verifier.render();
+
+    if app
+        .auth
+        .read()
+        .clients
+        .iter()
+        .any(|c| c.principal.name == req.client_name)
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("client `{}` already exists", req.client_name),
+                "code": "CLIENT_NAME_TAKEN",
+            })),
+        )
+            .into_response();
+    }
+
+    let record =
+        match app
+            .session_clients
+            .create(req.client_name.clone(), req.room.clone(), token_sha256)
+        {
+            Ok(rec) => rec,
+            Err(CreateSessionClientError::AlreadyExists) => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": format!("client `{}` already exists", req.client_name),
+                        "code": "CLIENT_NAME_TAKEN",
+                    })),
+                )
+                    .into_response();
+            }
+            Err(CreateSessionClientError::Io(err)) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("failed to persist session client: {err}"),
+                        "code": "INTERNAL_ERROR",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+    let new_client = match record.to_client() {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = app.session_clients.delete(&record.client_name);
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to build session client: {err}"),
+                    "code": "INTERNAL_ERROR",
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    {
+        let mut auth = app.auth.write();
+        if auth
+            .clients
+            .iter()
+            .any(|c| c.principal.name == record.client_name)
+        {
+            drop(auth);
+            let _ = app.session_clients.delete(&record.client_name);
+            return (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({
+                    "error": format!("client `{}` already exists", record.client_name),
+                    "code": "CLIENT_NAME_TAKEN",
+                })),
+            )
+                .into_response();
+        }
+        auth.clients.push(new_client);
+    }
+
+    app.audit.event(
+        "session_client_created",
+        serde_json::json!({
+            "principal": caller.principal.name,
+            "client_name": record.client_name,
+            "room": audit_room(&record.room),
+            "token_tag": verifier.tag(),
+        }),
+    );
+
+    (
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "client_name": record.client_name,
+            "room": record.room,
+            "token": token,
+            "created_at": record.created_at,
+        })),
+    )
+        .into_response()
+}
+
+async fn session_clients_delete(
+    State(app): State<App>,
+    Path(client_name): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(caller) = authenticate_client(&app, &headers) else {
+        return unauthorized();
+    };
+    if !caller.principal.manage_rooms {
+        app.audit.event(
+            "session_client_revoke_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "client_name": client_name,
+                "reason": "missing_manage_rooms_capability",
+            }),
+        );
+        return forbidden_manage_rooms(&caller.principal.name);
+    }
+    if app
+        .auth
+        .read()
+        .clients
+        .iter()
+        .any(|c| c.principal.name == client_name && !c.is_session_client())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!("cannot delete static config client `{client_name}`"),
+                "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    }
+    match app.session_clients.delete(&client_name) {
+        Ok(Some(removed)) => {
+            app.auth
+                .write()
+                .clients
+                .retain(|c| !(c.principal.name == client_name && c.is_session_client()));
+            app.mcp.reload_tx.send_modify(|seq| *seq += 1);
+            app.audit.event(
+                "session_client_revoked",
+                serde_json::json!({
+                    "principal": caller.principal.name,
+                    "client_name": removed.client_name,
+                    "room": audit_room(&removed.room),
+                }),
+            );
+            Json(serde_json::json!({
+                "revoked": true,
+                "client_name": removed.client_name,
+                "room": removed.room,
+            }))
+            .into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("session client `{client_name}` not found"),
+                "code": "CLIENT_NOT_FOUND",
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("failed to persist session client revocation: {err}"),
+                "code": "INTERNAL_ERROR",
+            })),
+        )
+            .into_response(),
+    }
+}
+
 async fn room_info(
     State(app): State<App>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(room): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
-        return unauthorized();
+    let ticket = match app.open_chat_ticket(addr, &headers, &room) {
+        Ok(ticket) => ticket,
+        Err(resp) => return *resp,
     };
     match app.chat.meta(&ticket) {
         Some(meta) => Json(meta).into_response(),
@@ -1018,22 +1385,27 @@ async fn chat_fetch(
     headers: HeaderMap,
 ) -> Response {
     // Auth first: a wrong secret answers now, never after a wait.
-    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
-        if let Some(token) = authorization(&headers) {
-            if app.chat.verify_deleted(&room, &Verifier::of_secret(token)) {
-                return (
-                    StatusCode::GONE,
-                    Json(serde_json::json!({
-                        "error": format!("room `{room}` has been deleted"),
-                        "code": "ROOM_DELETED",
-                        "reset": true,
-                        "deleted": true,
-                    })),
-                )
-                    .into_response();
+    let ticket = match app.open_chat_ticket(addr, &headers, &room) {
+        Ok(ticket) => ticket,
+        Err(resp) => {
+            if resp.status() == StatusCode::UNAUTHORIZED {
+                if let Some(token) = authorization(&headers) {
+                    if app.chat.verify_deleted(&room, &Verifier::of_secret(token)) {
+                        return (
+                            StatusCode::GONE,
+                            Json(serde_json::json!({
+                                "error": format!("room `{room}` has been deleted"),
+                                "code": "ROOM_DELETED",
+                                "reset": true,
+                                "deleted": true,
+                            })),
+                        )
+                            .into_response();
+                    }
+                }
             }
+            return *resp;
         }
-        return unauthorized();
     };
     let limit = params
         .limit
@@ -1057,8 +1429,9 @@ async fn chat_fetch(
     let Some(token) = authorization(&headers).map(str::to_owned) else {
         return unauthorized();
     };
-    chat_fetch_wait(
+    chat_fetch_wait_with_auth(
         &app.chat,
+        Some(&app.auth),
         ticket,
         &token,
         after,
@@ -1074,13 +1447,29 @@ async fn chat_fetch(
 /// opened is re-opened with the waiter's own secret: a room re-created under
 /// the same secret answers with its new state, and a secret that no longer
 /// opens any room is `None` (the same 401 as any other refusal).
-fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Option<chat::Ticket> {
+fn current_ticket(
+    store: &ChatStore,
+    auth: Option<&Arc<RwLock<Auth>>>,
+    ticket: &chat::Ticket,
+    token: &str,
+) -> Option<chat::Ticket> {
     // A refused waiter writes no `chat_auth_fail` line: the request already
     // passed authentication, and the wait ends on the same 401 answer.
+    if let Some(t) = store.open(ticket.room(), &Verifier::of_secret(token)) {
+        return Some(t);
+    }
+    let session_valid = auth.is_some_and(|a| {
+        a.read()
+            .client_for(token)
+            .is_some_and(|c| c.session_room.as_deref() == Some(ticket.room()))
+    });
+    if !session_valid {
+        return None;
+    }
     if store.is_current(ticket) {
         return Some(ticket.clone());
     }
-    store.open(ticket.room(), &Verifier::of_secret(token))
+    store.open_member(ticket.room())
 }
 
 /// A fetch that waits up to `wait` for a message past the watermark (issue
@@ -1091,9 +1480,36 @@ fn current_ticket(store: &ChatStore, ticket: &chat::Ticket, token: &str) -> Opti
 /// ends it at once with the new state. A room at its receiver cap has no
 /// receiver left for the wait, so the fetch answers at once as an immediate
 /// read (issue #32 AC8).
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 async fn chat_fetch_wait(
     store: &ChatStore,
+    ticket: chat::Ticket,
+    token: &str,
+    after: u64,
+    epoch: Option<u64>,
+    limit: usize,
+    wait: Duration,
+    from_filter: Option<&[String]>,
+) -> Response {
+    chat_fetch_wait_with_auth(
+        store,
+        None,
+        ticket,
+        token,
+        after,
+        epoch,
+        limit,
+        wait,
+        from_filter,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn chat_fetch_wait_with_auth(
+    store: &ChatStore,
+    auth: Option<&Arc<RwLock<Auth>>>,
     mut ticket: chat::Ticket,
     token: &str,
     after: u64,
@@ -1109,7 +1525,7 @@ async fn chat_fetch_wait(
     let admitted_epoch = ticket.epoch();
     let mut scan_after = after;
     loop {
-        let Some(current) = current_ticket(store, &ticket, token) else {
+        let Some(current) = current_ticket(store, auth, &ticket, token) else {
             if store.verify_deleted(ticket.room(), &Verifier::of_secret(token)) {
                 return (
                     StatusCode::GONE,
@@ -1169,8 +1585,9 @@ async fn chat_attach(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let Some(ticket) = app.chat_ticket(addr, &headers, &room) else {
-        return unauthorized();
+    let ticket = match app.open_chat_ticket(addr, &headers, &room) {
+        Ok(ticket) => ticket,
+        Err(resp) => return *resp,
     };
     // Subscribe before the upgrade: the per-room socket cap is checked
     // and taken in one step, and a full room gets a plain 429. Posts made

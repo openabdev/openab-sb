@@ -328,6 +328,8 @@ pub struct Computer {
 pub struct Client {
     pub principal: Principal,
     pub token: Verifier,
+    /// Set to `Some(room)` for dynamically provisioned session-scoped clients (#50).
+    pub session_room: Option<String>,
 }
 
 impl Client {
@@ -337,6 +339,10 @@ impl Client {
         let mut caller = self.principal.resolve(computer)?;
         caller.client_token = Some(self.token.clone());
         Some(caller)
+    }
+
+    pub fn is_session_client(&self) -> bool {
+        self.session_room.is_some()
     }
 }
 
@@ -603,6 +609,7 @@ impl Config {
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
                 },
                 token,
+                session_room: None,
             });
         }
 
@@ -885,14 +892,19 @@ fn in_flight_cap(value: Option<usize>, owner: &str) -> Result<Option<usize>> {
     Ok(value)
 }
 
-/// Client and pty-attach names. v1's rule, `.` included.
-fn check_name(name: &str, owner: &str) -> Result<()> {
-    let ok = !name.is_empty()
+/// Whether `name` satisfies the client / pty-attach naming rule:
+/// 1-64 characters of `[A-Za-z0-9._-]`.
+pub fn is_valid_client_name(name: &str) -> bool {
+    !name.is_empty()
         && name.len() <= 64
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !ok {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Client and pty-attach names. v1's rule, `.` included.
+fn check_name(name: &str, owner: &str) -> Result<()> {
+    if !is_valid_client_name(name) {
         bail!("{owner}: name must be 1-64 chars of [A-Za-z0-9._-]");
     }
     Ok(())

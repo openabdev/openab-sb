@@ -12,5 +12,6 @@ pub mod mcp;
 pub mod pty;
 pub mod relay;
 pub mod server;
+pub mod session_clients;
 
 pub use server::App;
