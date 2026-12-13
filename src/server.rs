@@ -1232,8 +1232,8 @@ fn prune_session_clients_for_removed_rooms(
 }
 
 /// Best-effort flush of in-memory collision tombstones to `session-clients.json`
-/// whenever the directory is writable (on `reload_auth`, `POST`, `DELETE`, and
-/// `shut_down`). Residual window: if the directory remains non-writable (`0500`
+/// whenever the directory is writable (called on `POST`, `DELETE`, and
+/// `shut_down`, while `reload_auth` retries `already_disabled` in `merge_session_clients`). Residual window: if the directory remains non-writable (`0500`
 /// / disk full) and the process crashes before any writable operation, an
 /// in-memory tombstone cannot be written to disk (though `R4-1` still blocks
 /// any runtime-room token across restart).
@@ -3032,9 +3032,9 @@ provision_session_clients = true
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn r5_delete_post_cascade_failure_auth_consistency() {
-        let dir = std::env::temp_dir().join(format!("oab-r5-3-{}", std::process::id()));
+    #[tokio::test]
+    async fn r5_delete_post_cascade_failure_auth_consistency() {
+        let dir = std::env::temp_dir().join(format!("oab-r5-3-http-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let cursors_path = dir.join("room-cursors.json");
@@ -3078,29 +3078,41 @@ provision_session_clients = true
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
 
-        let removed = app.session_clients.delete_for_room("rt-r5-3").unwrap();
-        app.chat.close_all();
-        assert!(app
-            .chat
-            .delete_runtime_room("rt-r5-3", "rt-r5-3", "creator")
-            .is_err());
-        finish_room_session_revocation(
-            &app.auth,
-            &app.mcp.reload_tx,
-            &app.audit,
-            "rt-r5-3",
-            removed,
-        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = app.router();
+        let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx_done.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        app.chat.fail_next_delete_runtime_room();
+        let resp = reqwest::Client::new()
+            .delete(format!("http://{addr}/rooms/rt-r5-3?confirm=rt-r5-3"))
+            .bearer_auth("creator-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 503);
 
         assert!(app.session_clients.get("sess-r5-3").is_none());
         assert!(app.auth.read().client_for(token).is_none());
 
+        let _ = tx_done.send(());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
-    #[test]
-    fn r5_4_collision_tombstone_crash_path_without_shutdown() {
+    #[tokio::test]
+    async fn r5_4_collision_tombstone_crash_path_without_shutdown() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = std::env::temp_dir().join(format!("oab-r5-4-crash-{}", std::process::id()));
@@ -3141,6 +3153,22 @@ provision_session_clients = true
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
 
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = app.router();
+        let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx_done.await;
+            })
+            .await
+            .unwrap();
+        });
+
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
         let toml_collide = format!(
             r#"
@@ -3157,8 +3185,15 @@ rooms = ["ops"]
         app.reload_auth(cfg_collide.auth, &cfg_collide.pty_attach);
 
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let cfg_clean = Config::parse(&toml_base).unwrap();
-        app.reload_auth(cfg_clean.auth, &cfg_clean.pty_attach);
+        let del_resp = reqwest::Client::new()
+            .delete(format!("http://{addr}/v1/session-clients/nonexistent"))
+            .bearer_auth("admin-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status().as_u16(), 404);
+
+        let _ = tx_done.send(());
         drop(app);
 
         let app2 = App::open(&cfg, Audit::null()).unwrap();

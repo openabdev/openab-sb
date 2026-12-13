@@ -412,6 +412,8 @@ pub struct ChatStore {
     inner: Arc<RwLock<Inner>>,
     /// Fetch waits currently parked (see [`Self::park`]).
     parked: Arc<AtomicUsize>,
+    #[cfg(test)]
+    fail_next_delete: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Marks one fetch wait as parked. Dropping it ends the mark.
@@ -704,12 +706,25 @@ impl ChatStore {
         Self::validate_delete_runtime_room(&inner, name, confirm, caller_name)
     }
 
+    #[cfg(test)]
+    pub fn fail_next_delete_runtime_room(&self) {
+        self.fail_next_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn delete_runtime_room(
         &self,
         name: &str,
         confirm: &str,
         caller_name: &str,
     ) -> Result<(), DeleteRoomError> {
+        #[cfg(test)]
+        if self
+            .fail_next_delete
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(DeleteRoomError::Closed);
+        }
         let mut inner = self.inner.write();
         Self::validate_delete_runtime_room(&inner, name, confirm, caller_name)?;
         let removed = inner.rooms.remove(name).expect("checked above");
