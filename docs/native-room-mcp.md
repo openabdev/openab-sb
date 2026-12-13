@@ -134,3 +134,19 @@ can dynamically provision and revoke single-room session clients without editing
   - Revocation takes effect immediately: subsequent requests return `401`, parked
     HTTP long-polls return `401`, and established `/chat/{room}/attach` WebSockets
     close with code `4003`.
+
+### Accepted Residual Risk: Client / Room-Name Existence Signal
+
+- **Precondition**: Exploitation requires an authenticated `[[client]]` bearer
+  that already holds `provision_session_clients = true`.
+- **Signal leaked**: When a flag-holding caller invokes `POST /v1/session-clients`,
+  error distinguishability (`409 CLIENT_NAME_TAKEN` vs `201`, or `404` vs `403` for
+  in-scope rooms) leaks only whether a `client_name` or room name exists. It
+  exposes **no** room content, **no** member identities, and **no** messages.
+- **Explicit risk acceptance**: This is a deliberately accepted residual risk of
+  the provisioning API. Both alternative designs were considered and rejected:
+  - **Per-room namespace** (`(room, client_name)` composite keys): disproportionate
+    API, CLI, and UX complexity for an existence-only signal gated behind a
+    dedicated provisioning capability.
+  - **Server-generated unguessable `client_name`**: breaks human-readable `from`
+    stamps in chat rooms, which the native room model depends on.
