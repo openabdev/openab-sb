@@ -2096,3 +2096,103 @@ secret_sha256 = {ops_ver:?}
     assert_ne!(poll_res["result"]["isError"], true, "{poll_res}");
     assert_eq!(senders(&poll_res), vec!["alice"]);
 }
+
+#[tokio::test]
+async fn mcp_computer_poll_query_from_overridden_by_arguments_from() {
+    let dir = TempDir::new("mcp-computer-poll-from");
+    let cursors_path = dir.path.join("cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[computer]]
+name = "m1"
+secret_sha256 = {m1_ver:?}
+
+[[client]]
+name = "r1"
+token_sha256 = {r1_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops_ver:?}
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        m1_ver = verifier(M1_SECRET),
+        r1_ver = verifier("r1-token"),
+        ops_ver = verifier(OPS_ROOM_SECRET),
+    );
+    let sb = start_sb(&toml).await;
+
+    let poll_http = sb.http.clone();
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        poll_http
+            .post(format!("http://{poll_addr}/mcp/m1?from=alice"))
+            .bearer_auth("r1-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "room_poll",
+                    "arguments": {
+                        "room": "ops",
+                        "wait_secs": 5,
+                        "from": ["eve"]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Post from `alice` (allowed by ?from=alice, but excluded by arguments.from=["eve"]).
+    let alice_resp = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "alice", "body": "should-not-wake" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(alice_resp.status().as_u16(), 200);
+
+    // Give room_poll a brief window to prove `alice` did not wake it.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !poll_task.is_finished(),
+        "room_poll woke early on `alice` despite arguments.from=[\"eve\"]"
+    );
+
+    // Post from `eve` -> must wake room_poll and return only `eve`.
+    let eve_resp = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "eve", "body": "should-wake" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eve_resp.status().as_u16(), 200);
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(3), poll_task)
+        .await
+        .expect("room_poll timed out waiting for eve")
+        .unwrap();
+    assert_ne!(poll_res["result"]["isError"], true, "{poll_res}");
+    let senders: Vec<&str> = poll_res["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["from"].as_str().unwrap())
+        .collect();
+    assert_eq!(senders, vec!["eve"]);
+}
