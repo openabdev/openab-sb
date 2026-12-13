@@ -566,13 +566,14 @@ impl Mcp {
         let Some((rooms, _)) = self.live_client_rooms(who) else {
             return false;
         };
-        rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
+        rooms.contains(room)
+            || (!who.is_session && self.chat.is_runtime_creator(room, &who.principal))
     }
 
     fn is_deleted_for_caller(&self, who: &Caller, room: &str) -> bool {
         self.chat.is_deleted(room)
             && (self.is_room_member(who, room)
-                || self.chat.is_deleted_creator(room, &who.principal))
+                || (!who.is_session && self.chat.is_deleted_creator(room, &who.principal)))
     }
 
     fn open_member_for(&self, who: &Caller, room: &str) -> MemberTicket {
@@ -699,9 +700,14 @@ impl Mcp {
             .live_client_rooms(who)
             .map(|(rooms, _)| rooms)
             .unwrap_or_default();
+        let owner_name = if who.is_session {
+            ""
+        } else {
+            who.principal.as_str()
+        };
         let rooms = self
             .chat
-            .list_rooms_for(&who.principal, &allowlist, include_archived);
+            .list_rooms_for(owner_name, &allowlist, include_archived);
         let payload = json!({ "rooms": rooms });
         tool_result(id, payload.to_string(), Some(payload), false)
     }

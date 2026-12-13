@@ -269,6 +269,7 @@ impl Principal {
                     max_inflight: self.max_inflight,
                     wildcard: self.computers.is_any(),
                     client_token: None,
+                    is_session: false,
                 })
             }
             None => match &self.default_computer {
@@ -283,6 +284,7 @@ impl Principal {
                         max_inflight: self.max_inflight,
                         wildcard: self.computers.is_any(),
                         client_token: None,
+                        is_session: false,
                     })
                 }
                 None => (!self.rooms.is_empty() || self.manage_rooms).then(|| Caller {
@@ -294,6 +296,7 @@ impl Principal {
                     max_inflight: self.max_inflight,
                     wildcard: false,
                     client_token: None,
+                    is_session: false,
                 }),
             },
         }
@@ -315,6 +318,8 @@ pub struct Caller {
     /// For `[[client]]` requests, the token verifier that authenticated the
     /// caller, used to verify live room membership across SIGHUP reloads.
     pub client_token: Option<Verifier>,
+    /// True when this caller is a dynamically provisioned session-scoped client.
+    pub is_session: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -338,6 +343,7 @@ impl Client {
     pub fn resolve(&self, computer: Option<&str>) -> Option<Caller> {
         let mut caller = self.principal.resolve(computer)?;
         caller.client_token = Some(self.token.clone());
+        caller.is_session = self.is_session_client();
         Some(caller)
     }
 

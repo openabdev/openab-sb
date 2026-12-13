@@ -11,13 +11,9 @@ use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionClientRecord {
@@ -92,36 +88,7 @@ impl SessionClientStore {
         let Some(path) = path else {
             return Ok(Self::in_memory());
         };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let existed = parent.exists();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .with_context(|| {
-                        format!("creating session clients directory {}", parent.display())
-                    })?;
-                if !existed {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .with_context(|| {
-                            format!(
-                                "setting permissions on session clients directory {}",
-                                parent.display()
-                            )
-                        })?;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = existed;
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("creating session clients directory {}", parent.display())
-                })?;
-            }
-        }
+        crate::persist::ensure_private_parent_dir(path, "session clients")?;
 
         let data = match std::fs::read_to_string(path) {
             Ok(text) => {
@@ -165,6 +132,11 @@ impl SessionClientStore {
                 data,
             })),
         })
+    }
+
+    /// Look up one session client record by name.
+    pub fn get(&self, client_name: &str) -> Option<SessionClientRecord> {
+        self.inner.lock().data.clients.get(client_name).cloned()
     }
 
     /// Return all persisted session clients as `Client` entries.
@@ -227,54 +199,7 @@ impl SessionClientStore {
 }
 
 fn write_atomic(path: &Path, data: &SessionClientsFile) -> Result<()> {
-    let serialized = serde_json::to_vec_pretty(data)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{seq}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("session-clients"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp_path)
-            .with_context(|| format!("creating temp file {}", tmp_path.display()))?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
-
-    let write_res = (|| -> Result<()> {
-        file.write_all(&serialized)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    drop(file);
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "renaming session clients temp file {} to {}",
-                tmp_path.display(),
-                path.display()
-            )
-        });
-    }
-    Ok(())
+    crate::persist::write_atomic_json(path, data, "session-clients.json", "session clients")
 }
 
 #[cfg(test)]

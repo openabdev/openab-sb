@@ -11,11 +11,12 @@ use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+#[cfg(test)]
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,33 +69,7 @@ impl CursorStore {
         let Some(path) = path else {
             return Ok(Self::in_memory());
         };
-        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            let existed = parent.exists();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-                std::fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .with_context(|| format!("creating cursor directory {}", parent.display()))?;
-                if !existed {
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
-                        .with_context(|| {
-                            format!(
-                                "setting permissions on cursor directory {}",
-                                parent.display()
-                            )
-                        })?;
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = existed;
-                std::fs::create_dir_all(parent)
-                    .with_context(|| format!("creating cursor directory {}", parent.display()))?;
-            }
-        }
+        crate::persist::ensure_private_parent_dir(path, "cursor")?;
         let data = if path.exists() {
             #[cfg(unix)]
             {
@@ -193,38 +168,7 @@ impl CursorStore {
 }
 
 fn write_atomic(path: &Path, data: &CursorFile) -> Result<()> {
-    let encoded = serde_json::to_vec_pretty(data).context("serializing room cursors")?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("room-cursors.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{seq}"));
-
-    let result = (|| -> Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options
-            .open(&tmp_path)
-            .with_context(|| format!("creating temp cursor file {}", tmp_path.display()))?;
-        file.write_all(&encoded)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)
-            .with_context(|| format!("renaming {} -> {}", tmp_path.display(), path.display()))?;
-        Ok(())
-    })();
-
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result
+    crate::persist::write_atomic_json(path, data, "room-cursors.json", "room cursors")
 }
 
 #[cfg(test)]

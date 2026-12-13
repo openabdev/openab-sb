@@ -121,7 +121,11 @@ single-room session clients without editing `openab-sb.toml`:
     Cross-room access, `/rooms` management, `/v1/session-clients`, and `/mcp/{computer}`
     are rejected with `403`.
 - `DELETE /v1/session-clients/{client_name}`:
-  - Requires `manage_rooms = true` (`401`/`403`).
-  - Revokes a provisioned session client (`200`), returns `404` if not found, and
-    returns `403` if `client_name` refers to a static config client.
-  - The revoked token is rejected immediately (`401`) on subsequent requests.
+  - Requires `manage_rooms = true` (`401`/`403`) and enforces the same `rooms`
+    allowlist / runtime-creator check as `POST /v1/session-clients` against the
+    target client's room (`403` if outside caller's allowlist).
+  - Revokes a provisioned session client (`200` on first revoke, `404` once absent),
+    and returns `403` if `client_name` refers to a static config client.
+  - Revocation takes effect immediately: subsequent requests return `401`, parked
+    HTTP long-polls return `401`, and established `/chat/{room}/attach` WebSockets
+    close with code `4003`.

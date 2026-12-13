@@ -72,6 +72,7 @@ pub struct App {
     /// reload either finishes before shutdown starts or does not start.
     /// `true` once shutdown has begun.
     lifecycle: Arc<parking_lot::Mutex<bool>>,
+    auth_mutation: Arc<parking_lot::Mutex<()>>,
     session_clients: SessionClientStore,
 }
 
@@ -106,6 +107,7 @@ impl App {
             audit,
             chat,
             lifecycle: Arc::new(parking_lot::Mutex::new(false)),
+            auth_mutation: Arc::new(parking_lot::Mutex::new(())),
             session_clients,
         })
     }
@@ -200,6 +202,7 @@ impl App {
             self.audit
                 .event("chat_room_revoked", json!({ "room": room }));
         }
+        let _auth_guard = self.auth_mutation.lock();
         let mut auth = auth;
         merge_session_clients(&mut auth, &self.session_clients);
         *self.auth.write() = auth;
@@ -562,6 +565,11 @@ fn pty_rooms_map(attaches: &[PtyAttach]) -> HashMap<String, BTreeSet<String>> {
         .collect()
 }
 
+struct OpenedTicket {
+    ticket: chat::Ticket,
+    session_verifier: Option<Verifier>,
+}
+
 impl App {
     /// Open a chat ticket for `room` using either a room secret or a
     /// session-scoped client token bound to `room`.
@@ -570,7 +578,7 @@ impl App {
         addr: SocketAddr,
         headers: &HeaderMap,
         room: &str,
-    ) -> Result<chat::Ticket, Box<Response>> {
+    ) -> Result<OpenedTicket, Box<Response>> {
         let Some(token) = authorization(headers) else {
             self.audit.auth_failure(
                 "chat_auth_fail",
@@ -579,7 +587,10 @@ impl App {
             return Err(Box::new(unauthorized()));
         };
         if let Some(ticket) = self.chat.open(room, &Verifier::of_secret(token)) {
-            return Ok(ticket);
+            return Ok(OpenedTicket {
+                ticket,
+                session_verifier: None,
+            });
         }
         let session_client = self
             .auth
@@ -590,7 +601,10 @@ impl App {
         if let Some(client) = session_client {
             if client.session_room.as_deref() == Some(room) {
                 if let Some(ticket) = self.chat.open_member(room) {
-                    return Ok(ticket);
+                    return Ok(OpenedTicket {
+                        ticket,
+                        session_verifier: Some(client.token),
+                    });
                 }
                 if self.chat.is_deleted(room) {
                     return Err(Box::new(
@@ -688,7 +702,7 @@ async fn chat_send(
     body: Bytes,
 ) -> Response {
     let ticket = match app.open_chat_ticket(addr, &headers, &room) {
-        Ok(ticket) => ticket,
+        Ok(opened) => opened.ticket,
         Err(resp) => return *resp,
     };
     let post: chat::Post = match serde_json::from_slice(&body) {
@@ -771,11 +785,14 @@ async fn rooms_list(
     let Some(client) = authenticate_client(&app, &headers) else {
         return unauthorized();
     };
-    let rooms = app.chat.list_rooms_for(
-        &client.principal.name,
-        &client.principal.rooms,
-        params.include_archived,
-    );
+    let owner_name = if client.is_session_client() {
+        ""
+    } else {
+        client.principal.name.as_str()
+    };
+    let rooms =
+        app.chat
+            .list_rooms_for(owner_name, &client.principal.rooms, params.include_archived);
     Json(serde_json::json!({ "rooms": rooms })).into_response()
 }
 
@@ -1037,6 +1054,12 @@ fn merge_session_clients(auth: &mut Auth, store: &SessionClientStore) {
     }
 }
 
+fn caller_may_access_session_room(app: &App, caller: &Client, room: &str) -> bool {
+    caller.principal.rooms.is_empty()
+        || caller.principal.rooms.contains(room)
+        || app.chat.is_runtime_creator(room, &caller.principal.name)
+}
+
 #[derive(Deserialize)]
 struct CreateSessionClientRequest {
     room: String,
@@ -1081,12 +1104,7 @@ async fn session_clients_create(
         )
             .into_response();
     }
-    if !caller.principal.rooms.is_empty()
-        && !caller.principal.rooms.contains(&req.room)
-        && !app
-            .chat
-            .is_runtime_creator(&req.room, &caller.principal.name)
-    {
+    if !caller_may_access_session_room(&app, &caller, &req.room) {
         app.audit.event(
             "session_client_create_denied",
             serde_json::json!({
@@ -1125,6 +1143,7 @@ async fn session_clients_create(
     let verifier = Verifier::of_secret(&token);
     let token_sha256 = verifier.render();
 
+    let _auth_guard = app.auth_mutation.lock();
     if app
         .auth
         .read()
@@ -1185,26 +1204,7 @@ async fn session_clients_create(
         }
     };
 
-    {
-        let mut auth = app.auth.write();
-        if auth
-            .clients
-            .iter()
-            .any(|c| c.principal.name == record.client_name)
-        {
-            drop(auth);
-            let _ = app.session_clients.delete(&record.client_name);
-            return (
-                StatusCode::CONFLICT,
-                Json(serde_json::json!({
-                    "error": format!("client `{}` already exists", record.client_name),
-                    "code": "CLIENT_NAME_TAKEN",
-                })),
-            )
-                .into_response();
-        }
-        auth.clients.push(new_client);
-    }
+    app.auth.write().clients.push(new_client);
 
     app.audit.event(
         "session_client_created",
@@ -1247,6 +1247,8 @@ async fn session_clients_delete(
         );
         return forbidden_manage_rooms(&caller.principal.name);
     }
+
+    let _auth_guard = app.auth_mutation.lock();
     if app
         .auth
         .read()
@@ -1263,6 +1265,39 @@ async fn session_clients_delete(
         )
             .into_response();
     }
+    let Some(target) = app.session_clients.get(&client_name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("session client `{client_name}` not found"),
+                "code": "CLIENT_NOT_FOUND",
+            })),
+        )
+            .into_response();
+    };
+    if !caller_may_access_session_room(&app, &caller, &target.room) {
+        app.audit.event(
+            "session_client_revoke_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "client_name": client_name,
+                "room": audit_room(&target.room),
+                "reason": "room_not_allowed",
+            }),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!(
+                    "caller `{}` does not have access to room `{}`",
+                    caller.principal.name, target.room
+                ),
+                "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    }
+
     match app.session_clients.delete(&client_name) {
         Ok(Some(removed)) => {
             app.auth
@@ -1311,7 +1346,7 @@ async fn room_info(
     headers: HeaderMap,
 ) -> Response {
     let ticket = match app.open_chat_ticket(addr, &headers, &room) {
-        Ok(ticket) => ticket,
+        Ok(opened) => opened.ticket,
         Err(resp) => return *resp,
     };
     match app.chat.meta(&ticket) {
@@ -1386,7 +1421,7 @@ async fn chat_fetch(
 ) -> Response {
     // Auth first: a wrong secret answers now, never after a wait.
     let ticket = match app.open_chat_ticket(addr, &headers, &room) {
-        Ok(ticket) => ticket,
+        Ok(opened) => opened.ticket,
         Err(resp) => {
             if resp.status() == StatusCode::UNAUTHORIZED {
                 if let Some(token) = authorization(&headers) {
@@ -1429,9 +1464,11 @@ async fn chat_fetch(
     let Some(token) = authorization(&headers).map(str::to_owned) else {
         return unauthorized();
     };
+    let reload_rx = app.mcp.reload_tx.subscribe();
     chat_fetch_wait_with_auth(
         &app.chat,
         Some(&app.auth),
+        Some(reload_rx),
         ticket,
         &token,
         after,
@@ -1495,6 +1532,7 @@ async fn chat_fetch_wait(
     chat_fetch_wait_with_auth(
         store,
         None,
+        None,
         ticket,
         token,
         after,
@@ -1506,10 +1544,20 @@ async fn chat_fetch_wait(
     .await
 }
 
+async fn wait_reload(rx: Option<&mut tokio::sync::watch::Receiver<u64>>) {
+    match rx {
+        Some(rx) => {
+            let _ = rx.changed().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat_fetch_wait_with_auth(
     store: &ChatStore,
     auth: Option<&Arc<RwLock<Auth>>>,
+    mut reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
     mut ticket: chat::Ticket,
     token: &str,
     after: u64,
@@ -1525,6 +1573,9 @@ async fn chat_fetch_wait_with_auth(
     let admitted_epoch = ticket.epoch();
     let mut scan_after = after;
     loop {
+        if let Some(rx) = reload_rx.as_mut() {
+            let _ = rx.borrow_and_update();
+        }
         let Some(current) = current_ticket(store, auth, &ticket, token) else {
             if store.verify_deleted(ticket.room(), &Verifier::of_secret(token)) {
                 return (
@@ -1568,6 +1619,7 @@ async fn chat_fetch_wait_with_auth(
         let _parked = store.park();
         tokio::select! {
             () = ticket.revoked() => {}
+            _ = wait_reload(reload_rx.as_mut()) => {}
             // Any message, a lag, or a closed channel (the room was removed or
             // the server shuts down) sends the next pass back to the log, which
             // re-opens the room or refuses.
@@ -1585,10 +1637,15 @@ async fn chat_attach(
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let ticket = match app.open_chat_ticket(addr, &headers, &room) {
-        Ok(ticket) => ticket,
+    let opened = match app.open_chat_ticket(addr, &headers, &room) {
+        Ok(opened) => opened,
         Err(resp) => return *resp,
     };
+    let ticket = opened.ticket;
+    let session_verifier = opened.session_verifier;
+    let reload_rx = session_verifier
+        .as_ref()
+        .map(|_| app.mcp.reload_tx.subscribe());
     // Subscribe before the upgrade: the per-room socket cap is checked
     // and taken in one step, and a full room gets a plain 429. Posts made
     // from here on wait on the channel; the watermark drops the overlap
@@ -1609,7 +1666,17 @@ async fn chat_attach(
     ws.max_message_size(chat::MAX_POST_BYTES)
         .max_frame_size(chat::MAX_POST_BYTES)
         .on_upgrade(move |socket| async move {
-            serve_chat(socket, app, ticket, live, after, epoch).await
+            serve_chat(
+                socket,
+                app,
+                ticket,
+                live,
+                after,
+                epoch,
+                session_verifier,
+                reload_rx,
+            )
+            .await
         })
 }
 
@@ -1763,6 +1830,7 @@ fn revoked_or_going_away(store: &ChatStore) -> ChatEnd {
 /// The socket closes with `4003` when a reload rotates or removes the room's
 /// secret, with `1001` on shutdown, and is dropped when the peer stays silent
 /// past the ping budget or stops reading for [`CHAT_SEND_TIMEOUT`].
+#[allow(clippy::too_many_arguments)]
 async fn serve_chat(
     socket: WebSocket,
     app: App,
@@ -1770,9 +1838,22 @@ async fn serve_chat(
     live: tokio::sync::broadcast::Receiver<Arc<chat::Message>>,
     after: u64,
     epoch: Option<u64>,
+    session_verifier: Option<Verifier>,
+    reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) {
     let (mut sink, stream) = socket.split();
-    let end = run_chat(&mut sink, stream, &app, &ticket, live, after, epoch).await;
+    let end = run_chat(
+        &mut sink,
+        stream,
+        &app,
+        &ticket,
+        live,
+        after,
+        epoch,
+        session_verifier,
+        reload_rx,
+    )
+    .await;
     if let ChatEnd::Close(code) = end {
         let reason = match code {
             close_code::GOING_AWAY => "switchboard shutting down",
@@ -1786,6 +1867,18 @@ async fn serve_chat(
     }
 }
 
+fn session_ticket_still_valid(app: &App, room: &str, session_verifier: Option<&Verifier>) -> bool {
+    let Some(verifier) = session_verifier else {
+        return true;
+    };
+    app.auth
+        .read()
+        .clients
+        .iter()
+        .any(|c| c.session_room.as_deref() == Some(room) && c.token.matches(verifier))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_chat(
     sink: &mut ChatSink,
     mut stream: futures_util::stream::SplitStream<WebSocket>,
@@ -1794,8 +1887,16 @@ async fn run_chat(
     mut live: tokio::sync::broadcast::Receiver<Arc<chat::Message>>,
     after: u64,
     epoch: Option<u64>,
+    session_verifier: Option<Verifier>,
+    mut reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> ChatEnd {
     let store = &app.chat;
+    if let Some(rx) = reload_rx.as_mut() {
+        let _ = rx.borrow_and_update();
+    }
+    if !session_ticket_still_valid(app, ticket.room(), session_verifier.as_ref()) {
+        return ChatEnd::Close(close_code::REVOKED);
+    }
     // The first frame says which sequence this is, and whether the
     // watermark the member brought belongs to another one (then the
     // backlog starts from the oldest message). It has no `id`, so it is
@@ -1827,6 +1928,11 @@ async fn run_chat(
     let mut silent: u32 = 0;
     loop {
         tokio::select! {
+            _ = wait_reload(reload_rx.as_mut()) => {
+                if !session_ticket_still_valid(app, ticket.room(), session_verifier.as_ref()) {
+                    return ChatEnd::Close(close_code::REVOKED);
+                }
+            }
             incoming = stream.next() => {
                 let Some(Ok(frame)) = incoming else { return ChatEnd::Gone };
                 silent = 0;

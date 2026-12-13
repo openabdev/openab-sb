@@ -274,7 +274,7 @@ async fn serve(path: PathBuf) -> Result<()> {
                         }
                         if fresh.room_cursors_path != running_cursors_path {
                             tracing::warn!(
-                                "room_cursors_path changed; keeping the old cursor file until a \
+                                "room_cursors_path changed; keeping the old cursor and session-clients files until a \
                                  restart"
                             );
                         }
