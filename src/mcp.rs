@@ -569,10 +569,21 @@ impl Mcp {
             return false;
         };
         if who.is_session {
+            if !rooms.contains(room) {
+                return false;
+            }
             let live_id = self.chat.room_identity(room);
-            return rooms.contains(room)
-                && live_id.is_some()
-                && live_id == who.session_room_identity;
+            if live_id.is_none() || live_id != who.session_room_identity {
+                self.audit.auth_failure(
+                    "chat_room_identity_mismatch",
+                    json!({
+                        "principal": who.principal,
+                        "room": audit_room(room),
+                    }),
+                );
+                return false;
+            }
+            return true;
         }
         rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
     }
@@ -712,9 +723,15 @@ impl Mcp {
         } else {
             who.principal.as_str()
         };
-        let rooms = self
+        let mut rooms = self
             .chat
             .list_rooms_for(owner_name, &allowlist, include_archived);
+        if who.is_session {
+            rooms.retain(|r| {
+                let live_id = self.chat.room_identity(&r.name);
+                live_id.is_some() && live_id == who.session_room_identity
+            });
+        }
         let payload = json!({ "rooms": rooms });
         tool_result(id, payload.to_string(), Some(payload), false)
     }
@@ -1005,7 +1022,16 @@ impl Mcp {
                 let payload = json!({ "deleted": true, "room": name });
                 tool_result(id, payload.to_string(), Some(payload), false)
             }
-            Err(err) => self.delete_room_error_result(who, id, name, err),
+            Err(err) => {
+                crate::server::finish_room_session_revocation(
+                    &self.auth,
+                    &self.reload_tx,
+                    &self.audit,
+                    name,
+                    revoked_sessions,
+                );
+                self.delete_room_error_result(who, id, name, err)
+            }
         }
     }
 

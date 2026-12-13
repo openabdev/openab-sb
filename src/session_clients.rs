@@ -19,18 +19,20 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub struct SessionClientRecord {
     pub client_name: String,
     pub room: String,
-    pub room_kind: crate::chat::RoomKind,
-    pub room_instance_id: String,
+    #[serde(default)]
+    pub room_kind: Option<crate::chat::RoomKind>,
+    #[serde(default)]
+    pub room_instance_id: Option<String>,
     pub token_sha256: String,
     pub created_at: u64,
 }
 
 impl SessionClientRecord {
-    pub fn room_identity(&self) -> crate::chat::RoomIdentity {
-        crate::chat::RoomIdentity {
-            kind: self.room_kind,
-            instance_id: self.room_instance_id.clone(),
-        }
+    pub fn room_identity(&self) -> Option<crate::chat::RoomIdentity> {
+        Some(crate::chat::RoomIdentity {
+            kind: self.room_kind?,
+            instance_id: self.room_instance_id.clone()?,
+        })
     }
 
     pub fn to_client(&self) -> Result<Client> {
@@ -49,7 +51,7 @@ impl SessionClientRecord {
             },
             token,
             session_room: Some(self.room.clone()),
-            session_room_identity: Some(self.room_identity()),
+            session_room_identity: self.room_identity(),
         })
     }
 }
@@ -172,8 +174,8 @@ impl SessionClientStore {
         let record = SessionClientRecord {
             client_name: client_name.clone(),
             room,
-            room_kind: room_identity.kind,
-            room_instance_id: room_identity.instance_id,
+            room_kind: Some(room_identity.kind),
+            room_instance_id: Some(room_identity.instance_id),
             token_sha256,
             created_at,
         };
@@ -390,6 +392,39 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_record_without_room_identity_deserializes_and_is_pruned() {
+        let dir = std::env::temp_dir().join(format!("oab-sc-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session-clients.json");
+
+        let verifier = Verifier::of_secret("legacy-tok").render();
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "clients": {
+                "legacy-sess": {
+                    "client_name": "legacy-sess",
+                    "room": "ops",
+                    "token_sha256": verifier,
+                    "created_at": 1000
+                }
+            }
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+
+        let store = SessionClientStore::open(Some(&path)).unwrap();
+        let rec = store.get("legacy-sess").unwrap();
+        assert!(rec.room_identity().is_none());
+
+        // Pruning records whose room_identity() is None removes legacy records cleanly.
+        let pruned = store.prune_where(|r| r.room_identity().is_some()).unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert!(store.get("legacy-sess").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

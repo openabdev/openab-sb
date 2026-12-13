@@ -241,10 +241,11 @@ struct Room {
 impl Room {
     fn new(secret: Verifier, generation: u64, epoch: u64) -> Self {
         let (live, _) = broadcast::channel(LIVE_CHANNEL);
+        let instance_id = format!("static:{}", secret.render());
         Self {
             secret,
             config_managed: true,
-            instance_id: "static".to_owned(),
+            instance_id,
             created_at: chrono::Utc::now().to_rfc3339(),
             created_by: None,
             title: None,
@@ -544,8 +545,8 @@ impl ChatStore {
                     let room = inner.rooms.get_mut(&c.name).expect("present");
                     room.secret = c.secret.clone();
                     room.config_managed = true;
+                    room.instance_id = format!("static:{}", c.secret.render());
                     if !config_managed {
-                        room.instance_id = "static".to_owned();
                         room.created_by = None;
                         room.archived = false;
                         room.title = None;

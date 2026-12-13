@@ -1312,6 +1312,11 @@ rooms = ["ops"]
     }));
 }
 
+// Note on M1 dual-gate behavior: `room-mgr` here has `rooms = []`, so even if
+// `provision_session_clients` were bypassed, `caller_may_access_session_room`
+// still denies with `403` (`room_not_allowed`), failing at the audit assertion;
+// `f3_4` tests `mgr-only` with `rooms = ["ops"]`, where bypassing the cap gate
+// causes `DELETE` to return `200` instead of `403`.
 #[tokio::test]
 async fn f3_1_manage_rooms_without_provision_capability_denied() {
     let dir = TempDir::new("f3-1");
@@ -2277,6 +2282,40 @@ provision_session_clients = true
         .unwrap();
     assert_eq!(del_http_fail.status().as_u16(), 500);
 
+    // Immediate post-failure invariants: room still exists, old token can still read,
+    // and session record is still on disk.
+    let rooms_after_http_fail: Value = sb
+        .http
+        .get(format!("http://{}/rooms?include_archived=true", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rooms_after_http_fail["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "rt-http"));
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/rt-http/messages?after=0", sb.addr))
+            .bearer_auth(&tok_http)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let sc_http_fail: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path.join("session-clients.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(sc_http_fail["clients"].get("sess-http").is_some());
+
     // Restore permissions -> DELETE succeeds -> creator-b recreates `rt-http` -> old token MUST be 401.
     std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(
@@ -2373,6 +2412,40 @@ provision_session_clients = true
         .unwrap();
     assert_eq!(del_mcp_fail["result"]["isError"], true);
 
+    // Immediate post-failure invariants: room still exists, old token can still read,
+    // and session record is still on disk.
+    let rooms_after_mcp_fail: Value = sb
+        .http
+        .get(format!("http://{}/rooms?include_archived=true", sb.addr))
+        .bearer_auth("creator-a-tok")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rooms_after_mcp_fail["rooms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "rt-mcp"));
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/rt-mcp/messages?after=0", sb.addr))
+            .bearer_auth(&tok_mcp)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+    let sc_mcp_fail: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path.join("session-clients.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(sc_mcp_fail["clients"].get("sess-mcp-del").is_some());
+
     // Restore permissions -> MCP room_delete succeeds -> creator-b recreates `rt-mcp` -> old token MUST be 401.
     std::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o700)).unwrap();
     let del_mcp_ok: Value = sb
@@ -2416,4 +2489,101 @@ provision_session_clients = true
             .as_u16(),
         401
     );
+}
+
+#[tokio::test]
+async fn r5_static_rotation_reload_restart_parity() {
+    let make_toml = |cursors: &Path, secret: &str| {
+        format!(
+            r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+            cursors = cursors.to_string_lossy(),
+            ops = verifier(secret),
+            admin = verifier(ADMIN_TOKEN),
+        )
+    };
+
+    // Path A: SIGHUP (reload_auth) rotates `ops` secret -> revokes old session token.
+    let dir_a = TempDir::new("r5-2-sighup");
+    let cursors_a = dir_a.path.join("room-cursors.json");
+    let sb_a = start_sb(&make_toml(&cursors_a, "ops-secret-v1"), Audit::null()).await;
+    let c_a: Value = sb_a
+        .http
+        .post(format!("http://{}/v1/session-clients", sb_a.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "sess-a" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok_a = c_a["token"].as_str().unwrap().to_owned();
+
+    let cfg_a2 = Config::parse(&make_toml(&cursors_a, "ops-secret-v2")).unwrap();
+    sb_a.app.reload_auth(cfg_a2.auth, &cfg_a2.pty_attach);
+    assert_eq!(
+        sb_a.http
+            .get(format!("http://{}/room/ops/messages?after=0", sb_a.addr))
+            .bearer_auth(&tok_a)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let disk_a: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir_a.path.join("session-clients.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(disk_a["clients"].get("sess-a").is_none());
+
+    // Path B: Offline restart rotates `ops` secret -> identical 401 + pruned record.
+    let dir_b = TempDir::new("r5-2-restart");
+    let cursors_b = dir_b.path.join("room-cursors.json");
+    let sb_b = start_sb(&make_toml(&cursors_b, "ops-secret-v1"), Audit::null()).await;
+    let c_b: Value = sb_b
+        .http
+        .post(format!("http://{}/v1/session-clients", sb_b.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "sess-b" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok_b = c_b["token"].as_str().unwrap().to_owned();
+    drop(sb_b);
+
+    let sb_b2 = start_sb(&make_toml(&cursors_b, "ops-secret-v2"), Audit::null()).await;
+    assert_eq!(
+        sb_b2
+            .http
+            .get(format!("http://{}/room/ops/messages?after=0", sb_b2.addr))
+            .bearer_auth(&tok_b)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    let disk_b: Value = serde_json::from_str(
+        &std::fs::read_to_string(dir_b.path.join("session-clients.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(disk_b["clients"].get("sess-b").is_none());
 }
