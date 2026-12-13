@@ -9,8 +9,10 @@ pub mod config;
 pub mod cursors;
 pub mod hub;
 pub mod mcp;
+pub(crate) mod persist;
 pub mod pty;
 pub mod relay;
 pub mod server;
+pub mod session_clients;
 
 pub use server::App;

@@ -100,3 +100,37 @@ openab-sb relay \
   --mcp-url "https://sb.<tailnet>.ts.net/mcp" \
   --client-token-file ~/.config/openab-sb/pty-1040.client.token
 ```
+
+## 5. Session-Scoped Room Client Provisioning (`/v1/session-clients`)
+
+Callers with `provision_session_clients = true` (decoupled from `manage_rooms`)
+can dynamically provision and revoke single-room session clients without editing
+`openab-sb.toml`:
+
+- `POST /v1/session-clients` with JSON `{ "room": "<room>", "client_name": "<name>" }`:
+  - Requires a `[[client]]` bearer token with `provision_session_clients = true`
+    (`401` if unauthenticated, `403` if `provision_session_clients = false` or if
+    `room` is neither in the caller's `rooms` allowlist nor a runtime room
+    created by that caller — empty `rooms` is deny-by-default for static rooms).
+  - Validates `client_name` (`1–64` chars of `[A-Za-z0-9._-]`), checks that `room`
+    exists (`404` otherwise) and `client_name` does not collide with any static or
+    session client (`409` otherwise).
+  - Mints a random token, stores only its `sha256:` verifier (persisted atomically
+    to `session-clients.json` next to `room_cursors_path` when configured), and
+    returns `{ "client_name", "room", "token", "created_at" }` once (`201`).
+  - **Permission boundary**: the issued token can access only that single `room`
+    (`/room/{room}/*`, `/chat/{room}/*`, and MCP `room_fetch`/`room_poll`/`room_send`).
+    Cross-room access, `/rooms` management, `/v1/session-clients`, and `/mcp/{computer}`
+    are rejected with `403`.
+- `DELETE /v1/session-clients/{client_name}`:
+  - Requires `provision_session_clients = true` (`401`/`403`) and enforces the
+    same `rooms` allowlist / runtime-creator check as `POST /v1/session-clients`
+    against the target client's room (`403` if outside caller's allowlist).
+  - **SIGHUP semantics**: revoking `provision_session_clients` or `rooms` scope
+    via SIGHUP affects future `POST`/`DELETE /v1/session-clients` calls only;
+    already-issued session tokens remain valid until `DELETE`.
+  - Revokes a provisioned session client (`200` on first revoke, `404` once absent),
+    and returns `403` if `client_name` refers to a static config client.
+  - Revocation takes effect immediately: subsequent requests return `401`, parked
+    HTTP long-polls return `401`, and established `/chat/{room}/attach` WebSockets
+    close with code `4003`.

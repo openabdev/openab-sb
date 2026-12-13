@@ -101,6 +101,8 @@ struct RawClient {
     rooms: Vec<String>,
     #[serde(default)]
     manage_rooms: bool,
+    #[serde(default)]
+    provision_session_clients: bool,
     max_inflight: Option<usize>,
 }
 
@@ -246,6 +248,8 @@ pub struct Principal {
     pub rooms: BTreeSet<String>,
     /// Whether this client can create and manage runtime-created rooms (#53).
     pub manage_rooms: bool,
+    /// Whether this client can provision/revoke session-scoped room clients (#50).
+    pub provision_session_clients: bool,
     /// This caller's in-flight cap on one computer. `None` = half the live
     /// socket's `max_inflight`, rounded up.
     pub max_inflight: Option<usize>,
@@ -266,9 +270,12 @@ impl Principal {
                     tools: Some(tools.clone()),
                     rooms: self.rooms.clone(),
                     manage_rooms: self.manage_rooms,
+                    provision_session_clients: self.provision_session_clients,
                     max_inflight: self.max_inflight,
                     wildcard: self.computers.is_any(),
                     client_token: None,
+                    is_session: false,
+                    session_room_identity: None,
                 })
             }
             None => match &self.default_computer {
@@ -280,9 +287,12 @@ impl Principal {
                         tools: Some(tools.clone()),
                         rooms: self.rooms.clone(),
                         manage_rooms: self.manage_rooms,
+                        provision_session_clients: self.provision_session_clients,
                         max_inflight: self.max_inflight,
                         wildcard: self.computers.is_any(),
                         client_token: None,
+                        is_session: false,
+                        session_room_identity: None,
                     })
                 }
                 None => (!self.rooms.is_empty() || self.manage_rooms).then(|| Caller {
@@ -291,9 +301,12 @@ impl Principal {
                     tools: None,
                     rooms: self.rooms.clone(),
                     manage_rooms: self.manage_rooms,
+                    provision_session_clients: self.provision_session_clients,
                     max_inflight: self.max_inflight,
                     wildcard: false,
                     client_token: None,
+                    is_session: false,
+                    session_room_identity: None,
                 }),
             },
         }
@@ -309,12 +322,17 @@ pub struct Caller {
     pub tools: Option<ToolAllow>,
     pub rooms: BTreeSet<String>,
     pub manage_rooms: bool,
+    pub provision_session_clients: bool,
     pub max_inflight: Option<usize>,
     /// The principal's `computers` is `"*"`.
     pub wildcard: bool,
     /// For `[[client]]` requests, the token verifier that authenticated the
     /// caller, used to verify live room membership across SIGHUP reloads.
     pub client_token: Option<Verifier>,
+    /// True when this caller is a dynamically provisioned session-scoped client.
+    pub is_session: bool,
+    /// Room instance identity bound to this session caller (#50, R4-1).
+    pub session_room_identity: Option<crate::chat::RoomIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -328,6 +346,10 @@ pub struct Computer {
 pub struct Client {
     pub principal: Principal,
     pub token: Verifier,
+    /// Set to `Some(room)` for dynamically provisioned session-scoped clients (#50).
+    pub session_room: Option<String>,
+    /// Room instance identity bound to this session client (#50, R4-1).
+    pub session_room_identity: Option<crate::chat::RoomIdentity>,
 }
 
 impl Client {
@@ -336,7 +358,13 @@ impl Client {
     pub fn resolve(&self, computer: Option<&str>) -> Option<Caller> {
         let mut caller = self.principal.resolve(computer)?;
         caller.client_token = Some(self.token.clone());
+        caller.is_session = self.is_session_client();
+        caller.session_room_identity = self.session_room_identity.clone();
         Some(caller)
+    }
+
+    pub fn is_session_client(&self) -> bool {
+        self.session_room.is_some()
     }
 }
 
@@ -581,7 +609,7 @@ impl Config {
                 }
                 (None, Some(map)) => ComputerAccess::parse(map, &owner)?,
                 (None, None) => {
-                    if rooms.is_empty() && !c.manage_rooms {
+                    if rooms.is_empty() && !c.manage_rooms && !c.provision_session_clients {
                         bail!(
                             "{owner}: no `computers` and no `rooms`; name at least one computer \
                              and its tools (or {{ \"*\" = [\"*\"] }}), or list `rooms`"
@@ -600,9 +628,12 @@ impl Config {
                     default_computer,
                     rooms,
                     manage_rooms: c.manage_rooms,
+                    provision_session_clients: c.provision_session_clients,
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
                 },
                 token,
+                session_room: None,
+                session_room_identity: None,
             });
         }
 
@@ -676,6 +707,7 @@ impl Config {
                     default_computer,
                     rooms,
                     manage_rooms: false,
+                    provision_session_clients: false,
                     max_inflight: in_flight_cap(p.max_inflight, &owner)?,
                 },
                 url: p.url,
@@ -885,14 +917,19 @@ fn in_flight_cap(value: Option<usize>, owner: &str) -> Result<Option<usize>> {
     Ok(value)
 }
 
-/// Client and pty-attach names. v1's rule, `.` included.
-fn check_name(name: &str, owner: &str) -> Result<()> {
-    let ok = !name.is_empty()
+/// Whether `name` satisfies the client / pty-attach naming rule:
+/// 1-64 characters of `[A-Za-z0-9._-]`.
+pub fn is_valid_client_name(name: &str) -> bool {
+    !name.is_empty()
         && name.len() <= 64
         && name
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
-    if !ok {
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// Client and pty-attach names. v1's rule, `.` included.
+fn check_name(name: &str, owner: &str) -> Result<()> {
+    if !is_valid_client_name(name) {
         bail!("{owner}: name must be 1-64 chars of [A-Za-z0-9._-]");
     }
     Ok(())
@@ -1541,7 +1578,24 @@ rooms = ["ops"]
             .resolve(None)
             .unwrap();
         assert!(creator.manage_rooms);
+        assert!(!creator.provision_session_clients);
         assert!(creator.rooms.is_empty());
         assert!(creator.computer.is_none());
+    }
+
+    #[test]
+    fn provision_session_clients_defaults_false_and_allows_provision_only_client() {
+        let text = format!(
+            "[[computer]]\nname = \"m1\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"prov\"\ntoken_sha256 = \"{}\"\nprovision_session_clients = true\n",
+            v("m1"),
+            v("prov"),
+        );
+        let c = Config::parse(&text).unwrap();
+        let prov = &c.auth.client_for("prov").unwrap().principal;
+        assert!(prov.provision_session_clients);
+        assert!(!prov.manage_rooms);
+        assert!(prov.rooms.is_empty());
+        assert!(prov.computers.is_none());
     }
 }
