@@ -282,6 +282,7 @@ impl Principal {
                     client_token: None,
                     is_session: false,
                     session_room_identity: None,
+                    expires_at: None,
                 })
             }
             None => match &self.default_computer {
@@ -299,6 +300,7 @@ impl Principal {
                         client_token: None,
                         is_session: false,
                         session_room_identity: None,
+                        expires_at: None,
                     })
                 }
                 None => (!self.rooms.is_empty() || self.manage_rooms).then(|| Caller {
@@ -313,6 +315,7 @@ impl Principal {
                     client_token: None,
                     is_session: false,
                     session_room_identity: None,
+                    expires_at: None,
                 }),
             },
         }
@@ -339,6 +342,18 @@ pub struct Caller {
     pub is_session: bool,
     /// Room instance identity bound to this session caller (#50, R4-1).
     pub session_room_identity: Option<crate::chat::RoomIdentity>,
+    /// Unix-epoch expiry timestamp (seconds) for session-scoped callers (#63).
+    pub expires_at: Option<u64>,
+}
+
+impl Caller {
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now_secs >= exp)
+    }
+
+    pub fn is_expired(&self) -> bool {
+        self.is_expired_at(crate::session_clients::current_unix_secs())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +371,10 @@ pub struct Client {
     pub session_room: Option<String>,
     /// Room instance identity bound to this session client (#50, R4-1).
     pub session_room_identity: Option<crate::chat::RoomIdentity>,
+    /// Unix-epoch expiry timestamp (seconds) for session-scoped clients (#63).
+    pub expires_at: Option<u64>,
+    /// Session identifier recorded at provisioning time (#63).
+    pub session_id: Option<String>,
 }
 
 impl Client {
@@ -366,11 +385,16 @@ impl Client {
         caller.client_token = Some(self.token.clone());
         caller.is_session = self.is_session_client();
         caller.session_room_identity = self.session_room_identity.clone();
+        caller.expires_at = self.expires_at;
         Some(caller)
     }
 
     pub fn is_session_client(&self) -> bool {
         self.session_room.is_some()
+    }
+
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now_secs >= exp)
     }
 }
 
@@ -425,11 +449,12 @@ pub struct Auth {
 impl Auth {
     /// Constant-time lookup of a presented northbound bearer.
     pub fn client_for(&self, token: &str) -> Option<&Client> {
+        let now = crate::session_clients::current_unix_secs();
         let presented = Verifier::of_secret(token);
         // Compare against every entry so timing does not reveal the position.
         let mut found = None;
         for client in &self.clients {
-            if client.token.matches(&presented) && found.is_none() {
+            if client.token.matches(&presented) && !client.is_expired_at(now) && found.is_none() {
                 found = Some(client);
             }
         }
@@ -644,6 +669,8 @@ impl Config {
                 token,
                 session_room: None,
                 session_room_identity: None,
+                expires_at: None,
+                session_id: None,
             });
         }
 

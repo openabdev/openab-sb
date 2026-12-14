@@ -591,12 +591,15 @@ impl Mcp {
 
     fn live_client_rooms(&self, who: &Caller) -> Option<(BTreeSet<String>, bool)> {
         if let Some(token) = &who.client_token {
+            let now = crate::session_clients::current_unix_secs();
             let auth = self.auth.read();
             return auth
                 .clients
                 .iter()
                 .find(|client| {
-                    client.principal.name == who.principal && client.token.matches(token)
+                    client.principal.name == who.principal
+                        && !client.is_expired_at(now)
+                        && client.token.matches(token)
                 })
                 .map(|client| {
                     (
@@ -1419,6 +1422,11 @@ impl Mcp {
         };
 
         let deadline = tokio::time::Instant::now() + wait;
+        let session_deadline = who.expires_at.map(|exp| {
+            tokio::time::Instant::now()
+                + crate::session_clients::duration_until_unix_secs(exp)
+                + Duration::from_millis(5)
+        });
         let mut reload_rx = self.reload_tx.subscribe();
         loop {
             // Mark any reload before checking live membership so a reload
@@ -1468,6 +1476,10 @@ impl Mcp {
                 Err(StepError::Message(problem)) => return tool_result(id, problem, None, true),
             };
 
+            if who.is_expired() {
+                return self.deny_room(who, id, room, ROOM_POLL_TOOL);
+            }
+
             if !messages.is_empty() || wait.is_zero() || tokio::time::Instant::now() >= deadline {
                 self.audit.event(
                     "room_poll",
@@ -1493,6 +1505,7 @@ impl Mcp {
                 _ = rx.changed() => {}
                 _ = reload_rx.changed() => {}
                 () = tokio::time::sleep_until(deadline) => {}
+                () = sleep_until_optional(session_deadline) => {}
             }
         }
     }
@@ -1575,6 +1588,13 @@ fn tool_result(id: Value, text: String, structured: Option<Value>, is_error: boo
         result["structuredContent"] = structured;
     }
     json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 #[cfg(test)]
