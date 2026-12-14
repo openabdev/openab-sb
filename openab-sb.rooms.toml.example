@@ -5,7 +5,8 @@
 # Validate with: openab-sb check -c openab-sb.rooms.toml
 # Run with:      openab-sb serve -c openab-sb.rooms.toml
 
-# Loopback by default. Front it with `tailscale serve` or a tunnel for TLS.
+# Loopback by default (may be omitted; defaults to "127.0.0.1:8790"). Front it
+# with `tailscale serve` or a tunnel for TLS.
 listen = "127.0.0.1:8790"
 # allow_insecure_bind = true   # only for a private network, bearer tokens in clear
 
@@ -14,14 +15,15 @@ listen = "127.0.0.1:8790"
 # room_cursors_path = "~/.local/state/openab-sb/room-cursors.json"
 
 # Chat room: any caller holding the room secret can post and read via
-# HTTP (`/chat/<room>/fetch` + `/chat/<room>/send`, or `/room/<room>/messages`)
-# and `sbcli`.
+# HTTP (`/room/<room>/messages`, or deprecated `/chat/<room>/fetch` +
+# `/chat/<room>/send`) and `sbcli`.
 [[chat_room]]
 name = "ops"
 secret_sha256 = "sha256:REPLACE_ME"
 
-# Optional room-only client for native MCP room tools (`POST /mcp` with
-# `room_send`, `room_fetch`, `room_poll`). No `computers` field is needed.
+# Room-only client (at least one `[[client]]` or `[[pty_attach]]` is required)
+# for native MCP room tools (`POST /mcp` with `room_send`, `room_fetch`,
+# `room_poll`). No `computers` field is needed.
 [[client]]
 name = "agent"
 token_sha256 = "sha256:REPLACE_ME"
