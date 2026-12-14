@@ -76,6 +76,8 @@ pub struct App {
     disabled_session_clients: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     session_clients: SessionClientStore,
     session_create_rate_limiter: crate::session_clients::SessionClientRateLimiter,
+    #[cfg(test)]
+    before_auth_mutation: Arc<parking_lot::Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl App {
@@ -146,6 +148,8 @@ impl App {
             session_clients,
             session_create_rate_limiter: crate::session_clients::SessionClientRateLimiter::default(
             ),
+            #[cfg(test)]
+            before_auth_mutation: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -162,6 +166,13 @@ impl App {
     pub fn set_session_create_rate_limit(&self, max_requests: usize, window: Duration) {
         self.session_create_rate_limiter
             .configure(max_requests, window);
+    }
+
+    #[cfg(test)]
+    fn notify_before_auth_mutation(&self) {
+        if let Some(notify) = self.before_auth_mutation.lock().take() {
+            notify.notify_one();
+        }
     }
 
     /// Fetch waits parked right now (see [`ChatStore::park`]).
@@ -1470,6 +1481,31 @@ fn forbidden_provision_session_clients(principal: &str) -> Response {
         .into_response()
 }
 
+fn authenticate_provisioner(
+    app: &App,
+    headers: &HeaderMap,
+    denied_event: &'static str,
+    client_name: Option<&str>,
+) -> Result<Client, Box<Response>> {
+    let Some(caller) = authenticate_client(app, headers) else {
+        return Err(Box::new(unauthorized()));
+    };
+    if !caller.principal.provision_session_clients {
+        let mut payload = serde_json::json!({
+            "principal": caller.principal.name,
+            "reason": "missing_provision_capability",
+        });
+        if let Some(name) = client_name {
+            payload["client_name"] = serde_json::Value::String(name.to_owned());
+        }
+        app.audit.event(denied_event, payload);
+        return Err(Box::new(forbidden_provision_session_clients(
+            &caller.principal.name,
+        )));
+    }
+    Ok(caller)
+}
+
 #[derive(Deserialize)]
 struct CreateSessionClientRequest {
     room: String,
@@ -1493,19 +1529,11 @@ async fn session_clients_create(
     headers: HeaderMap,
     Json(req): Json<CreateSessionClientRequest>,
 ) -> Response {
-    let Some(caller) = authenticate_client(&app, &headers) else {
-        return unauthorized();
-    };
-    if !caller.principal.provision_session_clients {
-        app.audit.event(
-            "session_client_create_denied",
-            serde_json::json!({
-                "principal": caller.principal.name,
-                "reason": "missing_provision_capability",
-            }),
-        );
-        return forbidden_provision_session_clients(&caller.principal.name);
-    }
+    let caller =
+        match authenticate_provisioner(&app, &headers, "session_client_create_denied", None) {
+            Ok(caller) => caller,
+            Err(resp) => return *resp,
+        };
     if let Err(retry_after) = app
         .session_create_rate_limiter
         .check_and_record(&caller.principal.name)
@@ -1626,7 +1654,16 @@ async fn session_clients_create(
     let verifier = Verifier::of_secret(&token);
     let token_sha256 = verifier.render();
 
+    #[cfg(test)]
+    app.notify_before_auth_mutation();
     let _auth_guard = app.auth_mutation.lock();
+    // Re-validate after acquiring `auth_mutation` so a concurrent `reload_auth`
+    // cannot be bypassed via a stale pre-lock principal clone.
+    let caller =
+        match authenticate_provisioner(&app, &headers, "session_client_create_denied", None) {
+            Ok(caller) => caller,
+            Err(resp) => return *resp,
+        };
     flush_disabled_session_clients(
         &app.session_clients,
         &app.disabled_session_clients,
@@ -1771,22 +1808,29 @@ async fn session_clients_delete(
     Path(client_name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(caller) = authenticate_client(&app, &headers) else {
-        return unauthorized();
-    };
-    if !caller.principal.provision_session_clients {
-        app.audit.event(
-            "session_client_revoke_denied",
-            serde_json::json!({
-                "principal": caller.principal.name,
-                "client_name": client_name,
-                "reason": "missing_provision_capability",
-            }),
-        );
-        return forbidden_provision_session_clients(&caller.principal.name);
+    if let Err(resp) = authenticate_provisioner(
+        &app,
+        &headers,
+        "session_client_revoke_denied",
+        Some(&client_name),
+    ) {
+        return *resp;
     }
 
+    #[cfg(test)]
+    app.notify_before_auth_mutation();
     let _auth_guard = app.auth_mutation.lock();
+    // Re-validate after acquiring `auth_mutation` so a concurrent `reload_auth`
+    // cannot be bypassed via a stale pre-lock principal clone.
+    let caller = match authenticate_provisioner(
+        &app,
+        &headers,
+        "session_client_revoke_denied",
+        Some(&client_name),
+    ) {
+        Ok(caller) => caller,
+        Err(resp) => return *resp,
+    };
     flush_disabled_session_clients(
         &app.session_clients,
         &app.disabled_session_clients,
@@ -3383,6 +3427,150 @@ provision_session_clients = true
         let status = post_task.await.unwrap();
         assert!(matches!(status, 403 | 404), "unexpected status {status}");
         assert!(app.session_clients.get("sess-race").is_none());
+
+        let _ = tx_done.send(());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn r4_4_reload_auth_toctou_serialization() {
+        let dir = std::env::temp_dir().join(format!("oab-r4-4-http-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cursors_path = dir.join("room-cursors.json");
+
+        let make_cfg = |provision: bool, rooms: &str| {
+            let toml = format!(
+                r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "admin"
+token_sha256 = {admin:?}
+rooms = {rooms}
+provision_session_clients = {provision}
+"#,
+                cursors = cursors_path.to_string_lossy(),
+                ops = Verifier::of_secret("ops-secret").render(),
+                admin = Verifier::of_secret("admin-secret").render(),
+            );
+            Config::parse(&toml).unwrap()
+        };
+
+        let initial_cfg = make_cfg(true, r#"["ops"]"#);
+        let app = App::open(&initial_cfg, Audit::null()).unwrap();
+
+        let existing_verifier = Verifier::of_secret("oab_sc_existing_seed").render();
+        let existing_rec = app
+            .session_clients
+            .create(
+                "sess-existing".to_owned(),
+                "ops".to_owned(),
+                app.chat.room_identity("ops").unwrap(),
+                existing_verifier,
+                None,
+                None,
+            )
+            .unwrap();
+        app.auth
+            .write()
+            .clients
+            .push(existing_rec.to_client().unwrap());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = app.router();
+        let (tx_done, rx_done) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx_done.await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let http = reqwest::Client::new();
+        let cases = [
+            // (is_delete, provision_after, rooms_after, expected_status)
+            (false, false, r#"["ops"]"#, 403u16),
+            (false, true, "[]", 403u16),
+            (true, false, r#"["ops"]"#, 403u16),
+            (true, true, "[]", 404u16),
+        ];
+
+        for (idx, (is_delete, provision_after, rooms_after, expected_status)) in
+            cases.into_iter().enumerate()
+        {
+            *app.auth.write() = make_cfg(true, r#"["ops"]"#).auth;
+
+            let guard = app.auth_mutation.lock();
+            let reached_lock = Arc::new(tokio::sync::Notify::new());
+            *app.before_auth_mutation.lock() = Some(reached_lock.clone());
+
+            let http_bg = http.clone();
+            let req_task = tokio::spawn(async move {
+                if is_delete {
+                    http_bg
+                        .delete(format!("http://{addr}/v1/session-clients/sess-existing"))
+                        .bearer_auth("admin-secret")
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                        .as_u16()
+                } else {
+                    http_bg
+                        .post(format!("http://{addr}/v1/session-clients"))
+                        .bearer_auth("admin-secret")
+                        .json(&json!({
+                            "room": "ops",
+                            "client_name": format!("sess-toctou-{idx}"),
+                        }))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status()
+                        .as_u16()
+                }
+            });
+
+            // Wait until the handler has passed pre-lock authentication and is
+            // about to block on `auth_mutation`.
+            reached_lock.notified().await;
+            tokio::task::yield_now().await;
+
+            // Simulate a winning reload_auth mutating `app.auth` under `auth_mutation`.
+            *app.auth.write() = make_cfg(provision_after, rooms_after).auth;
+            drop(guard);
+
+            let status = req_task.await.unwrap();
+            assert_eq!(
+                status, expected_status,
+                "case {idx} (is_delete={is_delete}, provision_after={provision_after}, rooms_after={rooms_after})"
+            );
+            if is_delete {
+                assert!(
+                    app.session_clients.get("sess-existing").is_some(),
+                    "target record must remain after denied DELETE (case {idx})"
+                );
+            } else {
+                assert!(
+                    app.session_clients
+                        .get(&format!("sess-toctou-{idx}"))
+                        .is_none(),
+                    "no record may be persisted after denied POST (case {idx})"
+                );
+            }
+        }
 
         let _ = tx_done.send(());
         let _ = std::fs::remove_dir_all(&dir);
