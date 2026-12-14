@@ -251,17 +251,23 @@ impl Mcp {
                         },
                         "from": {
                             "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
+                                { "type": "string", "pattern": "\\S" },
+                                {
+                                    "type": "array",
+                                    "items": { "type": "string", "pattern": "\\S" }
+                                }
                             ],
-                            "description": "Optional sender filter (single string or array of strings, OR, exact match on `from`). Your read cursor still advances past filtered-out messages."
+                            "description": "Optional sender filter (single non-empty string or array of non-empty strings, OR, exact match on `from`; values are trimmed during normalization). Your read cursor still advances past filtered-out messages."
                         },
                         "mention": {
                             "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
+                                { "type": "string", "pattern": "^\\s*@?\\s*\\S" },
+                                {
+                                    "type": "array",
+                                    "items": { "type": "string", "pattern": "^\\s*@?\\s*\\S" }
+                                }
                             ],
-                            "description": "Optional mention filter (single string or array of strings, OR, token-boundary `@<name>` match in body, stackable with `from`). Your read cursor still advances past filtered-out messages."
+                            "description": "Optional mention filter (single non-empty string or array of non-empty strings, OR, token-boundary `@<name>` match in body, stackable with `from`; values are trimmed and a single leading `@` is stripped during normalization). Your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -287,17 +293,23 @@ impl Mcp {
                         },
                         "from": {
                             "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
+                                { "type": "string", "pattern": "\\S" },
+                                {
+                                    "type": "array",
+                                    "items": { "type": "string", "pattern": "\\S" }
+                                }
                             ],
-                            "description": "Optional sender filter (single string or array of strings, OR, exact match on `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
+                            "description": "Optional sender filter (single non-empty string or array of non-empty strings, OR, exact match on `from`; values are trimmed during normalization). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         },
                         "mention": {
                             "oneOf": [
-                                { "type": "string" },
-                                { "type": "array", "items": { "type": "string" } }
+                                { "type": "string", "pattern": "^\\s*@?\\s*\\S" },
+                                {
+                                    "type": "array",
+                                    "items": { "type": "string", "pattern": "^\\s*@?\\s*\\S" }
+                                }
                             ],
-                            "description": "Optional mention filter (single string or array of strings, OR, token-boundary `@<name>` match in body, stackable with `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
+                            "description": "Optional mention filter (single non-empty string or array of non-empty strings, OR, token-boundary `@<name>` match in body, stackable with `from`; values are trimmed and a single leading `@` is stripped during normalization). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
