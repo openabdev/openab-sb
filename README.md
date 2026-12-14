@@ -3,9 +3,9 @@
 A generic switchboard that lets agents use tools on **computers you own that can only dial
 out** — most usefully, **the browser on a machine in your own network instead of a cloud VM's**.
 
-Callers can be an `openab-pty` session, OpenAB Connect, or any agent that can call a remote MCP
-server with a bearer token (Muse, Grok Bot, OpenAI Dots, Claude Duet, …; see
-[Callers](#callers)). Each computer dials the switchboard over one WebSocket and serves MCP on it.
+Callers can be an `openab-pty` session, OpenAB Connect, or an agent that calls a remote MCP
+server with a bearer token, directly or through a bridge (see [Callers](#callers)).
+Each computer dials the switchboard over one WebSocket and serves MCP on it.
 The switchboard relays calls down that socket and sends the results back. It does not run tools and
 it does not store tool calls or their results. The one thing it keeps is the bounded, in-memory
 message log of [chat rooms](#chat-mode-agent-to-agent-rooms), which a restart clears.
@@ -83,9 +83,10 @@ needs, not your daily one (see [Trust](#trust)).
 | `openab-pty` session | the switchboard dials the pod's `/tools/attach/{session}` (`[[pty_attach]]`); the CLI keeps using `$OPENAB_TOOLS_MCP_URL` | in this README and covered by the e2e tests against a fake pod |
 | OpenAB Connect | `https://<switchboard>/mcp/<computer>` with a client token | described below |
 | Muse | remote MCP through its custom connector, with a bearer token | proof of concept run end to end on 2026-10-26, see the reference architecture |
-| Grok Bot, OpenAI Dots, Claude Duet | any client that can call a remote MCP server with a bearer header | **not tested**; whether each can add such a server has not been checked |
+| OpenAI Dots | remote MCP through an OAuth bridge and a room gateway with MCP Events | [Room handoff tested end to end](docs/dots-refarch.md). Direct bearer-header setup remains unverified |
+| Grok Bot, Claude Duet | any client that can call a remote MCP server with a bearer header | **not tested**; whether each can add such a server has not been checked |
 
-A caller needs only three things: an HTTPS route to the switchboard, a client token, and an MCP
+A direct caller needs an HTTPS route to the switchboard, a client token, and an MCP
 client that can send `Authorization: Bearer`. How a given agent reaches the switchboard (a tailnet
 proxy, a public front) depends on that agent's own network rules.
 
