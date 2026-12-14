@@ -1334,6 +1334,7 @@ fn flush_disabled_session_clients(
                     serde_json::json!({
                         "client_name": rec.client_name,
                         "room": audit_room(&rec.room),
+                        "session_id": rec.session_id,
                     }),
                 );
             }
@@ -1509,16 +1510,22 @@ async fn session_clients_create(
         .session_create_rate_limiter
         .check_and_record(&caller.principal.name)
     {
+        let validated_client_name =
+            crate::config::is_valid_client_name(&req.client_name).then_some(&req.client_name);
+        let validated_session_id = req
+            .session_id
+            .as_deref()
+            .filter(|sid| is_valid_session_id(sid));
         app.audit.event(
             "session_client_create_rate_limited",
             serde_json::json!({
                 "principal": caller.principal.name,
                 "room": audit_room(&req.room),
-                "client_name": req.client_name,
-                "session_id": req.session_id,
+                "client_name": validated_client_name,
+                "session_id": validated_session_id,
             }),
         );
-        let retry_secs = retry_after.as_secs().max(1).to_string();
+        let retry_secs = crate::session_clients::retry_after_ceil_secs(retry_after).to_string();
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, retry_secs)],
@@ -1640,6 +1647,7 @@ async fn session_clients_create(
                 "principal": caller.principal.name,
                 "room": audit_room(&req.room),
                 "scope": configured_provision_scope_label(&caller),
+                "session_id": req.session_id,
                 "reason": "room_not_allowed",
             }),
         );
@@ -2151,11 +2159,6 @@ async fn chat_fetch_wait_with_auth(
     mention_filter: Option<&[String]>,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + wait;
-    let session_deadline = session_expires_at.map(|exp| {
-        tokio::time::Instant::now()
-            + crate::session_clients::duration_until_unix_secs(exp)
-            + Duration::from_millis(5)
-    });
     // The epoch the caller was admitted under. Every read is compared with it,
     // so a room re-created after admission is a reset too, even when the
     // caller sent no `epoch`.
@@ -2212,6 +2215,7 @@ async fn chat_fetch_wait_with_auth(
             return Json(page).into_response();
         };
         let _parked = store.park();
+        let session_deadline = crate::session_clients::next_expiry_wakeup(session_expires_at);
         tokio::select! {
             () = ticket.revoked() => {}
             _ = wait_reload(reload_rx.as_mut()) => {}
@@ -2317,12 +2321,7 @@ async fn wait_session_revoked(
     session: &ChatSession<'_>,
     mut reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
 ) {
-    let expiry_deadline = session.expires_at.map(|exp| {
-        tokio::time::Instant::now()
-            + crate::session_clients::duration_until_unix_secs(exp)
-            + Duration::from_millis(5)
-    });
-    if reload_rx.is_none() && expiry_deadline.is_none() {
+    if reload_rx.is_none() && session.expires_at.is_none() {
         std::future::pending::<()>().await;
         return;
     }
@@ -2330,6 +2329,7 @@ async fn wait_session_revoked(
         if !session.is_valid() {
             return;
         }
+        let expiry_deadline = crate::session_clients::next_expiry_wakeup(session.expires_at);
         tokio::select! {
             changed = async {
                 match reload_rx.as_deref_mut() {

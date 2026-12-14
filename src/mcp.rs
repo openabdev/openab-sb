@@ -1422,11 +1422,6 @@ impl Mcp {
         };
 
         let deadline = tokio::time::Instant::now() + wait;
-        let session_deadline = who.expires_at.map(|exp| {
-            tokio::time::Instant::now()
-                + crate::session_clients::duration_until_unix_secs(exp)
-                + Duration::from_millis(5)
-        });
         let mut reload_rx = self.reload_tx.subscribe();
         loop {
             // Mark any reload before checking live membership so a reload
@@ -1500,6 +1495,7 @@ impl Mcp {
             }
 
             let _parked = self.chat.park();
+            let session_deadline = crate::session_clients::next_expiry_wakeup(who.expires_at);
             tokio::select! {
                 () = ticket.revoked() => {}
                 _ = rx.changed() => {}

@@ -19,6 +19,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub const DEFAULT_CREATE_RATE_LIMIT: usize = 30;
 /// Default sliding window for `POST /v1/session-clients` creation rate limiting (#63).
 pub const DEFAULT_CREATE_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum per-iteration sleep chunk for session expiry wakeups (#63, F1),
+/// preventing `tokio::time::Instant` / timer-wheel overflow on far-future `expires_at`.
+pub const MAX_EXPIRY_SLEEP_CHUNK: Duration = Duration::from_secs(3600);
 
 /// Current Unix timestamp in whole seconds.
 pub fn current_unix_secs() -> u64 {
@@ -28,12 +31,42 @@ pub fn current_unix_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Duration remaining until `target_secs` (or `Duration::ZERO` if already reached).
+/// Duration remaining until `target_secs` (or `Duration::ZERO` if already reached),
+/// using checked arithmetic so far-future timestamps (e.g. `u64::MAX`) never panic.
 pub fn duration_until_unix_secs(target_secs: u64) -> Duration {
-    let target = UNIX_EPOCH + Duration::from_secs(target_secs);
-    target
-        .duration_since(SystemTime::now())
-        .unwrap_or(Duration::ZERO)
+    let now_secs = current_unix_secs();
+    if target_secs <= now_secs {
+        return Duration::ZERO;
+    }
+    if let Some(target) = UNIX_EPOCH.checked_add(Duration::from_secs(target_secs)) {
+        return target
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO);
+    }
+    Duration::from_secs(target_secs - now_secs)
+}
+
+/// Next wakeup `Instant` for a session expiry check, capped to
+/// [`MAX_EXPIRY_SLEEP_CHUNK`] so `tokio::time::Instant` never overflows.
+/// Callers loop and re-check expiry when a chunk wakes.
+pub fn next_expiry_wakeup(expires_at: Option<u64>) -> Option<tokio::time::Instant> {
+    let exp = expires_at?;
+    let remaining = duration_until_unix_secs(exp);
+    let capped = remaining.min(MAX_EXPIRY_SLEEP_CHUNK);
+    let delay = if remaining <= MAX_EXPIRY_SLEEP_CHUNK {
+        capped.saturating_add(Duration::from_millis(5))
+    } else {
+        capped
+    };
+    tokio::time::Instant::now().checked_add(delay)
+}
+
+/// Ceiling-rounded whole seconds for HTTP `Retry-After` (#63, F5).
+pub fn retry_after_ceil_secs(retry_after: Duration) -> u64 {
+    retry_after
+        .as_secs()
+        .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+        .max(1)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -581,5 +614,25 @@ mod tests {
         // Advancing past the window allows alice again.
         tokio::time::advance(Duration::from_secs(10)).await;
         assert!(limiter.check_and_record("alice").is_ok());
+    }
+
+    #[tokio::test]
+    async fn far_future_expiry_wakeup_and_retry_after_ceiling() {
+        // F1: u64::MAX must never panic in duration or wakeup calculation.
+        let dur = duration_until_unix_secs(u64::MAX);
+        assert!(dur > Duration::from_secs(3600));
+        let now = tokio::time::Instant::now();
+        let wakeup = next_expiry_wakeup(Some(u64::MAX)).expect("wakeup");
+        assert!(
+            wakeup.saturating_duration_since(now)
+                <= MAX_EXPIRY_SLEEP_CHUNK + Duration::from_secs(1)
+        );
+        assert_eq!(next_expiry_wakeup(None), None);
+
+        // F5: ceiling division for Retry-After.
+        assert_eq!(retry_after_ceil_secs(Duration::from_millis(9200)), 10);
+        assert_eq!(retry_after_ceil_secs(Duration::from_secs(9)), 9);
+        assert_eq!(retry_after_ceil_secs(Duration::from_millis(50)), 1);
+        assert_eq!(retry_after_ceil_secs(Duration::ZERO), 1);
     }
 }
