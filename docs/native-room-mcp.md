@@ -126,13 +126,26 @@ can dynamically provision and revoke single-room session clients without editing
     `room` is not authorized).
   - **Provisioning room scope (`provision_rooms` vs `rooms`)**: when
     `provision_rooms` is set on `[[client]]`, provisioning authorization checks
-    `provision_rooms` (plus runtime rooms created by that caller) without
-    granting data-plane room membership (`rooms` alone determines `/mcp` and
-    `/rooms` data-plane membership). When `provision_rooms` is omitted,
-    provisioning authorization falls back to `rooms` (empty `rooms` is
-    deny-by-default for static rooms). Audit events (`session_client_created`,
-    `session_client_revoked`, and `room_not_allowed` denials) record `"scope"` as
-    `"provision_rooms"`, `"rooms"`, or `"runtime_creator"`.
+    `provision_rooms` (plus runtime rooms created by that caller, even when
+    `provision_rooms = []`) without adding data-plane room membership:
+    `provision_rooms` never adds data-plane membership, and existing `rooms`
+    (for static/config-managed rooms) and runtime-creator rules (runtime-room
+    creators retain creator-based access independently of `rooms`) are unchanged.
+    When `provision_rooms` is omitted, provisioning authorization falls back to
+    `rooms` (empty `rooms` is deny-by-default for static rooms).
+  - **Trust equivalence**: because `POST /v1/session-clients` returns the
+    minted bearer token to the provisioner, the provisioner can itself join the
+    room as that session client; `provision_rooms` removes the provisioner's
+    own static membership, not participant-level trust (provisioning authority
+    over a room implies trust at least at that room's participant level).
+  - **Audit `scope` coverage**: caller-initiated provisioning events that pass
+    the capability check (`session_client_created`, `session_client_revoked`,
+    and `room_not_allowed` denials) record `"scope"`. On success, `"scope"` is
+    the authorizing source (`"provision_rooms"`, `"rooms"`, or
+    `"runtime_creator"`); on `room_not_allowed` denials, `"scope"` records the
+    caller's configured scope label (`"provision_rooms"` or `"rooms"`).
+    Capability failures (`missing_provision_capability`, `static_config_client`)
+    and system-path revocations carry no `"scope"`.
   - Validates `client_name` (`1–64` chars of `[A-Za-z0-9._-]`), checks that `room`
     exists (`404` otherwise) and `client_name` does not collide with any static or
     session client (`409` otherwise).

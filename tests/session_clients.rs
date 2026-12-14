@@ -2951,3 +2951,232 @@ provision_session_clients = true
         "expected dev send to fail: {dev_send}"
     );
 }
+
+#[tokio::test]
+async fn provision_rooms_explicit_empty_denies_create_and_revoke_even_with_rooms() {
+    let dir = TempDir::new("prov-rooms-explicit-empty");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "ops-admin"
+token_sha256 = {ops_admin:?}
+rooms = ["ops"]
+provision_session_clients = true
+
+[[client]]
+name = "explicit-empty"
+token_sha256 = {explicit_empty:?}
+rooms = ["ops"]
+provision_rooms = []
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier("ops-secret"),
+        ops_admin = verifier("ops-admin-token"),
+        explicit_empty = verifier("explicit-empty-token"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    // Seed an existing session client in "ops" via `ops-admin`.
+    let seed_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("ops-admin-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-ops-other" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(seed_resp.status().as_u16(), 201);
+    let seed_body: Value = seed_resp.json().await.unwrap();
+    let seed_token = seed_body["token"].as_str().unwrap().to_owned();
+
+    // `explicit-empty` has rooms=["ops"] but provision_rooms=[] -> POST ops is 403.
+    let create_denied = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("explicit-empty-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-ops-nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_denied.status().as_u16(), 403);
+
+    // `explicit-empty` -> DELETE of `sess-ops-other` is 404 CLIENT_NOT_FOUND, record intact.
+    let revoke_denied = sb
+        .http
+        .delete(format!(
+            "http://{}/v1/session-clients/sess-ops-other",
+            sb.addr
+        ))
+        .bearer_auth("explicit-empty-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_denied.status().as_u16(), 404);
+    let revoke_body: Value = revoke_denied.json().await.unwrap();
+    assert_eq!(revoke_body["code"], "CLIENT_NOT_FOUND");
+
+    // Existing session client remains intact and valid.
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+            .bearer_auth(&seed_token)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        200
+    );
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "explicit-empty"
+            && e["reason"] == "room_not_allowed"
+            && e["scope"] == "provision_rooms"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "explicit-empty"
+            && e["client_name"] == "sess-ops-other"
+            && e["reason"] == "room_not_allowed"
+            && e["scope"] == "provision_rooms"
+    }));
+}
+
+#[tokio::test]
+async fn provision_rooms_explicit_empty_still_allows_runtime_creator_and_denies_non_creator() {
+    let dir = TempDir::new("prov-rooms-runtime-creator");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "creator"
+token_sha256 = {creator:?}
+rooms = []
+provision_rooms = []
+manage_rooms = true
+provision_session_clients = true
+
+[[client]]
+name = "other"
+token_sha256 = {other:?}
+rooms = []
+provision_rooms = []
+manage_rooms = true
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier("ops-secret"),
+        creator = verifier("creator-token"),
+        other = verifier("other-token"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    // `creator` creates a runtime room `rt-room`.
+    let create_room = sb
+        .http
+        .post(format!("http://{}/rooms", sb.addr))
+        .bearer_auth("creator-token")
+        .json(&json!({ "name": "rt-room" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_room.status().as_u16(), 201);
+
+    // `creator` can mint a session client for `rt-room` even with provision_rooms=[].
+    let mint_ok = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("creator-token")
+        .json(&json!({ "room": "rt-room", "client_name": "sess-rt" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_ok.status().as_u16(), 201);
+
+    // `other` (same config, non-creator) is denied create (403) and delete (404).
+    let mint_denied = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("other-token")
+        .json(&json!({ "room": "rt-room", "client_name": "sess-rt-other" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mint_denied.status().as_u16(), 403);
+
+    let revoke_denied = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-rt", sb.addr))
+        .bearer_auth("other-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_denied.status().as_u16(), 404);
+
+    // `creator` can revoke `sess-rt` (200).
+    let revoke_ok = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-rt", sb.addr))
+        .bearer_auth("creator-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_ok.status().as_u16(), 200);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_created"
+            && e["principal"] == "creator"
+            && e["client_name"] == "sess-rt"
+            && e["scope"] == "runtime_creator"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoked"
+            && e["principal"] == "creator"
+            && e["client_name"] == "sess-rt"
+            && e["scope"] == "runtime_creator"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "other"
+            && e["reason"] == "room_not_allowed"
+            && e["scope"] == "provision_rooms"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoke_denied"
+            && e["principal"] == "other"
+            && e["client_name"] == "sess-rt"
+            && e["reason"] == "room_not_allowed"
+            && e["scope"] == "provision_rooms"
+    }));
+}
