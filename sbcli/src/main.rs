@@ -517,11 +517,16 @@ fn encode_query_value(s: &str) -> String {
 fn append_query_list(url: &mut String, key: &str, values: &[String]) {
     for value in values {
         let trimmed = value.trim();
-        if !trimmed.is_empty() {
+        let normalized = if key == "mention" {
+            trimmed.strip_prefix('@').unwrap_or(trimmed).trim()
+        } else {
+            trimmed
+        };
+        if !normalized.is_empty() {
             url.push('&');
             url.push_str(key);
             url.push('=');
-            url.push_str(&encode_query_value(trimmed));
+            url.push_str(&encode_query_value(normalized));
         }
     }
 }

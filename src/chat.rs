@@ -1013,7 +1013,7 @@ pub fn validate(post: &Post) -> Result<(), String> {
 }
 
 fn is_mention_boundary_char(c: char) -> bool {
-    !(c.is_alphanumeric() || c == '_' || c == '-')
+    !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
 }
 
 /// Returns `true` when `body` contains a token-boundary `@<name>` mention for
@@ -1624,13 +1624,17 @@ mod tests {
         assert!(body_mentions("@agy hello", "agy"));
         assert!(body_mentions("hi @agy!", "agy"));
         assert!(body_mentions("(@agy)", "agy"));
-        assert!(body_mentions("@agy.", "agy"));
         assert!(body_mentions("@agy, check this", "agy"));
         assert!(body_mentions("@b5-agy @agy", "agy"));
         assert!(body_mentions("hi @b5-agy, please check", "b5-agy"));
         assert!(body_mentions("@b5-agy", "b5-agy"));
+        assert!(body_mentions("ping @foo.bar please", "foo.bar"));
+        assert!(body_mentions("@foo.bar", "foo.bar"));
 
-        // Negative token-boundary & syntax cases
+        // Negative token-boundary & syntax cases ('.' is part of identity grammar)
+        assert!(!body_mentions("@agy.", "agy"));
+        assert!(!body_mentions("@foo.bar", "foo"));
+        assert!(!body_mentions("@foo.bar.baz", "foo.bar"));
         assert!(!body_mentions("@b5-agy", "agy"));
         assert!(!body_mentions("@b5-agy", "b5"));
         assert!(!body_mentions("@agy-2", "agy"));

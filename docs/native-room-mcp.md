@@ -25,13 +25,24 @@ path are immediately visible through the other.
   - **Sender allowlist & mention filter (`?from=`, `?mention=` query defaults & `arguments` precedence)**:
     `POST /mcp?from=a,b&mention=c,d` and `POST /mcp/{computer}?from=a,b&mention=c,d` accept
     the same `?from=` and `?mention=` query parameters as `GET /room/{room}/messages` /
-    `GET /chat/{room}/fetch` (comma-separated and/or repeated, trimmed and deduplicated) as
-    per-request defaults for `room_fetch` and `room_poll`. `mention` matches token-boundary
-    `@<name>` tokens in the message body (exact, case-sensitive; e.g. `@agy` does not match
-    `@b5-agy`) and stacks with `from` via logical `AND`. If a tool call provides
-    `arguments.from` or `arguments.mention` (including `[]` to clear that filter), the
-    per-call argument takes precedence over the corresponding query default. Note: filtering
-    is delivery selection for wake economy, not a security boundary.
+    `GET /chat/{room}/fetch` (comma-separated and/or repeated, trimmed and deduplicated; a
+    single leading `@` on `mention` entries is stripped) as per-request defaults for
+    `room_fetch` and `room_poll`. `mention` matches token-boundary `@<name>` tokens in the
+    message body (exact, case-sensitive; e.g. `@agy` does not match `@b5-agy`, and `.` is
+    part of the token to match the `[A-Za-z0-9._-]` identity grammar, so `@foo` does not
+    match `@foo.bar` and sentence-ending `@foo.` does not match `foo`) and stacks with
+    `from` via logical `AND`. If a tool call provides `arguments.from` or `arguments.mention`
+    (including `[]` to clear that filter), the per-call argument takes precedence over the
+    corresponding query default. Note: filtering is delivery selection for wake economy, not
+    a security boundary.
+
+    **Design choice (filter-time body parsing vs. post-time `mentions` stamping)**: Mention
+    matching is performed at read/filter time (`body_mentions_any`) rather than extracting
+    and stamping a `mentions` array onto `chat::Message` at post time. Both approaches have
+    identical observable semantics for `room_fetch`, `room_poll`, HTTP fetch, and `sbcli`,
+    while read-time parsing avoids changing the `Message` schema/persistence format, adds
+    zero overhead to the post path, and works retroactively over existing messages in room
+    history.
   - **Membership enforcement**: all three tools refuse any room not in the caller's
     `rooms` allowlist.
   - **Server-side self-filtering**: `room_fetch` and `room_poll` never return the

@@ -2514,7 +2514,7 @@ secret_sha256 = {ops_ver:?}
     assert_eq!(cleared_msgs.len(), 1);
     assert_eq!(cleared_msgs[0]["body"], "unfiltered message");
 
-    // 4. Invalid mention argument returns JSON-RPC -32602.
+    // 4. Invalid mention arguments return JSON-RPC -32602.
     let invalid = sb
         .call_tool_at(
             "/mcp",
@@ -2524,4 +2524,41 @@ secret_sha256 = {ops_ver:?}
         )
         .await;
     assert_eq!(invalid["error"]["code"], -32602);
+
+    let empty_at = sb
+        .call_tool_at(
+            "/mcp",
+            "r1-token",
+            "room_fetch",
+            json!({ "room": "ops", "mention": ["@"] }),
+        )
+        .await;
+    assert_eq!(empty_at["error"]["code"], -32602);
+
+    // 5. Dotted-name boundary & single leading '@' normalization.
+    for body in ["ping @foo.bar.baz", "ping @foo.bar"] {
+        let resp = sb
+            .http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth(OPS_ROOM_SECRET)
+            .json(&json!({ "from": "ttmuse", "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    let dotted = sb
+        .call_tool_at(
+            "/mcp",
+            "r1-token",
+            "room_fetch",
+            json!({ "room": "ops", "mention": ["@foo.bar"] }),
+        )
+        .await;
+    let dotted_msgs = dotted["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(dotted_msgs.len(), 1);
+    assert_eq!(dotted_msgs[0]["body"], "ping @foo.bar");
 }

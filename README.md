@@ -488,8 +488,8 @@ Practical notes, each following from the design above:
 
 | Route | Auth | |
 |---|---|---|
-| `POST /mcp/{computer}` | client token | MCP for one computer; tool names unchanged; optional `?from=a,b` and `?mention=a,b` set default sender/mention filters for `room_fetch`/`room_poll` |
-| `POST /mcp` | client token | exactly `/mcp/{default_computer}`; optional `?from=a,b` and `?mention=a,b` set default sender/mention filters for `room_fetch`/`room_poll` |
+| `POST /mcp/{computer}` | client token | MCP for one computer; tool names unchanged; optional `?from=a,b` and `?mention=a,b` set default sender/mention filters for `room_fetch`/`room_poll` (delivery selection for wake economy, not a security boundary) |
+| `POST /mcp` | client token | exactly `/mcp/{default_computer}`; optional `?from=a,b` and `?mention=a,b` set default sender/mention filters for `room_fetch`/`room_poll` (delivery selection for wake economy, not a security boundary) |
 | `GET /computers` | client token | `[{ "name", "default", "attached", "ready" }]` for this caller's computers |
 | `GET /vm/attach` | computer secret | southbound WebSocket |
 | `GET /healthz` | none | liveness; never depends on a computer |

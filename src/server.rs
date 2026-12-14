@@ -1692,8 +1692,13 @@ fn parse_list_query(raw: Option<&str>, key: &str) -> Option<Vec<String>> {
         let decoded = url_decode_query_component(v);
         for item in decoded.split(',') {
             let trimmed = item.trim();
-            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-                out.push(trimmed.to_owned());
+            let normalized = if key == "mention" {
+                trimmed.strip_prefix('@').unwrap_or(trimmed).trim()
+            } else {
+                trimmed
+            };
+            if !normalized.is_empty() && !out.iter().any(|existing| existing == normalized) {
+                out.push(normalized.to_owned());
             }
         }
     }
@@ -2706,7 +2711,7 @@ mod tests {
         );
         assert_eq!(
             parse_list_query(
-                Some("from=ttmuse&mention=b5-agy,agy&mention=ttmuse&mention=b5-agy"),
+                Some("from=ttmuse&mention=@b5-agy,agy&mention=ttmuse&mention=b5-agy&mention=@"),
                 "mention"
             ),
             Some(vec![

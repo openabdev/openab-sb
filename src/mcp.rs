@@ -1256,11 +1256,16 @@ impl Mcp {
                 return Err(format!("`{key}` must be an array of non-empty strings"));
             };
             let trimmed = s.trim();
-            if trimmed.is_empty() {
+            let normalized = if key == "mention" {
+                trimmed.strip_prefix('@').unwrap_or(trimmed).trim()
+            } else {
+                trimmed
+            };
+            if normalized.is_empty() {
                 return Err(format!("`{key}` entries must be non-empty strings"));
             }
-            if !out.iter().any(|existing| existing == trimmed) {
-                out.push(trimmed.to_owned());
+            if !out.iter().any(|existing| existing == normalized) {
+                out.push(normalized.to_owned());
             }
         }
         Ok(if out.is_empty() { None } else { Some(out) })
@@ -1581,13 +1586,18 @@ mod tests {
         bad_args.insert("from".into(), json!("eve"));
         assert!(Mcp::resolve_list_filter(&bad_args, "from", Some(&default)).is_err());
 
-        // Same precedence applies to `mention`.
+        // Same precedence applies to `mention`, and a single leading `@` is stripped.
         let mention_default = vec!["b5-agy".to_owned()];
         let mut mention_override = Map::new();
-        mention_override.insert("mention".into(), json!(["agy"]));
+        mention_override.insert("mention".into(), json!(["@agy"]));
         assert_eq!(
             Mcp::resolve_list_filter(&mention_override, "mention", Some(&mention_default)),
             Ok(Some(vec!["agy".to_owned()]))
         );
+
+        // Bare "@" becomes empty after stripping and is rejected.
+        let mut bare_at = Map::new();
+        bare_at.insert("mention".into(), json!(["@"]));
+        assert!(Mcp::resolve_list_filter(&bare_at, "mention", None).is_err());
     }
 }
