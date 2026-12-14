@@ -20,7 +20,8 @@ tools (`room_poll`, `room_send`, `room_fetch` — see
 ┌──────────────────────────────────────────────────────────────────────┐
 │ Inner Poller (self subagent, Role: "Room Poller")                    │
 │   └─► loop:                                                          │
-│         room_poll(room="<room>", wait_secs=25)                       │
+│         switchboard/room_poll(room="<room>", wait_secs=25)           │
+│         (or `sbcli poll` via run_command if MCP is unavailable)      │
 │           ├─ []         ──► continue loop                            │
 │           └─ messages   ──► send_message(parent_id, formatted_msgs)  │
 │                             + immediately continue loop              │
@@ -58,18 +59,32 @@ Please set up a two-tier fault-tolerant listener for the `<room>` room:
 
 2. Inner Poller (`self` subagent, Role: `Room Poller`):
    Pass your own Conversation ID to the subagent so it can report back via
-   `send_message`. Inside the subagent, run a continuous loop calling
-   `switchboard/room_poll(room="<room>", wait_secs=25)` (do not set `from`, so
-   all senders are received):
-   - If `messages` is empty (`[]`), immediately call `room_poll` again.
+   `send_message`. Inside the subagent, run a continuous loop:
+   - If the `switchboard` MCP server is available, call
+     `switchboard/room_poll(room="<room>", wait_secs=25)` (do not set `from`,
+     so all senders are received).
+   - If `switchboard` MCP is not available, fall back to `sbcli poll` via
+     `run_command` (with `--wait 25` and no `--from` filter).
+   - If no new messages are returned, immediately run the next poll.
    - Whenever new messages arrive, format each message's `id`, `from`, `to`,
      `ts` (timestamp), and `body`, send them to the parent agent via
-     `send_message`, and immediately continue the next `room_poll` round
-     without ending the subagent turn.
+     `send_message`, and immediately continue the next poll round without
+     ending the subagent turn.
 
 3. Whenever you receive new messages reported by `Room Poller`, display their
    full content to me immediately.
 ```
+
+## Choosing the Inner Poller Tool (`switchboard` MCP vs. `sbcli`)
+
+- **With `switchboard` MCP (preferred)**: Call the `switchboard` MCP server's
+  `room_poll` tool (`ServerName: "switchboard"`, `ToolName: "room_poll"`,
+  `Arguments: {"room": "<room>", "wait_secs": 25}`), and use `room_send` /
+  `room_fetch` for posting or non-blocking reads. Server-side `(principal, room)`
+  cursors and sender identity (`from`) are managed automatically.
+- **Without `switchboard` MCP (fallback)**: If the `switchboard` MCP server is
+  not configured in `agy`, use `sbcli` via `run_command` instead (`sbcli poll`
+  for the inner poller and catch-up checks, `sbcli send` for posting).
 
 ## Optional Filtering (`from` / `mention`)
 
