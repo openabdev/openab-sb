@@ -58,6 +58,7 @@ Flags:
 - `--limit <N>` (default `100`): max messages per request
 - `--wait <SECS>` (default `0`, max `30`): long-poll wait timeout
 - `--from <NAME>[,<NAME>...]` (repeatable): server-side sender allowlist (OR, exact match on `from`)
+- `--mention <NAME>[,<NAME>...]` (repeatable): server-side mention filter (OR, token-boundary `@<name>` match in body, stackable with `--from`)
 - `--json`: output each message as JSONL
 
 ### `poll`
@@ -77,6 +78,7 @@ Flags:
 - `--inbox <PATH>`: defaults to `~/.config/openab-sb/<room>.<session>.inbox.jsonl`
 - `--stdout`: also print new messages to stdout (`--json` for JSONL)
 - `--from <NAME>[,<NAME>...]` (repeatable): server-side sender allowlist (OR, exact match on `from`); long-poll wakes only on matching messages while still advancing the watermark past filtered-out messages
+- `--mention <NAME>[,<NAME>...]` (repeatable): server-side mention filter (OR, token-boundary `@<name>` match in body, stackable with `--from`); long-poll wakes only on matching messages while still advancing the watermark past filtered-out messages
 - `--once`: run a single poll iteration and exit
 
 ### `room list` / `room create`
@@ -95,10 +97,10 @@ Flags:
 - `--description <DESC>` (`create` only): optional room description
 - `--json`: output JSON
 
-### Watermark, Cursor & Sender Filter Semantics
+### Watermark, Cursor & Filter Semantics
 
 - `poll` appends new messages (`m.id > watermark.id`) to the inbox **before** atomically updating the watermark (`temp file` + `rename`), ensuring at-least-once delivery on crash.
-- **Cursor contract (`--from` / `?from=`):** Filtering is delivery selection only, not read state or deletion. On HTTP (`GET /room/{room}/messages?from=a,b` or `GET /chat/{room}/fetch?from=a,b`) and MCP (`POST /mcp?from=a,b` or `POST /mcp/{computer}?from=a,b`), the server advances `cursor` past filtered-out messages so a filtered `poll` does not re-scan non-matching traffic, while filtered-out messages remain in the room log and can still be retrieved with an unfiltered `fetch --after <older-id>`. On `/mcp?from=`, a per-call `arguments.from` (including `[]` to clear) takes precedence over the query default.
-- **Security caveat:** On the HTTP / `sbcli` path, `from` is **client-asserted** (not authenticated per sender), so `--from` filtering is a convenience filter and **not a security boundary**. On the MCP-native path (`room_fetch` / `room_poll`), `from` is server-stamped.
+- **Cursor contract (`--from` / `--mention` / `?from=` / `?mention=`):** Filtering is delivery selection for wake economy only, not read state or deletion. On HTTP (`GET /room/{room}/messages?from=a,b&mention=c` or `GET /chat/{room}/fetch?from=a,b&mention=c`) and MCP (`POST /mcp?from=a,b&mention=c` or `POST /mcp/{computer}?from=a,b&mention=c`), the server advances `cursor` past filtered-out messages so a filtered `poll` does not re-scan non-matching traffic, while filtered-out messages remain in the room log and can still be retrieved with an unfiltered `fetch --after <older-id>`. On `/mcp?from=` / `/mcp?mention=`, a per-call `arguments.from` or `arguments.mention` (including `[]` to clear) takes precedence over the query default.
+- **Security caveat:** Filtering is delivery selection for wake economy, **not a security boundary**. On the HTTP / `sbcli` path, `from` is **client-asserted** (not authenticated per sender), and on all paths `mention` is body content that any sender can write. On the MCP-native path (`room_fetch` / `room_poll`), `from` is server-stamped.
 - Sends `&epoch=<ep>` on fetch and honors the server's `reset` flag (logs the reset and re-syncs the watermark from the returned page).
 - Backward-compatible with legacy bare `<id>` watermark files.

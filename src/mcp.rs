@@ -81,7 +81,7 @@ impl Mcp {
     /// Answer one JSON-RPC message for one caller on one computer. `None` = it
     /// was a notification.
     pub async fn handle(&self, who: &Caller, request: Value) -> Option<Value> {
-        self.handle_with_from(who, request, None).await
+        self.handle_with_defaults(who, request, None, None).await
     }
 
     /// Answer one JSON-RPC message with an optional request-level default
@@ -91,6 +91,19 @@ impl Mcp {
         who: &Caller,
         request: Value,
         default_from: Option<&[String]>,
+    ) -> Option<Value> {
+        self.handle_with_defaults(who, request, default_from, None)
+            .await
+    }
+
+    /// Answer one JSON-RPC message with optional request-level default
+    /// filters (from `?from=` and `?mention=`) for `room_fetch` / `room_poll`.
+    pub async fn handle_with_defaults(
+        &self,
+        who: &Caller,
+        request: Value,
+        default_from: Option<&[String]>,
+        default_mention: Option<&[String]>,
     ) -> Option<Value> {
         let Some(object) = request.as_object() else {
             return Some(rpc_error(
@@ -117,7 +130,10 @@ impl Mcp {
             "initialize" => Some(self.initialize(who, id, &request)),
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => Some(self.tools_list(who, id, request).await),
-            "tools/call" => Some(self.tools_call(who, id, request, default_from).await),
+            "tools/call" => Some(
+                self.tools_call(who, id, request, default_from, default_mention)
+                    .await,
+            ),
             _ => Some(rpc_error(
                 id,
                 -32601,
@@ -237,6 +253,11 @@ impl Mcp {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "Optional sender allowlist (OR, exact match on `from`). Your read cursor still advances past filtered-out messages."
+                        },
+                        "mention": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional mention filter (OR, token-boundary `@<name>` match in body, stackable with `from`). Your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -264,6 +285,11 @@ impl Mcp {
                             "type": "array",
                             "items": { "type": "string" },
                             "description": "Optional sender allowlist (OR, exact match on `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
+                        },
+                        "mention": {
+                            "type": "array",
+                            "items": { "type": "string" },
+                            "description": "Optional mention filter (OR, token-boundary `@<name>` match in body, stackable with `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -407,6 +433,7 @@ impl Mcp {
         id: Value,
         request: Value,
         default_from: Option<&[String]>,
+        default_mention: Option<&[String]>,
     ) -> Value {
         let params = request.get("params");
         let Some(name) = params
@@ -426,7 +453,7 @@ impl Mcp {
 
         if is_room_tool(&name) {
             return self
-                .call_room_tool(who, id, &name, arguments, default_from)
+                .call_room_tool(who, id, &name, arguments, default_from, default_mention)
                 .await;
         }
 
@@ -649,6 +676,7 @@ impl Mcp {
         tool: &str,
         arguments: Option<&Value>,
         default_from: Option<&[String]>,
+        default_mention: Option<&[String]>,
     ) -> Value {
         let empty = Map::new();
         let args = arguments.and_then(Value::as_object).unwrap_or(&empty);
@@ -678,10 +706,13 @@ impl Mcp {
         match tool {
             ROOM_SEND_TOOL => self.call_room_send(who, id, room, args).await,
             ROOM_FETCH_TOOL => {
-                self.call_room_fetch(who, id, room, args, default_from)
+                self.call_room_fetch(who, id, room, args, default_from, default_mention)
                     .await
             }
-            ROOM_POLL_TOOL => self.call_room_poll(who, id, room, args, default_from).await,
+            ROOM_POLL_TOOL => {
+                self.call_room_poll(who, id, room, args, default_from, default_mention)
+                    .await
+            }
             _ => rpc_error(id, -32601, "unknown room tool"),
         }
     }
@@ -1200,35 +1231,41 @@ impl Mcp {
         tool_result(id, payload.to_string(), Some(payload), false)
     }
 
-    fn resolve_from_filter(
+    fn resolve_list_filter(
         args: &Map<String, Value>,
-        default_from: Option<&[String]>,
-    ) -> Result<Option<Vec<String>>, &'static str> {
-        if args.contains_key("from") {
-            Self::parse_from_arg(args)
+        key: &str,
+        default_values: Option<&[String]>,
+    ) -> Result<Option<Vec<String>>, String> {
+        if args.contains_key(key) {
+            Self::parse_list_arg(args, key)
         } else {
-            Ok(default_from.map(<[String]>::to_vec))
+            Ok(default_values.map(<[String]>::to_vec))
         }
     }
 
-    fn parse_from_arg(args: &Map<String, Value>) -> Result<Option<Vec<String>>, &'static str> {
-        let Some(raw) = args.get("from") else {
+    fn parse_list_arg(args: &Map<String, Value>, key: &str) -> Result<Option<Vec<String>>, String> {
+        let Some(raw) = args.get(key) else {
             return Ok(None);
         };
         let Some(items) = raw.as_array() else {
-            return Err("`from` must be an array of non-empty sender strings");
+            return Err(format!("`{key}` must be an array of non-empty strings"));
         };
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             let Some(s) = item.as_str() else {
-                return Err("`from` must be an array of non-empty sender strings");
+                return Err(format!("`{key}` must be an array of non-empty strings"));
             };
             let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Err("`from` entries must be non-empty strings");
+            let normalized = if key == "mention" {
+                trimmed.strip_prefix('@').unwrap_or(trimmed).trim()
+            } else {
+                trimmed
+            };
+            if normalized.is_empty() {
+                return Err(format!("`{key}` entries must be non-empty strings"));
             }
-            if !out.iter().any(|existing| existing == trimmed) {
-                out.push(trimmed.to_owned());
+            if !out.iter().any(|existing| existing == normalized) {
+                out.push(normalized.to_owned());
             }
         }
         Ok(if out.is_empty() { None } else { Some(out) })
@@ -1241,15 +1278,20 @@ impl Mcp {
         room: &str,
         args: &Map<String, Value>,
         default_from: Option<&[String]>,
+        default_mention: Option<&[String]>,
     ) -> Value {
         for key in args.keys() {
-            if !matches!(key.as_str(), "room" | "limit" | "from") {
+            if !matches!(key.as_str(), "room" | "limit" | "from" | "mention") {
                 return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
             }
         }
-        let from_filter = match Self::resolve_from_filter(args, default_from) {
+        let from_filter = match Self::resolve_list_filter(args, "from", default_from) {
             Ok(f) => f,
-            Err(msg) => return rpc_error(id, -32602, msg),
+            Err(msg) => return rpc_error(id, -32602, &msg),
+        };
+        let mention_filter = match Self::resolve_list_filter(args, "mention", default_mention) {
+            Ok(f) => f,
+            Err(msg) => return rpc_error(id, -32602, &msg),
         };
         let limit = match args.get("limit") {
             None => chat::DEFAULT_FETCH_LIMIT,
@@ -1274,7 +1316,14 @@ impl Mcp {
             }
         };
         match self
-            .fetch_unread_step(who, room, &ticket, limit, from_filter.as_deref())
+            .fetch_unread_step(
+                who,
+                room,
+                &ticket,
+                limit,
+                from_filter.as_deref(),
+                mention_filter.as_deref(),
+            )
             .await
         {
             Ok((messages, latest, epoch)) => {
@@ -1312,15 +1361,20 @@ impl Mcp {
         room: &str,
         args: &Map<String, Value>,
         default_from: Option<&[String]>,
+        default_mention: Option<&[String]>,
     ) -> Value {
         for key in args.keys() {
-            if !matches!(key.as_str(), "room" | "wait_secs" | "from") {
+            if !matches!(key.as_str(), "room" | "wait_secs" | "from" | "mention") {
                 return rpc_error(id, -32602, &format!("unexpected argument `{key}`"));
             }
         }
-        let from_filter = match Self::resolve_from_filter(args, default_from) {
+        let from_filter = match Self::resolve_list_filter(args, "from", default_from) {
             Ok(f) => f,
-            Err(msg) => return rpc_error(id, -32602, msg),
+            Err(msg) => return rpc_error(id, -32602, &msg),
+        };
+        let mention_filter = match Self::resolve_list_filter(args, "mention", default_mention) {
+            Ok(f) => f,
+            Err(msg) => return rpc_error(id, -32602, &msg),
         };
         let wait = match args.get("wait_secs") {
             None => Duration::from_secs(DEFAULT_ROOM_POLL_WAIT_SECS),
@@ -1369,6 +1423,7 @@ impl Mcp {
                     &ticket,
                     chat::DEFAULT_FETCH_LIMIT,
                     from_filter.as_deref(),
+                    mention_filter.as_deref(),
                 )
                 .await
             {
@@ -1418,6 +1473,7 @@ impl Mcp {
         ticket: &chat::Ticket,
         limit: usize,
         from_filter: Option<&[String]>,
+        mention_filter: Option<&[String]>,
     ) -> Result<(Vec<Arc<chat::Message>>, u64, u64), StepError> {
         let lock = self.cursors.step_lock(&who.principal, room);
         let _guard = lock.lock().await;
@@ -1468,6 +1524,8 @@ impl Mcp {
                 .filter(|m| {
                     m.from != who.principal
                         && from_filter.is_none_or(|allow| allow.iter().any(|s| s == &m.from))
+                        && mention_filter
+                            .is_none_or(|mentions| chat::body_mentions_any(&m.body, mentions))
                 })
                 .collect();
             if !visible.is_empty() || page_len < limit {
@@ -1495,11 +1553,11 @@ mod tests {
     #[test]
     fn resolve_from_filter_uses_default_when_arg_absent() {
         let args = Map::new();
-        assert_eq!(Mcp::resolve_from_filter(&args, None), Ok(None));
+        assert_eq!(Mcp::resolve_list_filter(&args, "from", None), Ok(None));
 
         let default = vec!["alice".to_owned(), "bob".to_owned()];
         assert_eq!(
-            Mcp::resolve_from_filter(&args, Some(&default)),
+            Mcp::resolve_list_filter(&args, "from", Some(&default)),
             Ok(Some(vec!["alice".to_owned(), "bob".to_owned()]))
         );
     }
@@ -1511,7 +1569,7 @@ mod tests {
         let mut override_args = Map::new();
         override_args.insert("from".into(), json!(["eve"]));
         assert_eq!(
-            Mcp::resolve_from_filter(&override_args, Some(&default)),
+            Mcp::resolve_list_filter(&override_args, "from", Some(&default)),
             Ok(Some(vec!["eve".to_owned()]))
         );
 
@@ -1519,13 +1577,27 @@ mod tests {
         let mut clear_args = Map::new();
         clear_args.insert("from".into(), json!([]));
         assert_eq!(
-            Mcp::resolve_from_filter(&clear_args, Some(&default)),
+            Mcp::resolve_list_filter(&clear_args, "from", Some(&default)),
             Ok(None)
         );
 
         // Invalid `from` argument still errors even when a query default is present.
         let mut bad_args = Map::new();
         bad_args.insert("from".into(), json!("eve"));
-        assert!(Mcp::resolve_from_filter(&bad_args, Some(&default)).is_err());
+        assert!(Mcp::resolve_list_filter(&bad_args, "from", Some(&default)).is_err());
+
+        // Same precedence applies to `mention`, and a single leading `@` is stripped.
+        let mention_default = vec!["b5-agy".to_owned()];
+        let mut mention_override = Map::new();
+        mention_override.insert("mention".into(), json!(["@agy"]));
+        assert_eq!(
+            Mcp::resolve_list_filter(&mention_override, "mention", Some(&mention_default)),
+            Ok(Some(vec!["agy".to_owned()]))
+        );
+
+        // Bare "@" becomes empty after stripping and is rejected.
+        let mut bare_at = Map::new();
+        bare_at.insert("mention".into(), json!(["@"]));
+        assert!(Mcp::resolve_list_filter(&bare_at, "mention", None).is_err());
     }
 }

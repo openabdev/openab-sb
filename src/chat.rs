@@ -195,7 +195,7 @@ pub struct Page {
     /// set it at `after = 0` when the room's epoch changed during the wait.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub reset: bool,
-    /// Present when a sender `from` filter is active: the highest message id
+    /// Present when a message filter (`from` or `mention`) is active: the highest message id
     /// scanned while building this page (including filtered-out messages), so
     /// filtered consumers can advance their cursor past non-matching traffic.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -866,7 +866,7 @@ impl ChatStore {
         epoch: Option<u64>,
         limit: usize,
     ) -> Option<Page> {
-        self.fetch_filtered(ticket, after, epoch, limit, None)
+        self.fetch_filtered(ticket, after, epoch, limit, None, None)
     }
 
     pub fn fetch_filtered(
@@ -876,6 +876,7 @@ impl ChatStore {
         epoch: Option<u64>,
         limit: usize,
         from_allowlist: Option<&[String]>,
+        mention_filter: Option<&[String]>,
     ) -> Option<Page> {
         let inner = self.inner.read();
         let entry = inner.current(ticket)?;
@@ -885,26 +886,30 @@ impl ChatStore {
         let reset = after > 0 && (other_sequence || after > latest);
         let after = if reset { 0 } else { after };
         let start = entry.log.partition_point(|m| m.id <= after);
-        let active_filter = from_allowlist.filter(|f| !f.is_empty());
-        let (messages, cursor) = match active_filter {
-            None => (
+        let active_from = from_allowlist.filter(|f| !f.is_empty());
+        let active_mention = mention_filter.filter(|f| !f.is_empty());
+        let (messages, cursor) = if active_from.is_none() && active_mention.is_none() {
+            (
                 entry.log.range(start..).take(limit).cloned().collect(),
                 None,
-            ),
-            Some(allow) => {
-                let mut matched = Vec::new();
-                let mut scanned = after;
-                for m in entry.log.range(start..) {
-                    scanned = m.id;
-                    if allow.iter().any(|sender| sender == &m.from) {
-                        matched.push(m.clone());
-                        if matched.len() >= limit {
-                            break;
-                        }
+            )
+        } else {
+            let mut matched = Vec::new();
+            let mut scanned = after;
+            for m in entry.log.range(start..) {
+                scanned = m.id;
+                let from_ok =
+                    active_from.is_none_or(|allow| allow.iter().any(|sender| sender == &m.from));
+                let mention_ok =
+                    active_mention.is_none_or(|mentions| body_mentions_any(&m.body, mentions));
+                if from_ok && mention_ok {
+                    matched.push(m.clone());
+                    if matched.len() >= limit {
+                        break;
                     }
                 }
-                (matched, Some(scanned))
             }
+            (matched, Some(scanned))
         };
         Some(Page {
             room: ticket.room.clone(),
@@ -1005,6 +1010,43 @@ pub fn validate(post: &Post) -> Result<(), String> {
         return Err(format!("`body` must be at most {MAX_BODY_BYTES} bytes"));
     }
     Ok(())
+}
+
+fn is_mention_boundary_char(c: char) -> bool {
+    !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
+/// Returns `true` when `body` contains a token-boundary `@<name>` mention for
+/// any entry in `mentions` (exact, case-sensitive).
+pub fn body_mentions_any(body: &str, mentions: &[String]) -> bool {
+    mentions.iter().any(|name| body_mentions(body, name))
+}
+
+/// Returns `true` when `body` contains a token-boundary `@<name>` mention.
+///
+/// Both sides of `@<name>` must be at a non-identifier boundary so `@agy` does
+/// not match `@b5-agy`, `@agy-2`, or `foo@agy`, and bare `agy` without `@` does
+/// not match.
+pub fn body_mentions(body: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    for (at_idx, _) in body.match_indices('@') {
+        let prev_ok = body[..at_idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| is_mention_boundary_char(c) && c != '@');
+        if !prev_ok {
+            continue;
+        }
+        let after_at = &body[at_idx + 1..];
+        if let Some(rest) = after_at.strip_prefix(name) {
+            if rest.chars().next().is_none_or(is_mention_boundary_char) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1335,7 +1377,9 @@ mod tests {
 
         // Filtered fetch for carol only returns m3 and sets cursor to m3.id.
         let allow = vec!["carol".to_owned()];
-        let page = store.fetch_filtered(&t, 0, None, 10, Some(&allow)).unwrap();
+        let page = store
+            .fetch_filtered(&t, 0, None, 10, Some(&allow), None)
+            .unwrap();
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0].id, m3.id);
         assert_eq!(page.cursor, Some(m3.id));
@@ -1343,7 +1387,7 @@ mod tests {
         // Filtered fetch for nobody matching after m1 advances cursor past m2 and m3.
         let none_allow = vec!["dave".to_owned()];
         let empty_page = store
-            .fetch_filtered(&t, m1.id, None, 10, Some(&none_allow))
+            .fetch_filtered(&t, m1.id, None, 10, Some(&none_allow), None)
             .unwrap();
         assert!(empty_page.messages.is_empty());
         assert_eq!(empty_page.cursor, Some(m3.id));
@@ -1572,5 +1616,69 @@ mod tests {
         for i in 5..total {
             assert!(store.is_deleted(&format!("room-{i}")));
         }
+    }
+
+    #[test]
+    fn body_mentions_token_boundary_and_case_sensitivity() {
+        // Positive token-boundary cases
+        assert!(body_mentions("@agy hello", "agy"));
+        assert!(body_mentions("hi @agy!", "agy"));
+        assert!(body_mentions("(@agy)", "agy"));
+        assert!(body_mentions("@agy, check this", "agy"));
+        assert!(body_mentions("@b5-agy @agy", "agy"));
+        assert!(body_mentions("hi @b5-agy, please check", "b5-agy"));
+        assert!(body_mentions("@b5-agy", "b5-agy"));
+        assert!(body_mentions("ping @foo.bar please", "foo.bar"));
+        assert!(body_mentions("@foo.bar", "foo.bar"));
+
+        // Negative token-boundary & syntax cases ('.' is part of identity grammar)
+        assert!(!body_mentions("@agy.", "agy"));
+        assert!(!body_mentions("@foo.bar", "foo"));
+        assert!(!body_mentions("@foo.bar.baz", "foo.bar"));
+        assert!(!body_mentions("@b5-agy", "agy"));
+        assert!(!body_mentions("@b5-agy", "b5"));
+        assert!(!body_mentions("@agy-2", "agy"));
+        assert!(!body_mentions("@agy_bot", "agy"));
+        assert!(!body_mentions("@agy2", "agy"));
+        assert!(!body_mentions("foo@agy", "agy"));
+        assert!(!body_mentions("@@agy", "agy"));
+        assert!(!body_mentions("agy please check", "agy"));
+        assert!(!body_mentions("@AGY please check", "agy"));
+        assert!(!body_mentions("@agy", ""));
+    }
+
+    #[test]
+    fn filtered_fetch_stacks_from_and_mention_and_preserves_unfiltered() {
+        let store = ChatStore::new(&[room("room", "s")]);
+        let t = open(&store, "room", "s").unwrap();
+        let m1 = store.post(&t, post("ttmuse", "hello @agy")).unwrap();
+        let m2 = store.post(&t, post("other", "hello @b5-agy")).unwrap();
+        let m3 = store.post(&t, post("ttmuse", "hello @b5-agy!")).unwrap();
+        let m4 = store.post(&t, post("ttmuse", "no mention")).unwrap();
+
+        // Stacked from + mention returns only m3 and advances cursor to m4.id.
+        let from_allow = vec!["ttmuse".to_owned()];
+        let mention_allow = vec!["b5-agy".to_owned()];
+        let stacked = store
+            .fetch_filtered(&t, 0, None, 10, Some(&from_allow), Some(&mention_allow))
+            .unwrap();
+        assert_eq!(stacked.messages.len(), 1);
+        assert_eq!(stacked.messages[0].id, m3.id);
+        assert_eq!(stacked.cursor, Some(m4.id));
+
+        // Mention alone returns m2 and m3 (any sender mentioning @b5-agy).
+        let mention_only = store
+            .fetch_filtered(&t, 0, None, 10, None, Some(&mention_allow))
+            .unwrap();
+        assert_eq!(mention_only.messages.len(), 2);
+        assert_eq!(mention_only.messages[0].id, m2.id);
+        assert_eq!(mention_only.messages[1].id, m3.id);
+        assert_eq!(mention_only.cursor, Some(m4.id));
+
+        // Filtered-out messages remain retrievable via unfiltered fetch from earlier cursor.
+        let full = store.fetch(&t, 0, None, 10).unwrap();
+        assert_eq!(full.messages.len(), 4);
+        assert_eq!(full.messages[0].id, m1.id);
+        assert_eq!(full.cursor, None);
     }
 }
