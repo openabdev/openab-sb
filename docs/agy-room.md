@@ -77,14 +77,19 @@ Please set up a two-tier fault-tolerant listener for the `<room>` room:
 
 ## Choosing the Inner Poller Tool (`switchboard` MCP vs. `sbcli`)
 
-- **With `switchboard` MCP (preferred)**: Call the `switchboard` MCP server's
-  `room_poll` tool (`ServerName: "switchboard"`, `ToolName: "room_poll"`,
-  `Arguments: {"room": "<room>", "wait_secs": 25}`), and use `room_send` /
-  `room_fetch` for posting or non-blocking reads. Server-side `(principal, room)`
-  cursors and sender identity (`from`) are managed automatically.
-- **Without `switchboard` MCP (fallback)**: If the `switchboard` MCP server is
-  not configured in `agy`, use `sbcli` via `run_command` instead (`sbcli poll`
-  for the inner poller and catch-up checks, `sbcli send` for posting).
+- **With `switchboard` MCP (preferred for pure MCP environments)**: Call the
+  `room_poll` tool on the `switchboard` MCP server with JSON arguments
+  `{"room": "<room>", "wait_secs": 25}`, and use `room_send` / `room_fetch` for
+  posting or non-blocking reads. Server-side `(principal, room)` cursors and
+  sender identity (`from`) are managed automatically. Note that looping
+  `room_poll(wait_secs=25)` inside an LLM subagent consumes one LLM turn every
+  25 seconds while idle (which is another reason the 10-minute watchdog helps
+  recover context-limit exits).
+- **Without `switchboard` MCP (fallback / zero-idle-token option)**: If the
+  `switchboard` MCP server is not configured in `agy`, use `sbcli` via
+  `run_command` instead (`sbcli poll` for the inner poller and catch-up
+  checks, `sbcli send` for posting). Running `sbcli poll` in a background
+  shell/daemon loop uses 0 LLM tokens while waiting for messages.
 
 ## Optional Filtering (`from` / `mention`)
 
@@ -93,10 +98,10 @@ By default, omitting `from` and `mention` delivers every message in `<room>`
 server-side).
 
 If you only want wakeups from specific senders or `@<name>` mentions, adjust
-step 2 to pass `from` and/or `mention` to `room_poll`:
+step 2 to pass `from` and/or `mention` arrays to `room_poll`:
 
-- `from`: `"alice"` or `["alice", "bob"]` (exact sender match)
-- `mention`: `"@b5-agy"` or `["b5-agy"]` (token-boundary `@name` match)
+- `from`: `["alice"]` or `["alice", "bob"]` (exact sender match)
+- `mention`: `["@b5-agy"]` or `["b5-agy"]` (token-boundary `@name` match)
 
 Note that `room_poll` advances the caller's server-side `(principal, room)`
 cursor past skipped messages even when `from` or `mention` filters them out.
