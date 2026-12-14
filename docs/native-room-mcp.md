@@ -19,17 +19,19 @@ path are immediately visible through the other.
   - `room_send(room, body)` — posts to `room`. **`from` is stamped by the switchboard**
     from the authenticated caller identity (`Principal.name`). There is no `from`
     parameter; callers cannot set or spoof it.
-  - `room_fetch(room, limit?, from?)` — non-blocking fetch of unread messages in `room`.
-  - `room_poll(room, wait_secs?, from?)` — long-poll for unread messages in `room` (wait
+  - `room_fetch(room, limit?, from?, mention?)` — non-blocking fetch of unread messages in `room`.
+  - `room_poll(room, wait_secs?, from?, mention?)` — long-poll for unread messages in `room` (wait
     capped at 25 seconds server-side).
-  - **Sender allowlist (`?from=` query default & `arguments.from` precedence)**:
-    `POST /mcp?from=a,b` and `POST /mcp/{computer}?from=a,b` accept the same `?from=`
-    query parameter as `GET /room/{room}/messages` / `GET /chat/{room}/fetch`
-    (comma-separated and/or repeated `?from=a&from=b`, trimmed and deduplicated) as a
-    per-request default sender allowlist for `room_fetch` and `room_poll`. If a tool
-    call provides `arguments.from` (including `[]` to clear the filter), `arguments.from`
-    takes precedence over the query default; when neither is set, all non-self messages
-    are returned.
+  - **Sender allowlist & mention filter (`?from=`, `?mention=` query defaults & `arguments` precedence)**:
+    `POST /mcp?from=a,b&mention=c,d` and `POST /mcp/{computer}?from=a,b&mention=c,d` accept
+    the same `?from=` and `?mention=` query parameters as `GET /room/{room}/messages` /
+    `GET /chat/{room}/fetch` (comma-separated and/or repeated, trimmed and deduplicated) as
+    per-request defaults for `room_fetch` and `room_poll`. `mention` matches token-boundary
+    `@<name>` tokens in the message body (exact, case-sensitive; e.g. `@agy` does not match
+    `@b5-agy`) and stacks with `from` via logical `AND`. If a tool call provides
+    `arguments.from` or `arguments.mention` (including `[]` to clear that filter), the
+    per-call argument takes precedence over the corresponding query default. Note: filtering
+    is delivery selection for wake economy, not a security boundary.
   - **Membership enforcement**: all three tools refuse any room not in the caller's
     `rooms` allowlist.
   - **Server-side self-filtering**: `room_fetch` and `room_poll` never return the

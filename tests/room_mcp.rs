@@ -2204,3 +2204,324 @@ secret_sha256 = {ops_ver:?}
         .collect();
     assert_eq!(senders, vec!["eve"]);
 }
+
+#[tokio::test]
+async fn room_poll_and_fetch_support_mention_and_stack_with_from_and_advance_cursor() {
+    let dir = TempDir::new("mention-filter");
+    let sb = start_sb(&mixed_config(Some(&dir.path.join("cursors.json")), None)).await;
+
+    // 1. Long-poll with stacked from=["ttmuse"] + mention=["b5-agy"].
+    let poll_http = sb.http.clone();
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        poll_http
+            .post(format!("http://{poll_addr}/mcp"))
+            .bearer_auth(BOB_TOKEN)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "room_poll",
+                    "arguments": {
+                        "room": "ops",
+                        "wait_secs": 5,
+                        "from": ["ttmuse"],
+                        "mention": ["b5-agy"]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
+    // Non-matching posts:
+    // (a) ttmuse without mention
+    // (b) ttmuse mentioning @agy (token-boundary: must NOT match b5-agy; and b5-agy vs agy)
+    // (c) alice mentioning @b5-agy (wrong sender)
+    for (from, body) in [
+        ("ttmuse", "status update with no mention"),
+        ("ttmuse", "hi @agy please review"),
+        ("alice", "hi @b5-agy from alice"),
+    ] {
+        let resp = sb
+            .http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth(OPS_ROOM_SECRET)
+            .json(&json!({ "from": from, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !poll_task.is_finished(),
+        "room_poll woke early on non-matching traffic"
+    );
+
+    // Matching post: ttmuse mentioning @b5-agy -> must wake and return only this message.
+    let match_resp = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "ttmuse", "body": "hey @b5-agy, your turn" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(match_resp.status().as_u16(), 200);
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(3), poll_task)
+        .await
+        .expect("room_poll timed out waiting for matching mention")
+        .unwrap();
+    assert_ne!(poll_res["result"]["isError"], true, "{poll_res}");
+    let msgs = poll_res["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["from"], "ttmuse");
+    assert_eq!(msgs[0]["body"], "hey @b5-agy, your turn");
+
+    // Cursor advanced past all filtered-out messages: unfiltered fetch returns 0.
+    let bob_next = sb
+        .call_tool(BOB_TOKEN, "room_fetch", json!({ "room": "ops" }))
+        .await;
+    assert_eq!(
+        bob_next["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // Filtered-out messages remain retrievable via unfiltered HTTP fetch from after=0.
+    let full_http: Value = sb
+        .http
+        .get(format!("http://{}/chat/ops/fetch?after=0", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(full_http["messages"].as_array().unwrap().len(), 4);
+
+    // HTTP mention-only filter (any sender mentioning @agy, NOT @b5-agy).
+    let http_agy: Value = sb
+        .http
+        .get(format!(
+            "http://{}/chat/ops/fetch?after=0&mention=agy",
+            sb.addr
+        ))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let agy_msgs = http_agy["messages"].as_array().unwrap();
+    assert_eq!(agy_msgs.len(), 1);
+    assert_eq!(agy_msgs[0]["body"], "hi @agy please review");
+
+    // MCP mention-only filter (any sender mentioning @b5-agy) for Alice.
+    let alice_mention_only = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_fetch",
+            json!({ "room": "ops", "mention": ["b5-agy"] }),
+        )
+        .await;
+    let alice_msgs = alice_mention_only["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    // Alice's own message is self-filtered; ttmuse's @b5-agy message is returned.
+    assert_eq!(alice_msgs.len(), 1);
+    assert_eq!(alice_msgs[0]["from"], "ttmuse");
+    assert_eq!(alice_msgs[0]["body"], "hey @b5-agy, your turn");
+}
+
+#[tokio::test]
+async fn mcp_query_mention_default_and_argument_precedence() {
+    let dir = TempDir::new("mcp-query-mention");
+    let cursors_path = dir.path.join("cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[computer]]
+name = "m1"
+secret_sha256 = {m1_ver:?}
+
+[[client]]
+name = "r1"
+token_sha256 = {r1_ver:?}
+computers = {{ m1 = ["sys_info"] }}
+rooms = ["ops"]
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops_ver:?}
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        m1_ver = verifier(M1_SECRET),
+        r1_ver = verifier("r1-token"),
+        ops_ver = verifier(OPS_ROOM_SECRET),
+    );
+    let sb = start_sb(&toml).await;
+
+    // Seed two messages: one mentioning @b5-agy, one mentioning @agy.
+    for (from, body) in [("ttmuse", "for @agy only"), ("ttmuse", "for @b5-agy only")] {
+        let resp = sb
+            .http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth(OPS_ROOM_SECRET)
+            .json(&json!({ "from": from, "body": body }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // 1. /mcp?mention=b5-agy applies connection default to room_fetch.
+    let res = sb
+        .call_tool_at(
+            "/mcp?mention=b5-agy",
+            "r1-token",
+            "room_fetch",
+            json!({ "room": "ops" }),
+        )
+        .await;
+    assert_ne!(res["result"]["isError"], true, "{res}");
+    let msgs = res["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["body"], "for @b5-agy only");
+
+    // 2. /mcp/m1?mention=b5-agy with per-call arguments.mention=["eve"] overrides default on room_poll.
+    let poll_http = sb.http.clone();
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        poll_http
+            .post(format!("http://{poll_addr}/mcp/m1?mention=b5-agy"))
+            .bearer_auth("r1-token")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "room_poll",
+                    "arguments": {
+                        "room": "ops",
+                        "wait_secs": 5,
+                        "mention": ["eve"]
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
+    // Post @b5-agy (matches query default, but NOT arguments.mention=["eve"]).
+    let resp1 = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "ttmuse", "body": "ping @b5-agy" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp1.status().as_u16(), 200);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !poll_task.is_finished(),
+        "room_poll woke on @b5-agy despite arguments.mention=[\"eve\"]"
+    );
+
+    // Post @eve -> wakes and returns only @eve.
+    let resp2 = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "ttmuse", "body": "ping @eve" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp2.status().as_u16(), 200);
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(3), poll_task)
+        .await
+        .expect("room_poll timed out waiting for @eve")
+        .unwrap();
+    assert_ne!(poll_res["result"]["isError"], true, "{poll_res}");
+    let poll_msgs = poll_res["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(poll_msgs.len(), 1);
+    assert_eq!(poll_msgs[0]["body"], "ping @eve");
+
+    // 3. arguments.mention=[] clears ?mention=b5-agy default.
+    let resp3 = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "ttmuse", "body": "unfiltered message" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp3.status().as_u16(), 200);
+
+    let cleared = sb
+        .call_tool_at(
+            "/mcp?mention=b5-agy",
+            "r1-token",
+            "room_fetch",
+            json!({ "room": "ops", "mention": [] }),
+        )
+        .await;
+    let cleared_msgs = cleared["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(cleared_msgs.len(), 1);
+    assert_eq!(cleared_msgs[0]["body"], "unfiltered message");
+
+    // 4. Invalid mention argument returns JSON-RPC -32602.
+    let invalid = sb
+        .call_tool_at(
+            "/mcp",
+            "r1-token",
+            "room_fetch",
+            json!({ "room": "ops", "mention": "b5-agy" }),
+        )
+        .await;
+    assert_eq!(invalid["error"]["code"], -32602);
+}

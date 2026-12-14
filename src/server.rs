@@ -455,9 +455,15 @@ async fn mcp_request(
             .into_response();
     }
     let default_from = parse_from_query(raw_query.as_deref());
+    let default_mention = parse_list_query(raw_query.as_deref(), "mention");
     match app
         .mcp
-        .handle_with_from(&caller, request, default_from.as_deref())
+        .handle_with_defaults(
+            &caller,
+            request,
+            default_from.as_deref(),
+            default_mention.as_deref(),
+        )
         .await
     {
         Some(response) => Json(response).into_response(),
@@ -1668,13 +1674,19 @@ async fn room_info(
 /// Parses optional `from=` allowlist entries from a raw query string, supporting
 /// both repeated (`?from=a&from=b`) and comma-separated (`?from=a,b`) forms.
 fn parse_from_query(raw: Option<&str>) -> Option<Vec<String>> {
+    parse_list_query(raw, "from")
+}
+
+/// Parses optional repeated/comma-separated query list entries (e.g. `from=a,b`
+/// or `mention=a&mention=b`) from a raw query string.
+fn parse_list_query(raw: Option<&str>, key: &str) -> Option<Vec<String>> {
     let raw = raw?;
     let mut out = Vec::new();
     for pair in raw.split('&') {
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
-        if k != "from" {
+        if k != key {
             continue;
         }
         let decoded = url_decode_query_component(v);
@@ -1759,6 +1771,7 @@ async fn chat_fetch(
     let after = params.after.unwrap_or(0);
     let wait = chat::parse_wait(params.wait.as_deref());
     let from_filter = parse_from_query(raw_query.as_deref());
+    let mention_filter = parse_list_query(raw_query.as_deref(), "mention");
     if wait.is_zero() {
         return match app.chat.fetch_filtered(
             &ticket,
@@ -1766,6 +1779,7 @@ async fn chat_fetch(
             params.epoch,
             limit,
             from_filter.as_deref(),
+            mention_filter.as_deref(),
         ) {
             Some(page) => Json(page).into_response(),
             None => unauthorized(),
@@ -1786,6 +1800,7 @@ async fn chat_fetch(
         limit,
         wait,
         from_filter.as_deref(),
+        mention_filter.as_deref(),
     )
     .await
 }
@@ -1841,6 +1856,7 @@ async fn chat_fetch_wait(
     limit: usize,
     wait: Duration,
     from_filter: Option<&[String]>,
+    mention_filter: Option<&[String]>,
 ) -> Response {
     chat_fetch_wait_with_auth(
         store,
@@ -1853,6 +1869,7 @@ async fn chat_fetch_wait(
         limit,
         wait,
         from_filter,
+        mention_filter,
     )
     .await
 }
@@ -1878,6 +1895,7 @@ async fn chat_fetch_wait_with_auth(
     limit: usize,
     wait: Duration,
     from_filter: Option<&[String]>,
+    mention_filter: Option<&[String]>,
 ) -> Response {
     let deadline = tokio::time::Instant::now() + wait;
     // The epoch the caller was admitted under. Every read is compared with it,
@@ -1912,8 +1930,14 @@ async fn chat_fetch_wait_with_auth(
             Err(chat::Refused::Revoked) => continue,
             Err(chat::Refused::Full) => None,
         };
-        let Some(mut page) = store.fetch_filtered(&ticket, scan_after, epoch, limit, from_filter)
-        else {
+        let Some(mut page) = store.fetch_filtered(
+            &ticket,
+            scan_after,
+            epoch,
+            limit,
+            from_filter,
+            mention_filter,
+        ) else {
             continue;
         };
         // A caller epoch that differs, or an epoch that changed since admission,
@@ -2504,6 +2528,7 @@ mod tests {
                 10,
                 Duration::from_secs(30),
                 None,
+                None,
             ),
         )
         .await
@@ -2652,6 +2677,7 @@ mod tests {
                 10,
                 Duration::from_secs(5),
                 Some(&allow),
+                None,
             ),
         )
         .await
@@ -2669,6 +2695,106 @@ mod tests {
         // Unfiltered fetch still sees both messages.
         let full = store.fetch(&ticket, 0, None, 10).unwrap();
         assert_eq!(full.messages.len(), 2);
+    }
+
+    #[test]
+    fn parse_list_query_supports_mention_repeated_and_comma_separated() {
+        assert_eq!(parse_list_query(None, "mention"), None);
+        assert_eq!(
+            parse_list_query(Some("after=0&mention=&mention=%20,"), "mention"),
+            None
+        );
+        assert_eq!(
+            parse_list_query(
+                Some("from=ttmuse&mention=b5-agy,agy&mention=ttmuse&mention=b5-agy"),
+                "mention"
+            ),
+            Some(vec![
+                "b5-agy".to_owned(),
+                "agy".to_owned(),
+                "ttmuse".to_owned()
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn filtered_chat_fetch_wait_with_from_and_mention_ignores_non_matching_and_wakes_on_match(
+    ) {
+        let (store, ticket) = store_and_ticket("dev", "room-secret");
+        let allow_from = vec!["ttmuse".to_owned()];
+        let allow_mention = vec!["b5-agy".to_owned()];
+
+        let store_bg = store.clone();
+        let ticket_bg = ticket.clone();
+        let poster = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            // Non-matching: wrong sender even with @b5-agy
+            store_bg
+                .post(
+                    &ticket_bg,
+                    chat::Post {
+                        from: "agy".to_owned(),
+                        kind: "message".to_owned(),
+                        body: "hi @b5-agy".to_owned(),
+                        to: None,
+                        reference: None,
+                    },
+                )
+                .unwrap();
+            // Non-matching: right sender but mentions @agy (not @b5-agy)
+            store_bg
+                .post(
+                    &ticket_bg,
+                    chat::Post {
+                        from: "ttmuse".to_owned(),
+                        kind: "message".to_owned(),
+                        body: "hi @agy".to_owned(),
+                        to: None,
+                        reference: None,
+                    },
+                )
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            // Matching: right sender AND @b5-agy
+            store_bg
+                .post(
+                    &ticket_bg,
+                    chat::Post {
+                        from: "ttmuse".to_owned(),
+                        kind: "message".to_owned(),
+                        body: "task for @b5-agy".to_owned(),
+                        to: None,
+                        reference: None,
+                    },
+                )
+                .unwrap()
+        });
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            chat_fetch_wait(
+                &store,
+                ticket.clone(),
+                "room-secret",
+                0,
+                None,
+                10,
+                Duration::from_secs(5),
+                Some(&allow_from),
+                Some(&allow_mention),
+            ),
+        )
+        .await
+        .expect("filtered wait timed out");
+        let match_msg = poster.await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(page["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(page["messages"][0]["from"], "ttmuse");
+        assert_eq!(page["messages"][0]["id"], match_msg.id);
+        assert_eq!(page["cursor"], match_msg.id);
     }
 
     #[test]

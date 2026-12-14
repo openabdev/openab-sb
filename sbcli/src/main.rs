@@ -197,6 +197,10 @@ struct FetchArgs {
     /// Sender allowlist (OR, exact match; repeatable or comma-separated)
     #[arg(long, value_delimiter = ',')]
     from: Vec<String>,
+
+    /// Mention filter (OR, token-boundary @<name> match; repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    mention: Vec<String>,
 }
 
 #[derive(Args)]
@@ -240,6 +244,10 @@ struct PollArgs {
     /// Sender allowlist (OR, exact match; repeatable or comma-separated)
     #[arg(long, value_delimiter = ',')]
     from: Vec<String>,
+
+    /// Mention filter (OR, token-boundary @<name> match; repeatable or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    mention: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -506,6 +514,18 @@ fn encode_query_value(s: &str) -> String {
     out
 }
 
+fn append_query_list(url: &mut String, key: &str, values: &[String]) {
+    for value in values {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            url.push('&');
+            url.push_str(key);
+            url.push('=');
+            url.push_str(&encode_query_value(trimmed));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_once(
     client: &Client,
@@ -516,18 +536,14 @@ fn fetch_once(
     limit: u32,
     wait: u64,
     from: &[String],
+    mention: &[String],
 ) -> Result<FetchResponse> {
     let mut url = format!("{base_url}/fetch?after={after}&limit={limit}&wait={wait}");
     if let Some(ep) = epoch {
         url.push_str(&format!("&epoch={ep}"));
     }
-    for sender in from {
-        let trimmed = sender.trim();
-        if !trimmed.is_empty() {
-            url.push_str("&from=");
-            url.push_str(&encode_query_value(trimmed));
-        }
-    }
+    append_query_list(&mut url, "from", from);
+    append_query_list(&mut url, "mention", mention);
     let resp = client
         .get(&url)
         .bearer_auth(secret)
@@ -558,7 +574,15 @@ fn cmd_fetch(
     let client = build_client(wait.saturating_add(15), ca_cert)?;
     let url_base = room_base(base, room);
     let data = fetch_once(
-        &client, &url_base, secret, args.after, args.epoch, args.limit, wait, &args.from,
+        &client,
+        &url_base,
+        secret,
+        args.after,
+        args.epoch,
+        args.limit,
+        wait,
+        &args.from,
+        &args.mention,
     )?;
 
     for msg in &data.messages {
@@ -726,7 +750,15 @@ fn cmd_poll(
 
     loop {
         match fetch_once(
-            &client, &url_base, secret, wm.id, wm.epoch, args.limit, wait, &args.from,
+            &client,
+            &url_base,
+            secret,
+            wm.id,
+            wm.epoch,
+            args.limit,
+            wait,
+            &args.from,
+            &args.mention,
         ) {
             Ok(data) => {
                 if let Err(err) = persist_poll_page(
@@ -1388,6 +1420,49 @@ weIcCh7HAg==
                 _ => panic!("expected Delete"),
             },
             _ => panic!("expected Room"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_mention_flag_on_fetch_and_poll() {
+        let fetch = Cli::try_parse_from([
+            "sbcli",
+            "--room",
+            "agy-muse",
+            "fetch",
+            "--from",
+            "ttmuse",
+            "--mention",
+            "b5-agy,agy",
+            "--mention",
+            "dot",
+        ])
+        .unwrap();
+        match fetch.command {
+            Command::Fetch(args) => {
+                assert_eq!(args.from, vec!["ttmuse"]);
+                assert_eq!(args.mention, vec!["b5-agy", "agy", "dot"]);
+            }
+            _ => panic!("expected Fetch"),
+        }
+
+        let poll = Cli::try_parse_from([
+            "sbcli",
+            "--room",
+            "agy-muse",
+            "poll",
+            "--from",
+            "ttmuse",
+            "--mention",
+            "b5-agy",
+        ])
+        .unwrap();
+        match poll.command {
+            Command::Poll(args) => {
+                assert_eq!(args.from, vec!["ttmuse"]);
+                assert_eq!(args.mention, vec!["b5-agy"]);
+            }
+            _ => panic!("expected Poll"),
         }
     }
 }
