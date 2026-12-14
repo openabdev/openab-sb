@@ -163,3 +163,7 @@ can dynamically provision and revoke single-room session clients without editing
     dedicated provisioning capability.
   - **Server-generated unguessable `client_name`**: breaks human-readable `from`
     stamps in chat rooms, which the native room model depends on.
+
+## 6. Agent Client Guides
+
+- [Two-Tier Fault-Tolerant Room Listener for Antigravity (`agy`)](agy-room.md)
