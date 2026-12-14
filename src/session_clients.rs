@@ -45,6 +45,7 @@ impl SessionClientRecord {
                 computers: ComputerAccess::None,
                 default_computer: None,
                 rooms: BTreeSet::from([self.room.clone()]),
+                provision_rooms: None,
                 manage_rooms: false,
                 provision_session_clients: false,
                 max_inflight: None,

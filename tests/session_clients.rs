@@ -2587,3 +2587,367 @@ provision_session_clients = true
     .unwrap();
     assert!(disk_b["clients"].get("sess-b").is_none());
 }
+
+#[tokio::test]
+async fn provision_rooms_allows_mint_and_revoke_without_data_plane_membership() {
+    let dir = TempDir::new("prov-rooms-64");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "prov-only"
+token_sha256 = {prov:?}
+rooms = []
+provision_rooms = ["ops"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier("ops-secret"),
+        dev = verifier("dev-secret"),
+        prov = verifier("prov-only-token"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    // 1. Provisioner with provision_rooms=["ops"] and rooms=[] CAN mint for "ops".
+    let create_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-only-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-ops" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 201);
+    let created: Value = create_resp.json().await.unwrap();
+    let sess_token = created["token"].as_str().unwrap().to_owned();
+
+    // 2. Provisioner CANNOT mint for "dev" (not in provision_rooms).
+    let denied_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-only-token")
+        .json(&json!({ "room": "dev", "client_name": "sess-dev" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status().as_u16(), 403);
+
+    // 3. Provisioner CANNOT read/write messages in "ops" (data-plane membership is rooms=[]).
+    let mcp_init = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("prov-only-token")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_init.status().as_u16(), 404);
+
+    let mcp_send = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("prov-only-token")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "room_send", "arguments": { "room": "ops", "body": "nope" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_send.status().as_u16(), 404);
+
+    let rooms_list: Value = sb
+        .http
+        .get(format!("http://{}/rooms", sb.addr))
+        .bearer_auth("prov-only-token")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rooms_list["rooms"].as_array().unwrap().len(), 0);
+
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth("prov-only-token")
+            .json(&json!({ "from": "prov-only", "body": "nope" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+            .bearer_auth("prov-only-token")
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // 4. The minted session client CAN post to "ops".
+    let sess_send = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth(&sess_token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "room_send", "arguments": { "room": "ops", "body": "hello" } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_send.status().as_u16(), 200);
+
+    // 5. Provisioner CAN revoke the session client for "ops".
+    let revoke_resp = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-ops", sb.addr))
+        .bearer_auth("prov-only-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+
+    // 6. Audit logs record scope = "provision_rooms".
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_created"
+            && e["principal"] == "prov-only"
+            && e["client_name"] == "sess-ops"
+            && e["scope"] == "provision_rooms"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "prov-only"
+            && e["reason"] == "room_not_allowed"
+            && e["scope"] == "provision_rooms"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoked"
+            && e["principal"] == "prov-only"
+            && e["client_name"] == "sess-ops"
+            && e["scope"] == "provision_rooms"
+    }));
+}
+
+#[tokio::test]
+async fn provision_rooms_omitted_preserves_rooms_fallback_and_audits_scope() {
+    let dir = TempDir::new("prov-rooms-fallback");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "legacy-prov"
+token_sha256 = {prov:?}
+rooms = ["ops"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier("ops-secret"),
+        dev = verifier("dev-secret"),
+        prov = verifier("legacy-prov-token"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    let create_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("legacy-prov-token")
+        .json(&json!({ "room": "ops", "client_name": "sess-legacy" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status().as_u16(), 201);
+
+    let denied_resp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("legacy-prov-token")
+        .json(&json!({ "room": "dev", "client_name": "sess-dev" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_resp.status().as_u16(), 403);
+
+    let revoke_resp = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-legacy", sb.addr))
+        .bearer_auth("legacy-prov-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_resp.status().as_u16(), 200);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_created"
+            && e["principal"] == "legacy-prov"
+            && e["scope"] == "rooms"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_denied"
+            && e["principal"] == "legacy-prov"
+            && e["scope"] == "rooms"
+            && e["reason"] == "room_not_allowed"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoked"
+            && e["principal"] == "legacy-prov"
+            && e["scope"] == "rooms"
+    }));
+}
+
+#[tokio::test]
+async fn provision_rooms_overrides_rooms_for_provisioning_without_affecting_data_plane() {
+    let dir = TempDir::new("prov-rooms-override");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+listen = "127.0.0.1:0"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[chat_room]]
+name = "dev"
+secret_sha256 = {dev:?}
+
+[[client]]
+name = "split"
+token_sha256 = {split:?}
+rooms = ["ops"]
+provision_rooms = ["dev"]
+provision_session_clients = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier("ops-secret"),
+        dev = verifier("dev-secret"),
+        split = verifier("split-token"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    // Can mint for "dev" (in provision_rooms), cannot mint for "ops" (only in rooms).
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/v1/session-clients", sb.addr))
+            .bearer_auth("split-token")
+            .json(&json!({ "room": "dev", "client_name": "sess-dev" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        201
+    );
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/v1/session-clients", sb.addr))
+            .bearer_auth("split-token")
+            .json(&json!({ "room": "ops", "client_name": "sess-ops" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        403
+    );
+
+    // Data-plane membership is ONLY `rooms` ("ops"), NOT `provision_rooms` ("dev").
+    let ops_send: Value = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("split-token")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "room_send", "arguments": { "room": "ops", "body": "ok" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        ops_send.get("result").is_some() && ops_send["result"]["isError"] != true,
+        "expected ops send to succeed: {ops_send}"
+    );
+
+    let dev_send: Value = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("split-token")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "room_send", "arguments": { "room": "dev", "body": "nope" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        dev_send["result"]["isError"],
+        json!(true),
+        "expected dev send to fail: {dev_send}"
+    );
+}

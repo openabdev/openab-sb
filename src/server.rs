@@ -1342,9 +1342,43 @@ fn merge_session_clients_inner(
     Ok(())
 }
 
-fn caller_may_access_session_room(app: &App, caller: &Client, room: &str) -> bool {
-    caller.principal.rooms.contains(room)
-        || app.chat.is_runtime_creator(room, &caller.principal.name)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProvisionScopeSource {
+    ProvisionRooms,
+    Rooms,
+    RuntimeCreator,
+}
+
+impl ProvisionScopeSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ProvisionRooms => "provision_rooms",
+            Self::Rooms => "rooms",
+            Self::RuntimeCreator => "runtime_creator",
+        }
+    }
+}
+
+fn provision_scope_source(app: &App, caller: &Client, room: &str) -> Option<ProvisionScopeSource> {
+    if let Some(prov_rooms) = &caller.principal.provision_rooms {
+        if prov_rooms.contains(room) {
+            return Some(ProvisionScopeSource::ProvisionRooms);
+        }
+    } else if caller.principal.rooms.contains(room) {
+        return Some(ProvisionScopeSource::Rooms);
+    }
+    if app.chat.is_runtime_creator(room, &caller.principal.name) {
+        return Some(ProvisionScopeSource::RuntimeCreator);
+    }
+    None
+}
+
+fn configured_provision_scope_label(caller: &Client) -> &'static str {
+    if caller.principal.provision_rooms.is_some() {
+        "provision_rooms"
+    } else {
+        "rooms"
+    }
 }
 
 fn forbidden_provision_session_clients(principal: &str) -> Response {
@@ -1416,12 +1450,13 @@ async fn session_clients_create(
         &app.disabled_session_clients,
         &app.audit,
     );
-    if !caller_may_access_session_room(&app, &caller, &req.room) {
+    let Some(scope_source) = provision_scope_source(&app, &caller, &req.room) else {
         app.audit.event(
             "session_client_create_denied",
             serde_json::json!({
                 "principal": caller.principal.name,
                 "room": audit_room(&req.room),
+                "scope": configured_provision_scope_label(&caller),
                 "reason": "room_not_allowed",
             }),
         );
@@ -1436,7 +1471,7 @@ async fn session_clients_create(
             })),
         )
             .into_response();
-    }
+    };
     let Some(room_identity) = app.chat.room_identity(&req.room) else {
         return (
             StatusCode::NOT_FOUND,
@@ -1518,6 +1553,7 @@ async fn session_clients_create(
             "client_name": record.client_name,
             "room": audit_room(&record.room),
             "token_tag": verifier.tag(),
+            "scope": scope_source.as_str(),
         }),
     );
 
@@ -1594,13 +1630,14 @@ async fn session_clients_delete(
         )
             .into_response();
     };
-    if !caller_may_access_session_room(&app, &caller, &target.room) {
+    let Some(scope_source) = provision_scope_source(&app, &caller, &target.room) else {
         app.audit.event(
             "session_client_revoke_denied",
             serde_json::json!({
                 "principal": caller.principal.name,
                 "client_name": client_name,
                 "room": audit_room(&target.room),
+                "scope": configured_provision_scope_label(&caller),
                 "reason": "room_not_allowed",
             }),
         );
@@ -1612,7 +1649,7 @@ async fn session_clients_delete(
             })),
         )
             .into_response();
-    }
+    };
 
     match app.session_clients.delete(&client_name) {
         Ok(Some(removed)) => {
@@ -1627,6 +1664,7 @@ async fn session_clients_delete(
                     "principal": caller.principal.name,
                     "client_name": removed.client_name,
                     "room": audit_room(&removed.room),
+                    "scope": scope_source.as_str(),
                 }),
             );
             Json(serde_json::json!({

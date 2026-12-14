@@ -99,6 +99,7 @@ struct RawClient {
     default_computer: Option<String>,
     #[serde(default)]
     rooms: Vec<String>,
+    provision_rooms: Option<Vec<String>>,
     #[serde(default)]
     manage_rooms: bool,
     #[serde(default)]
@@ -246,6 +247,11 @@ pub struct Principal {
     pub default_computer: Option<String>,
     /// Chat rooms this caller is a member of for native MCP tools.
     pub rooms: BTreeSet<String>,
+    /// Optional room allowlist for `provision_session_clients` (#64).
+    /// `None` means omitted (fall back to `rooms`); `Some(set)` overrides
+    /// `rooms` for provisioning authorization without granting data-plane
+    /// membership.
+    pub provision_rooms: Option<BTreeSet<String>>,
     /// Whether this client can create and manage runtime-created rooms (#53).
     pub manage_rooms: bool,
     /// Whether this client can provision/revoke session-scoped room clients (#50).
@@ -589,7 +595,12 @@ impl Config {
             if clients.iter().any(|other| other.token == token) {
                 bail!("{owner}: token is shared with another client");
             }
-            let rooms = parse_rooms(&c.rooms, &configured_rooms, &owner)?;
+            let rooms = parse_rooms(&c.rooms, &configured_rooms, &owner, "rooms")?;
+            let provision_rooms = c
+                .provision_rooms
+                .as_deref()
+                .map(|list| parse_rooms(list, &configured_rooms, &owner, "provision_rooms"))
+                .transpose()?;
             let access = match (c.tools.as_deref(), c.computers.as_ref()) {
                 (Some(_), Some(_)) => bail!(
                     "{owner}: `tools` and `computers` are both set. `tools` is the v1 form \
@@ -625,6 +636,7 @@ impl Config {
                     computers: access,
                     default_computer,
                     rooms,
+                    provision_rooms,
                     manage_rooms: c.manage_rooms,
                     provision_session_clients: c.provision_session_clients,
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
@@ -661,7 +673,7 @@ impl Config {
                      two dialers on one session evict each other"
                 );
             }
-            let rooms = parse_rooms(&p.rooms, &configured_rooms, &owner)?;
+            let rooms = parse_rooms(&p.rooms, &configured_rooms, &owner, "rooms")?;
             let (access, default_computer) = match (p.computer.as_deref(), p.tools.as_deref()) {
                 (Some(name), Some(raw_tools)) => {
                     if !configured.contains(&name) {
@@ -704,6 +716,7 @@ impl Config {
                     computers: access,
                     default_computer,
                     rooms,
+                    provision_rooms: None,
                     manage_rooms: false,
                     provision_session_clients: false,
                     max_inflight: in_flight_cap(p.max_inflight, &owner)?,
@@ -860,12 +873,13 @@ fn parse_rooms(
     rooms: &[String],
     configured_rooms: &[&str],
     owner: &str,
+    field: &str,
 ) -> Result<BTreeSet<String>> {
     let mut set = BTreeSet::new();
     for r in rooms {
         if !configured_rooms.contains(&r.as_str()) {
             bail!(
-                "{owner}: `rooms` names {r:?}, which is not a configured [[chat_room]]. \
+                "{owner}: `{field}` names {r:?}, which is not a configured [[chat_room]]. \
                  A room that exists later would inherit this grant"
             );
         }
@@ -1658,6 +1672,42 @@ rooms = ["ops"]
         assert!(prov.provision_session_clients);
         assert!(!prov.manage_rooms);
         assert!(prov.rooms.is_empty());
+        assert!(prov.provision_rooms.is_none());
         assert!(prov.computers.is_none());
+    }
+
+    #[test]
+    fn provision_rooms_parses_independently_and_validates_configured_rooms() {
+        let text = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"prov\"\ntoken_sha256 = \"{}\"\n\
+             provision_session_clients = true\nprovision_rooms = [\"ops\"]\n\
+             [[client]]\nname = \"explicit-empty\"\ntoken_sha256 = \"{}\"\n\
+             provision_session_clients = true\nrooms = [\"ops\"]\nprovision_rooms = []\n",
+            v("room-ops"),
+            v("prov"),
+            v("empty"),
+        );
+        let c = Config::parse(&text).unwrap();
+        let prov = &c.auth.client_for("prov").unwrap().principal;
+        assert!(prov.rooms.is_empty());
+        assert_eq!(
+            prov.provision_rooms.as_ref().unwrap(),
+            &BTreeSet::from(["ops".to_owned()])
+        );
+
+        let explicit_empty = &c.auth.client_for("empty").unwrap().principal;
+        assert_eq!(explicit_empty.rooms, BTreeSet::from(["ops".to_owned()]));
+        assert_eq!(explicit_empty.provision_rooms, Some(BTreeSet::new()));
+
+        let bad = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"prov\"\ntoken_sha256 = \"{}\"\n\
+             provision_session_clients = true\nprovision_rooms = [\"missing\"]\n",
+            v("room-ops"),
+            v("prov"),
+        );
+        let err = Config::parse(&bad).unwrap_err().to_string();
+        assert!(err.contains("provision_rooms"), "unexpected err: {err}");
     }
 }
