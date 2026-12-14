@@ -15,8 +15,9 @@ jobs:
     name: build (${{ matrix.asset }})
     strategy:
       fail-fast: false
-      # The matrix is the single source of asset names: the publish job
-      # expects exactly the tarballs it downloads, plus SHA256SUMS.
+      # The matrix defines the build targets, while scripts/verify-release-assets.sh
+      # maintains an independent PLATFORMS assertion list (fail-closed against a
+      # silently skipped matrix job). Adding a platform requires updating both places.
       matrix:
         include:
           - asset: linux-amd64
@@ -61,8 +62,12 @@ jobs:
           ver="${GITHUB_REF_NAME#v}"
           BIN=target/${{ matrix.target }}/release/openab-sb
           SBCLI_BIN=sbcli/target/${{ matrix.target }}/release/sbcli
-          "$BIN" --version | tee /dev/stderr | grep -Fq "$ver"
-          "$SBCLI_BIN" --version | tee /dev/stderr | grep -Fq "$ver"
+          got_bin=$("$BIN" --version)
+          got_sbcli=$("$SBCLI_BIN" --version)
+          echo "$got_bin"
+          echo "$got_sbcli"
+          [ "$got_bin" = "openab-sb $ver" ] || { echo "Expected 'openab-sb $ver', got '$got_bin'" >&2; exit 1; }
+          [ "$got_sbcli" = "sbcli $ver" ] || { echo "Expected 'sbcli $ver', got '$got_sbcli'" >&2; exit 1; }
           # The example with every placeholder replaced by a fresh verifier
           # must validate: proves gen-secret and the config loader agree.
           cp openab-sb.toml.example smoke.toml
