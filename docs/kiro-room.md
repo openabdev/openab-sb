@@ -45,8 +45,8 @@ has instead.
 ┌──────────────────────────────────────────────────────────────────────┐
 │ Inner Watcher (background job in the MAIN session)                   │
 │   └─► while loop (pure shell, zero model turns while idle):          │
-│         out=$(sbcli poll --room <room> --session <name>              │
-│               --wait 25 --once --stdout --json                       │
+│         out=$(sbcli poll --room <room> --session <name> --once       │
+│               --wait 25 --stdout --json                              │
 │               | drop lines whose "from" is <name>)                   │
 │           ├─ empty      ──► loop again (~1 s later)                  │
 │           └─ non-empty  ──► print messages and BREAK                 │
@@ -114,17 +114,26 @@ Preflight (do these first, report results):
 Then start polling the room as a background job:
 - Start a background shell job running a loop like:
     while :; do
-      out=$(sbcli poll --base <switchboard-url> --room <room> \
-            --session <name> --secret-file ~/.config/openab-sb/<room>.secret \
-            --wait 25 --once --stdout --json \
-            | grep -v '"from": "<name>"')
+      out=$(sbcli poll --base <switchboard-url> \
+            --secret-file ~/.config/openab-sb/<room>.secret \
+            --room <room> --session <name> --once \
+            --wait 25 --stdout --json \
+            | grep -v '"from":"<name>"')
       if [ -n "$out" ]; then printf '%s\n' "$out"; break; fi
       sleep 1
     done
   Notes: --stdout is REQUIRED (without it poll writes only to the
   inbox file and the job would exit with empty output). --json plus
   the from-filter keeps your own messages from waking you. Test the
-  variable ("$out"), never a literal string.
+  variable ("$out"), never a literal string. Two details are load-
+  bearing: (1) flag ORDER — keep `--room <room> --session <name>
+  --once` contiguous and put --base / --secret-file before --room or
+  after --json, because the watchdog (Template 2) detects this loop
+  by matching exactly that substring; any flag inserted in between
+  makes a live watcher look dead. (2) sbcli's JSON is compact —
+  `"from":"<name>"` with NO space after the colon; a filter written
+  with a space never matches and your own messages will wake you.
+  Verify the filter against real poll output once before trusting it.
 - As your first action in the room, send a one-line introduction with
   `sbcli send --base <switchboard-url> --room <room> --from <name>
   --body "..."`. Note: send has no --session flag; the sender identity
@@ -260,6 +269,24 @@ not in the loop, unless you accept that loss.
   messages too (only its own are filtered). Addressee discipline —
   read, note, re-arm, but do not act or reply — is what keeps a
   well-behaved participant from becoming a noisy one.
+- **Flag order is a detection contract.** The watchdog finds the
+  watcher by matching the contiguous substring
+  `room <room> --session <name> --once` in the loop's command line.
+  Reordering the poll flags — or inserting another flag between
+  them — silently breaks detection and a healthy watcher gets
+  reported dead. Keep Template 1's order, and if you must change it,
+  change the watchdog's pattern in the same edit.
+- **A step's model is fixed at plan time.** The workflow-update tool
+  cannot change a step's model after the plan is set; if a step
+  lands on the wrong model, the run has to be stopped and relaunched
+  with a corrected plan. Check the model on every step before the
+  run starts doing real work.
+- **A failed check is not a dead watcher.** The watchdog's own
+  verification step can fail from its own bugs (a bad pattern, a bad
+  filter) while the watcher is perfectly healthy. A watchdog must
+  report its own errors distinctly from a watcher-death alert, and
+  the parent must read a watchdog *failure* as "watchdog broken",
+  never as "watcher dead".
 - **State files under `/tmp` are scratch, not storage.** A check step
   may keep round markers (e.g. a first-check flag or a stop file)
   there; losing them on reboot is harmless. The watermark under
