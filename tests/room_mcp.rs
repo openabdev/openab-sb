@@ -2520,7 +2520,7 @@ secret_sha256 = {ops_ver:?}
             "/mcp",
             "r1-token",
             "room_fetch",
-            json!({ "room": "ops", "mention": "b5-agy" }),
+            json!({ "room": "ops", "mention": 123 }),
         )
         .await;
     assert_eq!(invalid["error"]["code"], -32602);
@@ -2561,4 +2561,165 @@ secret_sha256 = {ops_ver:?}
         .unwrap();
     assert_eq!(dotted_msgs.len(), 1);
     assert_eq!(dotted_msgs[0]["body"], "ping @foo.bar");
+}
+
+#[tokio::test]
+async fn room_poll_and_fetch_accept_single_string_from_filter() {
+    let dir = TempDir::new("single-string-from");
+    let sb = start_sb(&mixed_config(Some(&dir.path.join("cursors.json")), None)).await;
+
+    // Seed messages from two senders: alice and carol.
+    let a1 = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_send",
+            json!({ "room": "ops", "body": "alice-1" }),
+        )
+        .await;
+    assert_ne!(a1["result"]["isError"], true, "{a1}");
+
+    let c1 = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "carol", "body": "carol-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c1.status().as_u16(), 200);
+
+    // 1. `room_fetch` with single string `from: "alice"` returns only Alice's message
+    // and advances Bob's cursor past Carol's message.
+    let bob_fetch = sb
+        .call_tool(
+            BOB_TOKEN,
+            "room_fetch",
+            json!({ "room": "ops", "from": "alice" }),
+        )
+        .await;
+    assert_ne!(bob_fetch["result"]["isError"], true, "{bob_fetch}");
+    let fetched = bob_fetch["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(fetched.len(), 1);
+    assert_eq!(fetched[0]["from"], "alice");
+    assert_eq!(fetched[0]["body"], "alice-1");
+
+    // Subsequent unfiltered `room_poll` (wait_secs=0) does not replay carol-1.
+    let bob_unfiltered = sb
+        .call_tool(
+            BOB_TOKEN,
+            "room_poll",
+            json!({ "room": "ops", "wait_secs": 0 }),
+        )
+        .await;
+    assert_eq!(
+        bob_unfiltered["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 2. Long-polling `room_poll` with single string `from: "alice"` skips Carol's
+    // message while keeping the wait alive, and wakes when Alice posts.
+    let poll_http = sb.http.clone();
+    let poll_addr = sb.addr;
+    let poll_task = tokio::spawn(async move {
+        poll_http
+            .post(format!("http://{poll_addr}/mcp"))
+            .bearer_auth(BOB_TOKEN)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "room_poll",
+                    "arguments": {
+                        "room": "ops",
+                        "wait_secs": 2,
+                        "from": "alice"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    });
+
+    for _ in 0..50 {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
+
+    // Carol posts: must NOT wake Bob's `from: "alice"` poll.
+    let c2 = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(OPS_ROOM_SECRET)
+        .json(&json!({ "from": "carol", "body": "carol-2" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2.status().as_u16(), 200);
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !poll_task.is_finished(),
+        "room_poll woke early on non-matching sender `carol`"
+    );
+
+    // Alice posts: must wake Bob's poll and return only Alice's message.
+    let a2 = sb
+        .call_tool(
+            ALICE_TOKEN,
+            "room_send",
+            json!({ "room": "ops", "body": "alice-2" }),
+        )
+        .await;
+    assert_ne!(a2["result"]["isError"], true, "{a2}");
+
+    let poll_res = tokio::time::timeout(Duration::from_secs(3), poll_task)
+        .await
+        .expect("room_poll timed out")
+        .unwrap();
+    assert_ne!(poll_res["result"]["isError"], true, "{poll_res}");
+    let polled = poll_res["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(polled.len(), 1);
+    assert_eq!(polled[0]["from"], "alice");
+    assert_eq!(polled[0]["body"], "alice-2");
+
+    // Subsequent unfiltered `room_poll` does NOT replay carol-2.
+    let bob_after = sb
+        .call_tool(
+            BOB_TOKEN,
+            "room_poll",
+            json!({ "room": "ops", "wait_secs": 0 }),
+        )
+        .await;
+    assert_eq!(
+        bob_after["result"]["structuredContent"]["messages"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+
+    // 3. Invalid `from` types return JSON-RPC -32602 on both room_fetch and room_poll.
+    for tool in ["room_fetch", "room_poll"] {
+        for bad_from in [json!(123), json!(""), json!("   ")] {
+            let err = sb
+                .call_tool(BOB_TOKEN, tool, json!({ "room": "ops", "from": bad_from }))
+                .await;
+            assert_eq!(err["error"]["code"], -32602, "{tool} {err}");
+        }
+    }
 }

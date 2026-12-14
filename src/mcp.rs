@@ -250,14 +250,18 @@ impl Mcp {
                             "description": "Maximum messages to return (default 100)"
                         },
                         "from": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional sender allowlist (OR, exact match on `from`). Your read cursor still advances past filtered-out messages."
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ],
+                            "description": "Optional sender filter (single string or array of strings, OR, exact match on `from`). Your read cursor still advances past filtered-out messages."
                         },
                         "mention": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional mention filter (OR, token-boundary `@<name>` match in body, stackable with `from`). Your read cursor still advances past filtered-out messages."
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ],
+                            "description": "Optional mention filter (single string or array of strings, OR, token-boundary `@<name>` match in body, stackable with `from`). Your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -282,14 +286,18 @@ impl Mcp {
                             "description": format!("Seconds to wait for new messages (default {DEFAULT_ROOM_POLL_WAIT_SECS}, max {MAX_ROOM_POLL_WAIT_SECS})")
                         },
                         "from": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional sender allowlist (OR, exact match on `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ],
+                            "description": "Optional sender filter (single string or array of strings, OR, exact match on `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         },
                         "mention": {
-                            "type": "array",
-                            "items": { "type": "string" },
-                            "description": "Optional mention filter (OR, token-boundary `@<name>` match in body, stackable with `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
+                            "oneOf": [
+                                { "type": "string" },
+                                { "type": "array", "items": { "type": "string" } }
+                            ],
+                            "description": "Optional mention filter (single string or array of strings, OR, token-boundary `@<name>` match in body, stackable with `from`). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         }
                     },
                     "required": ["room"],
@@ -1247,14 +1255,7 @@ impl Mcp {
         let Some(raw) = args.get(key) else {
             return Ok(None);
         };
-        let Some(items) = raw.as_array() else {
-            return Err(format!("`{key}` must be an array of non-empty strings"));
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(s) = item.as_str() else {
-                return Err(format!("`{key}` must be an array of non-empty strings"));
-            };
+        let normalize = |s: &str| -> Result<String, String> {
             let trimmed = s.trim();
             let normalized = if key == "mention" {
                 trimmed.strip_prefix('@').unwrap_or(trimmed).trim()
@@ -1264,11 +1265,29 @@ impl Mcp {
             if normalized.is_empty() {
                 return Err(format!("`{key}` entries must be non-empty strings"));
             }
-            if !out.iter().any(|existing| existing == normalized) {
-                out.push(normalized.to_owned());
+            Ok(normalized.to_owned())
+        };
+        match raw {
+            Value::String(s) => Ok(Some(vec![normalize(s)?])),
+            Value::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(s) = item.as_str() else {
+                        return Err(format!(
+                            "`{key}` must be a non-empty string or an array of non-empty strings"
+                        ));
+                    };
+                    let normalized = normalize(s)?;
+                    if !out.iter().any(|existing| existing == &normalized) {
+                        out.push(normalized);
+                    }
+                }
+                Ok(if out.is_empty() { None } else { Some(out) })
             }
+            _ => Err(format!(
+                "`{key}` must be a non-empty string or an array of non-empty strings"
+            )),
         }
-        Ok(if out.is_empty() { None } else { Some(out) })
     }
 
     async fn call_room_fetch(
@@ -1581,12 +1600,31 @@ mod tests {
             Ok(None)
         );
 
-        // Invalid `from` argument still errors even when a query default is present.
-        let mut bad_args = Map::new();
-        bad_args.insert("from".into(), json!("eve"));
-        assert!(Mcp::resolve_list_filter(&bad_args, "from", Some(&default)).is_err());
+        // Single string `from` is accepted as a 1-element filter and overrides default.
+        let mut single_args = Map::new();
+        single_args.insert("from".into(), json!("eve"));
+        assert_eq!(
+            Mcp::resolve_list_filter(&single_args, "from", Some(&default)),
+            Ok(Some(vec!["eve".to_owned()]))
+        );
 
-        // Same precedence applies to `mention`, and a single leading `@` is stripped.
+        // Invalid `from` argument (non-string, empty string, null, or invalid array item) still
+        // errors even when a query default is present.
+        for bad in [
+            json!(123),
+            json!(true),
+            json!(null),
+            json!(""),
+            json!("   "),
+            json!([123]),
+            json!([""]),
+        ] {
+            let mut bad_args = Map::new();
+            bad_args.insert("from".into(), bad);
+            assert!(Mcp::resolve_list_filter(&bad_args, "from", Some(&default)).is_err());
+        }
+
+        // Same precedence applies to `mention` (both string and array), and a single leading `@` is stripped.
         let mention_default = vec!["b5-agy".to_owned()];
         let mut mention_override = Map::new();
         mention_override.insert("mention".into(), json!(["@agy"]));
@@ -1594,10 +1632,18 @@ mod tests {
             Mcp::resolve_list_filter(&mention_override, "mention", Some(&mention_default)),
             Ok(Some(vec!["agy".to_owned()]))
         );
+        let mut mention_single = Map::new();
+        mention_single.insert("mention".into(), json!("@agy"));
+        assert_eq!(
+            Mcp::resolve_list_filter(&mention_single, "mention", Some(&mention_default)),
+            Ok(Some(vec!["agy".to_owned()]))
+        );
 
-        // Bare "@" becomes empty after stripping and is rejected.
-        let mut bare_at = Map::new();
-        bare_at.insert("mention".into(), json!(["@"]));
-        assert!(Mcp::resolve_list_filter(&bare_at, "mention", None).is_err());
+        // Bare "@" becomes empty after stripping and is rejected (both string and array).
+        for bad_mention in [json!(["@"]), json!("@")] {
+            let mut bare_at = Map::new();
+            bare_at.insert("mention".into(), bad_mention);
+            assert!(Mcp::resolve_list_filter(&bare_at, "mention", None).is_err());
+        }
     }
 }
