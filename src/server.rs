@@ -75,6 +75,7 @@ pub struct App {
     auth_mutation: Arc<parking_lot::Mutex<()>>,
     disabled_session_clients: Arc<parking_lot::Mutex<std::collections::HashSet<String>>>,
     session_clients: SessionClientStore,
+    session_create_rate_limiter: crate::session_clients::SessionClientRateLimiter,
 }
 
 impl App {
@@ -91,6 +92,15 @@ impl App {
         let pty_names: std::collections::HashSet<String> = pty_map.keys().cloned().collect();
         let disabled_session_clients =
             Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
+        let now_secs = crate::session_clients::current_unix_secs();
+        prune_expired_session_clients(
+            &session_clients,
+            None,
+            &disabled_session_clients,
+            &audit,
+            "expired_on_startup",
+            now_secs,
+        )?;
         prune_session_clients_for_removed_rooms(
             &session_clients,
             |rec| {
@@ -134,6 +144,8 @@ impl App {
             auth_mutation,
             disabled_session_clients,
             session_clients,
+            session_create_rate_limiter: crate::session_clients::SessionClientRateLimiter::default(
+            ),
         })
     }
 
@@ -143,6 +155,13 @@ impl App {
 
     pub fn hub(&self) -> Arc<Hub> {
         self.mcp.hub.clone()
+    }
+
+    /// Override the `POST /v1/session-clients` per-principal rate limit
+    /// (intended for tests and custom deployments).
+    pub fn set_session_create_rate_limit(&self, max_requests: usize, window: Duration) {
+        self.session_create_rate_limiter
+            .configure(max_requests, window);
     }
 
     /// Fetch waits parked right now (see [`ChatStore::park`]).
@@ -231,6 +250,15 @@ impl App {
         }
         let revoked_set: std::collections::HashSet<&str> =
             revoked_rooms.iter().map(String::as_str).collect();
+        let now_secs = crate::session_clients::current_unix_secs();
+        let _ = prune_expired_session_clients(
+            &self.session_clients,
+            None,
+            &self.disabled_session_clients,
+            &self.audit,
+            "expired_on_reload",
+            now_secs,
+        );
         let _ = prune_session_clients_for_removed_rooms(
             &self.session_clients,
             |rec| {
@@ -625,6 +653,7 @@ fn pty_rooms_map(attaches: &[PtyAttach]) -> HashMap<String, BTreeSet<String>> {
 struct OpenedTicket {
     ticket: chat::Ticket,
     session_verifier: Option<Verifier>,
+    session_expires_at: Option<u64>,
 }
 
 impl App {
@@ -647,6 +676,7 @@ impl App {
             return Ok(OpenedTicket {
                 ticket,
                 session_verifier: None,
+                session_expires_at: None,
             });
         }
         let session_client = self
@@ -672,6 +702,7 @@ impl App {
                     return Ok(OpenedTicket {
                         ticket,
                         session_verifier: Some(client.token),
+                        session_expires_at: client.expires_at,
                     });
                 }
                 if self.chat.is_deleted(room) {
@@ -1192,9 +1223,53 @@ pub(crate) fn finish_room_session_revocation(
                 "principal": "system",
                 "client_name": rec.client_name,
                 "room": audit_room(&rec.room),
+                "session_id": rec.session_id,
                 "reason": "room_deleted",
             }),
         );
+    }
+}
+
+fn prune_expired_session_clients(
+    store: &SessionClientStore,
+    auth: Option<&Arc<RwLock<Auth>>>,
+    disabled: &parking_lot::Mutex<std::collections::HashSet<String>>,
+    audit: &Audit,
+    reason: &str,
+    now_secs: u64,
+) -> anyhow::Result<()> {
+    match store.prune_where(|rec| !rec.is_expired_at(now_secs)) {
+        Ok(removed) => {
+            if !removed.is_empty() {
+                let mut dis = disabled.lock();
+                for rec in &removed {
+                    dis.remove(&rec.client_name);
+                }
+                if let Some(auth) = auth {
+                    auth.write()
+                        .clients
+                        .retain(|c| !(c.is_session_client() && c.is_expired_at(now_secs)));
+                }
+            }
+            for rec in removed {
+                audit.event(
+                    "session_client_expired",
+                    serde_json::json!({
+                        "principal": "system",
+                        "client_name": rec.client_name,
+                        "room": audit_room(&rec.room),
+                        "session_id": rec.session_id,
+                        "expires_at": rec.expires_at,
+                        "reason": reason,
+                    }),
+                );
+            }
+            Ok(())
+        }
+        Err(err) => {
+            tracing::error!(error = %err, reason = %reason, "failed to prune expired session clients");
+            Err(err)
+        }
     }
 }
 
@@ -1220,6 +1295,7 @@ fn prune_session_clients_for_removed_rooms(
                         "principal": "system",
                         "client_name": rec.client_name,
                         "room": audit_room(&rec.room),
+                        "session_id": rec.session_id,
                         "reason": reason,
                     }),
                 );
@@ -1258,6 +1334,7 @@ fn flush_disabled_session_clients(
                     serde_json::json!({
                         "client_name": rec.client_name,
                         "room": audit_room(&rec.room),
+                        "session_id": rec.session_id,
                     }),
                 );
             }
@@ -1318,6 +1395,7 @@ fn merge_session_clients_inner(
                         serde_json::json!({
                             "client_name": sc.principal.name,
                             "room": sc.session_room.as_deref().map(audit_room),
+                            "session_id": sc.session_id,
                         }),
                     );
                 }
@@ -1396,6 +1474,18 @@ fn forbidden_provision_session_clients(principal: &str) -> Response {
 struct CreateSessionClientRequest {
     room: String,
     client_name: String,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    ttl: Option<u64>,
+    #[serde(default)]
+    expires_at: Option<u64>,
+}
+
+fn is_valid_session_id(session_id: &str) -> bool {
+    !session_id.trim().is_empty()
+        && session_id.chars().count() <= 128
+        && !session_id.chars().any(char::is_control)
 }
 
 async fn session_clients_create(
@@ -1416,6 +1506,36 @@ async fn session_clients_create(
         );
         return forbidden_provision_session_clients(&caller.principal.name);
     }
+    if let Err(retry_after) = app
+        .session_create_rate_limiter
+        .check_and_record(&caller.principal.name)
+    {
+        let validated_client_name =
+            crate::config::is_valid_client_name(&req.client_name).then_some(&req.client_name);
+        let validated_session_id = req
+            .session_id
+            .as_deref()
+            .filter(|sid| is_valid_session_id(sid));
+        app.audit.event(
+            "session_client_create_rate_limited",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "room": audit_room(&req.room),
+                "client_name": validated_client_name,
+                "session_id": validated_session_id,
+            }),
+        );
+        let retry_secs = crate::session_clients::retry_after_ceil_secs(retry_after).to_string();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_secs)],
+            Json(serde_json::json!({
+                "error": "session client creation rate limit exceeded",
+                "code": "RATE_LIMITED",
+            })),
+        )
+            .into_response();
+    }
     if !crate::config::is_valid_client_name(&req.client_name) {
         return (
             StatusCode::BAD_REQUEST,
@@ -1426,6 +1546,68 @@ async fn session_clients_create(
         )
             .into_response();
     }
+    if let Some(ref sid) = req.session_id {
+        if !is_valid_session_id(sid) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "session_id must be 1-128 non-control characters",
+                    "code": "INVALID_SESSION_ID",
+                })),
+            )
+                .into_response();
+        }
+    }
+    let now_secs = crate::session_clients::current_unix_secs();
+    let resolved_expires_at = match (req.ttl, req.expires_at) {
+        (Some(_), Some(_)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "specify at most one of `ttl` or `expires_at`",
+                    "code": "INVALID_TTL",
+                })),
+            )
+                .into_response();
+        }
+        (Some(0), None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "`ttl` must be a positive number of seconds",
+                    "code": "INVALID_TTL",
+                })),
+            )
+                .into_response();
+        }
+        (Some(ttl), None) => {
+            let Some(exp) = now_secs.checked_add(ttl) else {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "`ttl` overflows timestamp range",
+                        "code": "INVALID_TTL",
+                    })),
+                )
+                    .into_response();
+            };
+            Some(exp)
+        }
+        (None, Some(exp)) => {
+            if exp <= now_secs {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "`expires_at` must be in the future",
+                        "code": "INVALID_EXPIRES_AT",
+                    })),
+                )
+                    .into_response();
+            }
+            Some(exp)
+        }
+        (None, None) => None,
+    };
 
     let secret = match crate::auth::generate_secret() {
         Ok(s) => s,
@@ -1450,6 +1632,14 @@ async fn session_clients_create(
         &app.disabled_session_clients,
         &app.audit,
     );
+    let _ = prune_expired_session_clients(
+        &app.session_clients,
+        Some(&app.auth),
+        &app.disabled_session_clients,
+        &app.audit,
+        "expired",
+        now_secs,
+    );
     let Some(scope_source) = provision_scope_source(&app, &caller, &req.room) else {
         app.audit.event(
             "session_client_create_denied",
@@ -1457,6 +1647,7 @@ async fn session_clients_create(
                 "principal": caller.principal.name,
                 "room": audit_room(&req.room),
                 "scope": configured_provision_scope_label(&caller),
+                "session_id": req.session_id,
                 "reason": "room_not_allowed",
             }),
         );
@@ -1505,6 +1696,8 @@ async fn session_clients_create(
         req.room.clone(),
         room_identity,
         token_sha256,
+        req.session_id.clone(),
+        resolved_expires_at,
     ) {
         Ok(rec) => rec,
         Err(CreateSessionClientError::AlreadyExists) => {
@@ -1552,6 +1745,8 @@ async fn session_clients_create(
             "principal": caller.principal.name,
             "client_name": record.client_name,
             "room": audit_room(&record.room),
+            "session_id": record.session_id,
+            "expires_at": record.expires_at,
             "token_tag": verifier.tag(),
             "scope": scope_source.as_str(),
         }),
@@ -1562,8 +1757,10 @@ async fn session_clients_create(
         Json(serde_json::json!({
             "client_name": record.client_name,
             "room": record.room,
+            "session_id": record.session_id,
             "token": token,
             "created_at": record.created_at,
+            "expires_at": record.expires_at,
         })),
     )
         .into_response()
@@ -1594,6 +1791,14 @@ async fn session_clients_delete(
         &app.session_clients,
         &app.disabled_session_clients,
         &app.audit,
+    );
+    let _ = prune_expired_session_clients(
+        &app.session_clients,
+        Some(&app.auth),
+        &app.disabled_session_clients,
+        &app.audit,
+        "expired",
+        crate::session_clients::current_unix_secs(),
     );
     let Some(target) = app.session_clients.get(&client_name) else {
         let is_static = app
@@ -1665,6 +1870,7 @@ async fn session_clients_delete(
                     "client_name": removed.client_name,
                     "room": audit_room(&removed.room),
                     "scope": scope_source.as_str(),
+                    "session_id": removed.session_id,
                 }),
             );
             Json(serde_json::json!({
@@ -1785,8 +1991,8 @@ async fn chat_fetch(
     headers: HeaderMap,
 ) -> Response {
     // Auth first: a wrong secret answers now, never after a wait.
-    let ticket = match app.open_chat_ticket(addr, &headers, &room) {
-        Ok(opened) => opened.ticket,
+    let opened = match app.open_chat_ticket(addr, &headers, &room) {
+        Ok(opened) => opened,
         Err(resp) => {
             if resp.status() == StatusCode::UNAUTHORIZED {
                 if let Some(token) = authorization(&headers) {
@@ -1807,6 +2013,8 @@ async fn chat_fetch(
             return *resp;
         }
     };
+    let ticket = opened.ticket;
+    let session_expires_at = opened.session_expires_at;
     let limit = params
         .limit
         .unwrap_or(chat::DEFAULT_FETCH_LIMIT)
@@ -1836,6 +2044,7 @@ async fn chat_fetch(
         &app.chat,
         Some(&app.auth),
         Some(reload_rx),
+        session_expires_at,
         ticket,
         &token,
         after,
@@ -1905,6 +2114,7 @@ async fn chat_fetch_wait(
         store,
         None,
         None,
+        None,
         ticket,
         token,
         after,
@@ -1926,11 +2136,19 @@ async fn wait_reload(rx: Option<&mut tokio::sync::watch::Receiver<u64>>) {
     }
 }
 
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(d) => tokio::time::sleep_until(d).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat_fetch_wait_with_auth(
     store: &ChatStore,
     auth: Option<&Arc<RwLock<Auth>>>,
     mut reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
+    session_expires_at: Option<u64>,
     mut ticket: chat::Ticket,
     token: &str,
     after: u64,
@@ -1997,6 +2215,7 @@ async fn chat_fetch_wait_with_auth(
             return Json(page).into_response();
         };
         let _parked = store.park();
+        let session_deadline = crate::session_clients::next_expiry_wakeup(session_expires_at);
         tokio::select! {
             () = ticket.revoked() => {}
             _ = wait_reload(reload_rx.as_mut()) => {}
@@ -2005,6 +2224,7 @@ async fn chat_fetch_wait_with_auth(
             // re-opens the room or refuses.
             _ = news.recv() => {}
             () = tokio::time::sleep_until(deadline) => {}
+            () = sleep_until_optional(session_deadline) => {}
         }
     }
 }
@@ -2023,6 +2243,7 @@ async fn chat_attach(
     };
     let ticket = opened.ticket;
     let session_verifier = opened.session_verifier;
+    let session_expires_at = opened.session_expires_at;
     let reload_rx = session_verifier
         .as_ref()
         .map(|_| app.mcp.reload_tx.subscribe());
@@ -2054,6 +2275,7 @@ async fn chat_attach(
                 after,
                 epoch,
                 session_verifier,
+                session_expires_at,
                 reload_rx,
             )
             .await
@@ -2086,6 +2308,7 @@ struct ChatSession<'a> {
     app: &'a App,
     room: &'a str,
     verifier: Option<&'a Verifier>,
+    expires_at: Option<u64>,
 }
 
 impl<'a> ChatSession<'a> {
@@ -2096,19 +2319,33 @@ impl<'a> ChatSession<'a> {
 
 async fn wait_session_revoked(
     session: &ChatSession<'_>,
-    reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
+    mut reload_rx: Option<&mut tokio::sync::watch::Receiver<u64>>,
 ) {
-    let Some(rx) = reload_rx else {
+    if reload_rx.is_none() && session.expires_at.is_none() {
         std::future::pending::<()>().await;
         return;
-    };
+    }
     loop {
         if !session.is_valid() {
             return;
         }
-        if rx.changed().await.is_err() {
-            std::future::pending::<()>().await;
-            return;
+        let expiry_deadline = crate::session_clients::next_expiry_wakeup(session.expires_at);
+        tokio::select! {
+            changed = async {
+                match reload_rx.as_deref_mut() {
+                    Some(rx) => rx.changed().await.is_ok(),
+                    None => std::future::pending::<bool>().await,
+                }
+            } => {
+                if !changed {
+                    reload_rx = None;
+                    if expiry_deadline.is_none() {
+                        std::future::pending::<()>().await;
+                        return;
+                    }
+                }
+            }
+            () = sleep_until_optional(expiry_deadline) => {}
         }
     }
 }
@@ -2281,6 +2518,7 @@ async fn serve_chat(
     after: u64,
     epoch: Option<u64>,
     session_verifier: Option<Verifier>,
+    session_expires_at: Option<u64>,
     reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) {
     let (mut sink, stream) = socket.split();
@@ -2293,6 +2531,7 @@ async fn serve_chat(
         after,
         epoch,
         session_verifier,
+        session_expires_at,
         reload_rx,
     )
     .await;
@@ -2313,11 +2552,13 @@ fn session_ticket_still_valid(app: &App, room: &str, session_verifier: Option<&V
     let Some(verifier) = session_verifier else {
         return true;
     };
+    let now = crate::session_clients::current_unix_secs();
     let live_id = app.chat.room_identity(room);
     live_id.is_some()
         && app.auth.read().clients.iter().any(|c| {
             c.session_room.as_deref() == Some(room)
                 && c.session_room_identity == live_id
+                && !c.is_expired_at(now)
                 && c.token.matches(verifier)
         })
 }
@@ -2332,6 +2573,7 @@ async fn run_chat(
     after: u64,
     epoch: Option<u64>,
     session_verifier: Option<Verifier>,
+    session_expires_at: Option<u64>,
     mut reload_rx: Option<tokio::sync::watch::Receiver<u64>>,
 ) -> ChatEnd {
     let store = &app.chat;
@@ -2339,6 +2581,7 @@ async fn run_chat(
         app,
         room: ticket.room(),
         verifier: session_verifier.as_ref(),
+        expires_at: session_expires_at,
     };
     if let Some(rx) = reload_rx.as_mut() {
         let _ = rx.borrow_and_update();
@@ -2876,6 +3119,8 @@ manage_rooms = true
                 "ops".to_owned(),
                 app.chat.room_identity("ops").unwrap(),
                 verifier,
+                None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -2954,6 +3199,8 @@ provision_session_clients = true
                 "ops".to_owned(),
                 app.chat.room_identity("ops").unwrap(),
                 verifier,
+                None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3026,6 +3273,8 @@ provision_session_clients = true
                 "ops".to_owned(),
                 app.chat.room_identity("ops").unwrap(),
                 verifier,
+                None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3179,6 +3428,8 @@ provision_session_clients = true
                 "rt-r5-1".to_owned(),
                 app.chat.room_identity("rt-r5-1").unwrap(),
                 verifier,
+                None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3243,6 +3494,8 @@ provision_session_clients = true
                 "rt-r5-3".to_owned(),
                 app.chat.room_identity("rt-r5-3").unwrap(),
                 Verifier::of_secret(token).render(),
+                None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3318,6 +3571,8 @@ provision_session_clients = true
                 "ops".to_owned(),
                 app.chat.room_identity("ops").unwrap(),
                 Verifier::of_secret(token).render(),
+                None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());

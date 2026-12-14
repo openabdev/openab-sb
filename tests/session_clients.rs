@@ -3180,3 +3180,609 @@ provision_session_clients = true
             && e["scope"] == "provision_rooms"
     }));
 }
+
+#[tokio::test]
+async fn issue_63_ttl_validation_auth_expiry_and_inflight_enforcement() {
+    let dir = TempDir::new("issue63-ttl");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = test_config(&cursors_path);
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    // 1. Validation: ttl=0, both ttl+expires_at, past expires_at, invalid session_id.
+    let ttl_zero = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "bad-ttl-0", "ttl": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ttl_zero.status().as_u16(), 400);
+    assert_eq!(
+        ttl_zero.json::<Value>().await.unwrap()["code"],
+        "INVALID_TTL"
+    );
+
+    let both_ttl_exp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "bad-both",
+            "ttl": 60,
+            "expires_at": 9_999_999_999u64
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(both_ttl_exp.status().as_u16(), 400);
+    assert_eq!(
+        both_ttl_exp.json::<Value>().await.unwrap()["code"],
+        "INVALID_TTL"
+    );
+
+    let past_exp = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "bad-past",
+            "expires_at": 1000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(past_exp.status().as_u16(), 400);
+    assert_eq!(
+        past_exp.json::<Value>().await.unwrap()["code"],
+        "INVALID_EXPIRES_AT"
+    );
+
+    let bad_sid = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "bad-sid",
+            "session_id": "   "
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_sid.status().as_u16(), 400);
+    assert_eq!(
+        bad_sid.json::<Value>().await.unwrap()["code"],
+        "INVALID_SESSION_ID"
+    );
+
+    // 2. Provision a short-lived client (ttl = 2s) and open in-flight HTTP long-poll,
+    // WebSocket attach, and MCP room_poll before it expires.
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-ttl",
+            "session_id": "oab-sess-ttl-1",
+            "ttl": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tok = created["token"].as_str().unwrap().to_owned();
+    assert_eq!(created["session_id"], "oab-sess-ttl-1");
+    assert!(created["expires_at"].as_u64().is_some());
+
+    // Valid immediately: send a message over HTTP and check MCP room_list.
+    let send_ok = sb
+        .http
+        .post(format!("http://{}/room/ops/messages", sb.addr))
+        .bearer_auth(&tok)
+        .json(&json!({ "from": "sess-ttl", "body": "hello before expiry" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(send_ok.status().as_u16(), 200);
+    let sent_id = send_ok.json::<Value>().await.unwrap()["id"]
+        .as_u64()
+        .unwrap();
+
+    // Connect WebSocket attach before expiry and consume initial hello + backlog.
+    let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{}/room/ops/attach?after=0", sb.addr))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Host", sb.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .body(())
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    assert!(matches!(hello, WsMsg::Text(_)));
+    let backlog = ws.next().await.unwrap().unwrap();
+    assert!(matches!(backlog, WsMsg::Text(_)));
+
+    // Start an in-flight HTTP long-poll (wait=10) and an MCP room_poll (wait_secs=10).
+    let http_poll_client = sb.http.clone();
+    let http_poll_url = format!(
+        "http://{}/room/ops/messages?after={sent_id}&wait=10",
+        sb.addr
+    );
+    let tok_poll = tok.clone();
+    let http_poll = tokio::spawn(async move {
+        let resp = http_poll_client
+            .get(http_poll_url)
+            .bearer_auth(&tok_poll)
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status().as_u16();
+        let body = resp.text().await.unwrap();
+        (status, body)
+    });
+
+    let mcp_poll_client = sb.http.clone();
+    let mcp_poll_url = format!("http://{}/mcp", sb.addr);
+    let tok_mcp = tok.clone();
+    let mcp_poll = tokio::spawn(async move {
+        let resp: Value = mcp_poll_client
+            .post(mcp_poll_url)
+            .bearer_auth(&tok_mcp)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "room_poll",
+                    "arguments": { "room": "ops", "wait_secs": 10 }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        resp
+    });
+
+    // All three in-flight operations must terminate on expiry (~2s, well before 10s).
+    let ws_end = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match ws.next().await {
+                Some(Ok(WsMsg::Close(Some(frame)))) => break u16::from(frame.code),
+                Some(Ok(_)) => continue,
+                other => panic!("unexpected ws frame before close: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("ws should close on expiry");
+    assert_eq!(ws_end, 4003);
+
+    let (poll_status, poll_body) = tokio::time::timeout(Duration::from_secs(5), http_poll)
+        .await
+        .expect("http long-poll should end on expiry")
+        .unwrap();
+    assert_eq!(poll_status, 401, "http_poll body: {poll_body}");
+
+    let mcp_resp = tokio::time::timeout(Duration::from_secs(5), mcp_poll)
+        .await
+        .expect("mcp room_poll should end on expiry")
+        .unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], true);
+
+    // 3. Post-expiry auth checks must all reject.
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/room/ops/messages", sb.addr))
+            .bearer_auth(&tok)
+            .json(&json!({ "from": "sess-ttl", "body": "after expiry" }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        sb.http
+            .get(format!("http://{}/rooms", sb.addr))
+            .bearer_auth(&tok)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+    assert_eq!(
+        sb.http
+            .post(format!("http://{}/mcp", sb.addr))
+            .bearer_auth(&tok)
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "room_list", "arguments": {} }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16(),
+        401
+    );
+
+    // 4. Expired client name is pruned on next POST and can be re-provisioned.
+    let recreated = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-ttl",
+            "session_id": "oab-sess-ttl-2",
+            "ttl": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recreated.status().as_u16(), 201);
+
+    // T4: Verify `session_client_expired` audit event includes `session_id`.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_expired"
+            && e["client_name"] == "sess-ttl"
+            && e["room"] == "ops"
+            && e["session_id"] == "oab-sess-ttl-1"
+    }));
+}
+
+#[tokio::test]
+async fn issue_63_audit_session_id_and_creation_rate_limiting() {
+    let dir = TempDir::new("issue63-audit-rl");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = test_config(&cursors_path);
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    // Configure a tight rate limit (2 creations per 1100ms) for testing.
+    sb.app
+        .set_session_create_rate_limit(2, Duration::from_millis(1100));
+
+    // 1st and 2nd creations by `admin` succeed and carry `session_id`.
+    let r1 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-rl-1",
+            "session_id": "sid-rl-1",
+            "ttl": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status().as_u16(), 201);
+
+    let r2 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-rl-2",
+            "session_id": "sid-rl-2",
+            "ttl": 60
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status().as_u16(), 201);
+
+    // 3rd creation by `admin` hits 429 RATE_LIMITED with Retry-After.
+    let r3 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-rl-3",
+            "session_id": "sid-rl-3"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status().as_u16(), 429);
+    let retry_after: u64 = r3
+        .headers()
+        .get("retry-after")
+        .expect("Retry-After header")
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("numeric Retry-After");
+    // F5: 1100ms window with <100ms elapsed -> remaining > 1000ms -> ceiling is 2.
+    assert_eq!(retry_after, 2);
+    let r3_body: Value = r3.json().await.unwrap();
+    assert_eq!(r3_body["code"], "RATE_LIMITED");
+
+    // Another provisioning principal (`ops-admin`) is NOT rate-limited.
+    let other = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(OPS_ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-rl-other",
+            "session_id": "sid-rl-other"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other.status().as_u16(), 201);
+
+    // After the window elapses, `admin` can create again.
+    tokio::time::sleep(Duration::from_millis(1150)).await;
+    let r4 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-rl-4",
+            "session_id": "sid-rl-4"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status().as_u16(), 201);
+
+    // Revoke sess-rl-1 and verify audit log records `session_id` on create,
+    // rate-limit, and revoke events.
+    let del = sb
+        .http
+        .delete(format!("http://{}/v1/session-clients/sess-rl-1", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status().as_u16(), 200);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_created"
+            && e["client_name"] == "sess-rl-1"
+            && e["room"] == "ops"
+            && e["session_id"] == "sid-rl-1"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_create_rate_limited"
+            && e["client_name"] == "sess-rl-3"
+            && e["room"] == "ops"
+            && e["session_id"] == "sid-rl-3"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_revoked"
+            && e["client_name"] == "sess-rl-1"
+            && e["room"] == "ops"
+            && e["session_id"] == "sid-rl-1"
+    }));
+}
+
+#[tokio::test]
+async fn issue_63_far_future_expiry_never_panics() {
+    let dir = TempDir::new("issue63-far-future");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = test_config(&cursors_path);
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    // Huge ttl that overflows u64::MAX is rejected cleanly with 400 INVALID_TTL.
+    let overflow_ttl = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-overflow",
+            "ttl": u64::MAX - 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overflow_ttl.status().as_u16(), 400);
+    assert_eq!(
+        overflow_ttl.json::<Value>().await.unwrap()["code"],
+        "INVALID_TTL"
+    );
+
+    // Huge valid ttl (u64::MAX / 2) succeeds without panic.
+    let huge_ttl = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-huge-ttl",
+            "ttl": u64::MAX / 2
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(huge_ttl.status().as_u16(), 201);
+
+    // expires_at = u64::MAX succeeds and works across HTTP long-poll, WS attach, and MCP room_poll.
+    let max_exp: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": "ops",
+            "client_name": "sess-max-exp",
+            "session_id": "sid-max-exp",
+            "expires_at": u64::MAX
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(max_exp["expires_at"], u64::MAX);
+    let tok = max_exp["token"].as_str().unwrap().to_owned();
+
+    // 1. HTTP long-poll (wait=1) completes cleanly with 200.
+    let poll = sb
+        .http
+        .get(format!(
+            "http://{}/room/ops/messages?after=0&wait=1",
+            sb.addr
+        ))
+        .bearer_auth(&tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(poll.status().as_u16(), 200);
+
+    // 2. WebSocket attach connects, receives hello, and closes cleanly.
+    let ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{}/room/ops/attach?after=0", sb.addr))
+        .header("Authorization", format!("Bearer {tok}"))
+        .header("Host", sb.addr.to_string())
+        .header("Connection", "Upgrade")
+        .header("Upgrade", "websocket")
+        .header("Sec-WebSocket-Version", "13")
+        .header(
+            "Sec-WebSocket-Key",
+            tokio_tungstenite::tungstenite::handshake::client::generate_key(),
+        )
+        .body(())
+        .unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(ws_req).await.unwrap();
+    let hello = ws.next().await.unwrap().unwrap();
+    assert!(matches!(hello, WsMsg::Text(_)));
+    let _ = ws.close(None).await;
+
+    // 3. MCP room_poll (wait_secs=1) completes cleanly without panic.
+    let mcp_resp: Value = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth(&tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "room_poll",
+                "arguments": { "room": "ops", "wait_secs": 1 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp["result"]["isError"], false);
+}
+
+#[tokio::test]
+async fn issue_63_rate_limited_audit_input_is_bounded() {
+    let dir = TempDir::new("issue63-rl-audit");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = test_config(&cursors_path);
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    sb.app
+        .set_session_create_rate_limit(2, Duration::from_secs(10));
+
+    // 1st attempt: valid creation (201).
+    let ok1 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "rl-ok-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok1.status().as_u16(), 201);
+
+    // 2nd attempt: invalid client_name (400) — still consumes quota.
+    let bad2 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({ "room": "ops", "client_name": "bad name!" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad2.status().as_u16(), 400);
+
+    // 3rd attempt: oversized + control-containing client_name & session_id.
+    // Must return 429 (429-before-400 precedence) and never write raw invalid strings to audit.
+    let evil_name = format!("bad\n\x00{}", "a".repeat(300));
+    let evil_sid = format!("sid\r\x07{}", "b".repeat(300));
+    let evil_room = format!("ops\n\x00{}", "c".repeat(200));
+    let rl3 = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth(ADMIN_TOKEN)
+        .json(&json!({
+            "room": evil_room,
+            "client_name": evil_name,
+            "session_id": evil_sid
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rl3.status().as_u16(), 429);
+    assert_eq!(rl3.json::<Value>().await.unwrap()["code"], "RATE_LIMITED");
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(!audit_text.contains(&"a".repeat(300)));
+    assert!(!audit_text.contains(&"b".repeat(300)));
+    assert!(!audit_text.contains(&"c".repeat(200)));
+    let events: Vec<Value> = audit_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid audit JSON line"))
+        .collect();
+    let rl_event = events
+        .iter()
+        .find(|e| e["event"] == "session_client_create_rate_limited")
+        .expect("rate_limited audit event");
+    assert_eq!(rl_event["client_name"], Value::Null);
+    assert_eq!(rl_event["session_id"], Value::Null);
+    assert_eq!(rl_event["room"].as_str().unwrap().chars().count(), 64);
+}

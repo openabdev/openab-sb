@@ -10,24 +10,86 @@ use crate::config::{Client, ComputerAccess, Principal};
 use anyhow::{bail, Context, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Default per-principal creation rate limit for `POST /v1/session-clients` (#63).
+pub const DEFAULT_CREATE_RATE_LIMIT: usize = 30;
+/// Default sliding window for `POST /v1/session-clients` creation rate limiting (#63).
+pub const DEFAULT_CREATE_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// Maximum per-iteration sleep chunk for session expiry wakeups (#63, F1),
+/// preventing `tokio::time::Instant` / timer-wheel overflow on far-future `expires_at`.
+pub const MAX_EXPIRY_SLEEP_CHUNK: Duration = Duration::from_secs(3600);
+
+/// Current Unix timestamp in whole seconds.
+pub fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Duration remaining until `target_secs` (or `Duration::ZERO` if already reached),
+/// using checked arithmetic so far-future timestamps (e.g. `u64::MAX`) never panic.
+pub fn duration_until_unix_secs(target_secs: u64) -> Duration {
+    let now_secs = current_unix_secs();
+    if target_secs <= now_secs {
+        return Duration::ZERO;
+    }
+    if let Some(target) = UNIX_EPOCH.checked_add(Duration::from_secs(target_secs)) {
+        return target
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO);
+    }
+    Duration::from_secs(target_secs - now_secs)
+}
+
+/// Next wakeup `Instant` for a session expiry check, capped to
+/// [`MAX_EXPIRY_SLEEP_CHUNK`] so `tokio::time::Instant` never overflows.
+/// Callers loop and re-check expiry when a chunk wakes.
+pub fn next_expiry_wakeup(expires_at: Option<u64>) -> Option<tokio::time::Instant> {
+    let exp = expires_at?;
+    let remaining = duration_until_unix_secs(exp);
+    let capped = remaining.min(MAX_EXPIRY_SLEEP_CHUNK);
+    let delay = if remaining <= MAX_EXPIRY_SLEEP_CHUNK {
+        capped.saturating_add(Duration::from_millis(5))
+    } else {
+        capped
+    };
+    tokio::time::Instant::now().checked_add(delay)
+}
+
+/// Ceiling-rounded whole seconds for HTTP `Retry-After` (#63, F5).
+pub fn retry_after_ceil_secs(retry_after: Duration) -> u64 {
+    retry_after
+        .as_secs()
+        .saturating_add(u64::from(retry_after.subsec_nanos() > 0))
+        .max(1)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionClientRecord {
     pub client_name: String,
     pub room: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub room_kind: Option<crate::chat::RoomKind>,
     #[serde(default)]
     pub room_instance_id: Option<String>,
     pub token_sha256: String,
     pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl SessionClientRecord {
+    pub fn is_expired_at(&self, now_secs: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now_secs >= exp)
+    }
+
     pub fn room_identity(&self) -> Option<crate::chat::RoomIdentity> {
         Some(crate::chat::RoomIdentity {
             kind: self.room_kind?,
@@ -53,6 +115,8 @@ impl SessionClientRecord {
             token,
             session_room: Some(self.room.clone()),
             session_room_identity: self.room_identity(),
+            expires_at: self.expires_at,
+            session_id: self.session_id.clone(),
         })
     }
 }
@@ -163,22 +227,23 @@ impl SessionClientStore {
         room: String,
         room_identity: crate::chat::RoomIdentity,
         token_sha256: String,
+        session_id: Option<String>,
+        expires_at: Option<u64>,
     ) -> std::result::Result<SessionClientRecord, CreateSessionClientError> {
         let mut guard = self.inner.lock();
         if guard.data.clients.contains_key(&client_name) {
             return Err(CreateSessionClientError::AlreadyExists);
         }
-        let created_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        let created_at = current_unix_secs();
         let record = SessionClientRecord {
             client_name: client_name.clone(),
             room,
+            session_id,
             room_kind: Some(room_identity.kind),
             room_instance_id: Some(room_identity.instance_id),
             token_sha256,
             created_at,
+            expires_at,
         };
         guard
             .data
@@ -270,6 +335,70 @@ fn write_atomic(path: &Path, data: &SessionClientsFile) -> Result<()> {
     crate::persist::write_atomic_json(path, data, "session-clients.json", "session clients")
 }
 
+struct RateLimitState {
+    max_requests: usize,
+    window: Duration,
+    buckets: HashMap<String, VecDeque<tokio::time::Instant>>,
+}
+
+/// Per-principal sliding-window rate limiter for `POST /v1/session-clients` (#63).
+#[derive(Clone)]
+pub struct SessionClientRateLimiter {
+    inner: Arc<Mutex<RateLimitState>>,
+}
+
+impl SessionClientRateLimiter {
+    pub fn new(max_requests: usize, window: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(RateLimitState {
+                max_requests,
+                window,
+                buckets: HashMap::new(),
+            })),
+        }
+    }
+
+    pub fn configure(&self, max_requests: usize, window: Duration) {
+        let mut guard = self.inner.lock();
+        guard.max_requests = max_requests;
+        guard.window = window;
+        guard.buckets.clear();
+    }
+
+    /// Record a creation attempt for `principal`, returning `Err(retry_after)`
+    /// if the sliding window limit is exceeded.
+    pub fn check_and_record(&self, principal: &str) -> std::result::Result<(), Duration> {
+        let now = tokio::time::Instant::now();
+        let mut guard = self.inner.lock();
+        let max_requests = guard.max_requests;
+        let window = guard.window;
+        if max_requests == 0 {
+            return Err(window.max(Duration::from_secs(1)));
+        }
+        let bucket = guard.buckets.entry(principal.to_owned()).or_default();
+        while let Some(&oldest) = bucket.front() {
+            if now.saturating_duration_since(oldest) >= window {
+                bucket.pop_front();
+            } else {
+                break;
+            }
+        }
+        if bucket.len() >= max_requests {
+            let oldest = *bucket.front().expect("non-empty bucket");
+            let retry_after = window.saturating_sub(now.saturating_duration_since(oldest));
+            return Err(retry_after.max(Duration::from_secs(1)));
+        }
+        bucket.push_back(now);
+        Ok(())
+    }
+}
+
+impl Default for SessionClientRateLimiter {
+    fn default() -> Self {
+        Self::new(DEFAULT_CREATE_RATE_LIMIT, DEFAULT_CREATE_RATE_WINDOW)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +422,8 @@ mod tests {
                     instance_id: "static".to_owned(),
                 },
                 verifier.clone(),
+                Some("sess-id-1".to_owned()),
+                None,
             )
             .unwrap();
         assert_eq!(rec.client_name, "sess-1");
@@ -313,7 +444,9 @@ mod tests {
                     kind: crate::chat::RoomKind::Static,
                     instance_id: "static".to_owned()
                 },
-                verifier
+                verifier,
+                None,
+                None,
             ),
             Err(CreateSessionClientError::AlreadyExists)
         ));
@@ -354,6 +487,8 @@ mod tests {
                     instance_id: "static".to_owned(),
                 },
                 verifier,
+                None,
+                None,
             )
             .unwrap();
 
@@ -428,5 +563,76 @@ mod tests {
         assert!(store.get("legacy-sess").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_expiry_and_client_propagation() {
+        let rec_no_exp = SessionClientRecord {
+            client_name: "s1".to_owned(),
+            room: "ops".to_owned(),
+            session_id: Some("sid-1".to_owned()),
+            room_kind: Some(crate::chat::RoomKind::Static),
+            room_instance_id: Some("static:abc".to_owned()),
+            token_sha256: Verifier::of_secret("t1").render(),
+            created_at: 100,
+            expires_at: None,
+        };
+        assert!(!rec_no_exp.is_expired_at(100));
+        assert!(!rec_no_exp.is_expired_at(u64::MAX));
+        let c1 = rec_no_exp.to_client().unwrap();
+        assert_eq!(c1.session_id.as_deref(), Some("sid-1"));
+        assert_eq!(c1.expires_at, None);
+
+        let rec_exp = SessionClientRecord {
+            expires_at: Some(200),
+            ..rec_no_exp
+        };
+        assert!(!rec_exp.is_expired_at(199));
+        assert!(rec_exp.is_expired_at(200));
+        assert!(rec_exp.is_expired_at(201));
+        let c2 = rec_exp.to_client().unwrap();
+        assert_eq!(c2.expires_at, Some(200));
+        assert!(!c2.is_expired_at(199));
+        assert!(c2.is_expired_at(200));
+        let caller = c2.resolve(None).unwrap();
+        assert!(!caller.is_expired_at(199));
+        assert!(caller.is_expired_at(200));
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_enforces_per_principal_window_and_recovers() {
+        tokio::time::pause();
+        let limiter = SessionClientRateLimiter::new(2, Duration::from_secs(10));
+        assert!(limiter.check_and_record("alice").is_ok());
+        assert!(limiter.check_and_record("alice").is_ok());
+        let err = limiter.check_and_record("alice").unwrap_err();
+        assert_eq!(err, Duration::from_secs(10));
+
+        // Another principal is unaffected.
+        assert!(limiter.check_and_record("bob").is_ok());
+
+        // Advancing past the window allows alice again.
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(limiter.check_and_record("alice").is_ok());
+    }
+
+    #[tokio::test]
+    async fn far_future_expiry_wakeup_and_retry_after_ceiling() {
+        // F1: u64::MAX must never panic in duration or wakeup calculation.
+        let dur = duration_until_unix_secs(u64::MAX);
+        assert!(dur > Duration::from_secs(3600));
+        let now = tokio::time::Instant::now();
+        let wakeup = next_expiry_wakeup(Some(u64::MAX)).expect("wakeup");
+        assert!(
+            wakeup.saturating_duration_since(now)
+                <= MAX_EXPIRY_SLEEP_CHUNK + Duration::from_secs(1)
+        );
+        assert_eq!(next_expiry_wakeup(None), None);
+
+        // F5: ceiling division for Retry-After.
+        assert_eq!(retry_after_ceil_secs(Duration::from_millis(9200)), 10);
+        assert_eq!(retry_after_ceil_secs(Duration::from_secs(9)), 9);
+        assert_eq!(retry_after_ceil_secs(Duration::from_millis(50)), 1);
+        assert_eq!(retry_after_ceil_secs(Duration::ZERO), 1);
     }
 }

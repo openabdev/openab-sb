@@ -120,7 +120,7 @@ Callers with `provision_session_clients = true` (decoupled from `manage_rooms`)
 can dynamically provision and revoke single-room session clients without editing
 `openab-sb.toml`:
 
-- `POST /v1/session-clients` with JSON `{ "room": "<room>", "client_name": "<name>" }`:
+- `POST /v1/session-clients` with JSON `{ "room": "<room>", "client_name": "<name>", "session_id"?: "<id>", "ttl"?: <secs>, "expires_at"?: <unix_secs> }`:
   - Requires a `[[client]]` bearer token with `provision_session_clients = true`
     (`401` if unauthenticated, `403` if `provision_session_clients = false` or if
     `room` is not authorized).
@@ -146,12 +146,44 @@ can dynamically provision and revoke single-room session clients without editing
     caller's configured scope label (`"provision_rooms"` or `"rooms"`).
     Capability failures (`missing_provision_capability`, `static_config_client`)
     and system-path revocations carry no `"scope"`.
-  - Validates `client_name` (`1–64` chars of `[A-Za-z0-9._-]`), checks that `room`
-    exists (`404` otherwise) and `client_name` does not collide with any static or
-    session client (`409` otherwise).
+  - **Rate limiting**: enabled by default with no config off-switch (`30`
+    creations per `60s` sliding window, keyed per provisioning principal).
+    Evaluated immediately after auth and `provision_session_clients` checks, so
+    all post-capability attempts (including failed `400`/`403`/`404`/`409`
+    requests) consume quota. Exceeding the limit audits
+    `session_client_create_rate_limited` (recording only validated `client_name`
+    and `session_id` values) and returns `429 RATE_LIMITED` with a ceiling-rounded
+    `Retry-After` header.
+  - Validates `client_name` (`1–64` chars of `[A-Za-z0-9._-]`, `400 INVALID_CLIENT_NAME`),
+    optional `session_id` (`1–128` non-control, non-whitespace-only chars,
+    `400 INVALID_SESSION_ID`), and optional `ttl` / `expires_at` (`400 INVALID_TTL`
+    if both are set, `ttl == 0`, or `now + ttl` overflows `u64`;
+    `400 INVALID_EXPIRES_AT` if `expires_at <= now`; JSON type errors such as
+    negative integers return `422 Unprocessable Entity` from the Axum extractor).
+  - Checks that `room` exists (`404` otherwise) and `client_name` does not
+    collide with any static or active session client (`409` otherwise; expired
+    session clients are pruned before collision checks).
   - Mints a random token, stores only its `sha256:` verifier (persisted atomically
     to `session-clients.json` next to `room_cursors_path` when configured), and
-    returns `{ "client_name", "room", "token", "created_at" }` once (`201`).
+    returns `{ "client_name", "room", "session_id", "token", "created_at", "expires_at" }`
+    once (`201`).
+  - **Expiry semantics**: when `expires_at` is set, new auth attempts at or
+    after `expires_at` are rejected (`401` on HTTP/MCP, denied membership on
+    existing callers), and in-flight operations terminate promptly upon expiry:
+    parked HTTP long-polls return `401`, `/chat/{room}/attach` and
+    `/room/{room}/attach` WebSockets close with code `4003`, and MCP `room_poll`
+    calls terminate with an error (`isError: true`). Expired records are pruned
+    on startup, SIGHUP reload, `POST /v1/session-clients`, and `DELETE`,
+    emitting `session_client_expired`.
+  - **Audit trail**: `session_client_created`, `session_client_revoked` (manual
+    `DELETE`, room deletion, and orphan pruning), `session_client_expired`,
+    `session_client_create_denied` (`room_not_allowed`),
+    `session_client_create_rate_limited`, and `session_client_collision_disabled`
+    include `session_id` alongside `client_name` and `room`.
+  - **Downgrade hazard**: older `openab-sb` binaries reading `session-clients.json`
+    silently ignore `expires_at`, making TTL-bearing session clients
+    non-expiring. Before rolling back to an older binary, delete TTL-bearing
+    records or accept that they become non-expiring.
   - **Permission boundary**: the issued token can access only that single `room`
     (`/room/{room}/*`, `/chat/{room}/*`, and MCP `room_fetch`/`room_poll`/`room_send`).
     Cross-room access, `/rooms` management, `/v1/session-clients`, and `/mcp/{computer}`
