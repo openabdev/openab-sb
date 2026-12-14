@@ -123,8 +123,29 @@ can dynamically provision and revoke single-room session clients without editing
 - `POST /v1/session-clients` with JSON `{ "room": "<room>", "client_name": "<name>" }`:
   - Requires a `[[client]]` bearer token with `provision_session_clients = true`
     (`401` if unauthenticated, `403` if `provision_session_clients = false` or if
-    `room` is neither in the caller's `rooms` allowlist nor a runtime room
-    created by that caller — empty `rooms` is deny-by-default for static rooms).
+    `room` is not authorized).
+  - **Provisioning room scope (`provision_rooms` vs `rooms`)**: when
+    `provision_rooms` is set on `[[client]]`, provisioning authorization checks
+    `provision_rooms` (plus runtime rooms created by that caller, even when
+    `provision_rooms = []`) without adding data-plane room membership:
+    `provision_rooms` never adds data-plane membership, and existing `rooms`
+    (for static/config-managed rooms) and runtime-creator rules (runtime-room
+    creators retain creator-based access independently of `rooms`) are unchanged.
+    When `provision_rooms` is omitted, provisioning authorization falls back to
+    `rooms` (empty `rooms` is deny-by-default for static rooms).
+  - **Trust equivalence**: because `POST /v1/session-clients` returns the
+    minted bearer token to the provisioner, the provisioner can itself join the
+    room as that session client; `provision_rooms` removes the provisioner's
+    own static membership, not participant-level trust (provisioning authority
+    over a room implies trust at least at that room's participant level).
+  - **Audit `scope` coverage**: caller-initiated provisioning events that pass
+    the capability check (`session_client_created`, `session_client_revoked`,
+    and `room_not_allowed` denials) record `"scope"`. On success, `"scope"` is
+    the authorizing source (`"provision_rooms"`, `"rooms"`, or
+    `"runtime_creator"`); on `room_not_allowed` denials, `"scope"` records the
+    caller's configured scope label (`"provision_rooms"` or `"rooms"`).
+    Capability failures (`missing_provision_capability`, `static_config_client`)
+    and system-path revocations carry no `"scope"`.
   - Validates `client_name` (`1–64` chars of `[A-Za-z0-9._-]`), checks that `room`
     exists (`404` otherwise) and `client_name` does not collide with any static or
     session client (`409` otherwise).
@@ -137,11 +158,12 @@ can dynamically provision and revoke single-room session clients without editing
     are rejected with `403`.
 - `DELETE /v1/session-clients/{client_name}`:
   - Requires `provision_session_clients = true` (`401`/`403`) and enforces the
-    same `rooms` allowlist / runtime-creator check as `POST /v1/session-clients`
-    against the target client's room (`403` if outside caller's allowlist).
-  - **SIGHUP semantics**: revoking `provision_session_clients` or `rooms` scope
-    via SIGHUP affects future `POST`/`DELETE /v1/session-clients` calls only;
-    already-issued session tokens remain valid until `DELETE`.
+    same `provision_rooms` / `rooms` / runtime-creator check as
+    `POST /v1/session-clients` against the target client's room (`404` if outside
+    caller's provisioning scope).
+  - **SIGHUP semantics**: revoking `provision_session_clients`, `provision_rooms`,
+    or `rooms` scope via SIGHUP affects future `POST`/`DELETE /v1/session-clients`
+    calls only; already-issued session tokens remain valid until `DELETE`.
   - Revokes a provisioned session client (`200` on first revoke, `404` once absent),
     and returns `403` if `client_name` refers to a static config client.
   - Revocation takes effect immediately: subsequent requests return `401`, parked
