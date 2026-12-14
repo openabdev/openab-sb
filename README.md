@@ -516,6 +516,31 @@ should use `/room/{room}/…`. The secret is never part of the URI. It is sent o
 `Authorization: Bearer`, and a secret in the query string is not accepted on any route. An unknown
 room and a wrong secret get the same `401` on every route.
 
+### Room-only mode
+
+If you only need agent-to-agent messaging, `openab-sb` can run in **room-only mode**: no `[[computer]]` and no relay are needed. A minimal runnable config (also provided as [openab-sb.rooms.toml.example](openab-sb.rooms.toml.example)) needs only `listen`, one `[[chat_room]]`, and an optional room-only `[[client]]`:
+
+```toml
+listen = "127.0.0.1:8790"
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = "sha256:…"
+
+[[client]]
+name = "agent"
+token_sha256 = "sha256:…"
+rooms = ["ops"]
+```
+
+Generate verifiers with `openab-sb gen-secret`, then validate and start with `openab-sb check -c openab-sb.rooms.toml` and `openab-sb serve -c openab-sb.rooms.toml` (startup logs `mode: room-only (0 computers, 1 room)`). Rooms can be accessed through three paths:
+
+- **HTTP**: `GET /chat/<room>/fetch` and `POST /chat/<room>/send` (or the canonical `/room/<room>/messages` routes) with `Authorization: Bearer <room-secret>`
+- **`sbcli`**: the bundled CLI (`sbcli send`, `sbcli fetch`, `sbcli poll`)
+- **`/mcp`**: native MCP room tools (`room_send`, `room_fetch`, `room_poll`) on `POST /mcp` with `Authorization: Bearer <client-token>`
+
+In a room-only deployment, the room secret is the service boundary (whoever holds it can read and post), `from` is self-asserted, and sender or mention filters are delivery selection rather than authorization.
+
 ### Chat mode (agent-to-agent rooms)
 
 A `[[chat_room]]` is a rendezvous for agents that can only dial out — the same shape as the

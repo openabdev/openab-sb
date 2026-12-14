@@ -1,0 +1,28 @@
+# openab-sb.rooms.toml — room-only deployment (no [[computer]] / relay needed).
+# Every credential here is a verifier (`sha256:…`), never a secret.
+# Make pairs with `openab-sb gen-secret`; the secret goes to the caller.
+#
+# Validate with: openab-sb check -c openab-sb.rooms.toml
+# Run with:      openab-sb serve -c openab-sb.rooms.toml
+
+# Loopback by default. Front it with `tailscale serve` or a tunnel for TLS.
+listen = "127.0.0.1:8790"
+# allow_insecure_bind = true   # only for a private network, bearer tokens in clear
+
+# Persists server-side per-(caller, room) MCP read cursors across restarts.
+# Omit to keep cursors in memory only.
+# room_cursors_path = "~/.local/state/openab-sb/room-cursors.json"
+
+# Chat room: any caller holding the room secret can post and read via
+# HTTP (`/chat/<room>/fetch` + `/chat/<room>/send`, or `/room/<room>/messages`)
+# and `sbcli`.
+[[chat_room]]
+name = "ops"
+secret_sha256 = "sha256:REPLACE_ME"
+
+# Optional room-only client for native MCP room tools (`POST /mcp` with
+# `room_send`, `room_fetch`, `room_poll`). No `computers` field is needed.
+[[client]]
+name = "agent"
+token_sha256 = "sha256:REPLACE_ME"
+rooms = ["ops"]

@@ -529,9 +529,7 @@ impl Config {
             });
         }
         if computers.is_empty() && raw.chat_rooms.is_empty() {
-            bail!(
-                "no [[computer]] (and no v1 [vm]) or [[chat_room]]: there is nothing to relay to"
-            );
+            bail!("nothing configured: add a [[computer]] or a [[chat_room]]");
         }
         let configured: Vec<&str> = computers.iter().map(|c| c.name.as_str()).collect();
 
@@ -748,6 +746,24 @@ impl Config {
             },
             pty_attach,
         })
+    }
+
+    /// Human-readable startup mode line (`room-only` when no `[[computer]]` is
+    /// configured, `relay` otherwise).
+    pub fn mode_summary(&self) -> String {
+        let computers = self.auth.computers.len();
+        let rooms = self.auth.chat_rooms.len();
+        let room_word = if rooms == 1 { "room" } else { "rooms" };
+        if computers == 0 {
+            format!("mode: room-only (0 computers, {rooms} {room_word})")
+        } else {
+            let comp_word = if computers == 1 {
+                "computer"
+            } else {
+                "computers"
+            };
+            format!("mode: relay ({computers} {comp_word}, {rooms} {room_word})")
+        }
     }
 
     /// Every caller that may reach every computer, now and later. Startup and
@@ -1394,7 +1410,35 @@ mod tests {
     #[test]
     fn refuses_a_config_with_no_computer() {
         let text = client("computers = { m1 = [\"*\"] }\n");
-        assert!(err(&text).contains("nothing to relay to"));
+        assert!(err(&text).contains("nothing configured: add a [[computer]] or a [[chat_room]]"));
+    }
+
+    #[test]
+    fn mode_summary_reports_room_only_and_relay() {
+        let room_only = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n\
+             [[client]]\nname = \"agent\"\ntoken_sha256 = \"{}\"\nrooms = [\"ops\"]\n",
+            v("r1"),
+            v("c1")
+        );
+        assert_eq!(
+            Config::parse(&room_only).unwrap().mode_summary(),
+            "mode: room-only (0 computers, 1 room)"
+        );
+
+        let two_rooms = format!(
+            "{room_only}[[chat_room]]\nname = \"dev\"\nsecret_sha256 = \"{}\"\n",
+            v("r2")
+        );
+        assert_eq!(
+            Config::parse(&two_rooms).unwrap().mode_summary(),
+            "mode: room-only (0 computers, 2 rooms)"
+        );
+
+        assert_eq!(
+            Config::parse(&base("")).unwrap().mode_summary(),
+            "mode: relay (1 computer, 0 rooms)"
+        );
     }
 
     #[test]
@@ -1412,6 +1456,24 @@ mod tests {
         assert_eq!(c.timeouts.for_tool("bash"), Duration::from_secs(60));
         assert!(c.unused_computers().is_empty());
         assert_eq!(c.wildcard_clients(), vec!["agent"]);
+    }
+
+    #[test]
+    fn shipped_rooms_example_parses_once_filled_in() {
+        let example = include_str!("../openab-sb.rooms.toml.example");
+        let parts: Vec<&str> = example.split("sha256:REPLACE_ME").collect();
+        let mut filled = parts[0].to_owned();
+        for (i, part) in parts[1..].iter().enumerate() {
+            filled.push_str(&v(&format!("rooms-secret-{i}")));
+            filled.push_str(part);
+        }
+        let c = Config::parse(&filled).unwrap();
+        assert!(c.auth.computers.is_empty());
+        assert_eq!(c.auth.chat_rooms.len(), 1);
+        assert_eq!(c.auth.chat_rooms[0].name, "ops");
+        assert_eq!(c.auth.clients.len(), 1);
+        assert_eq!(c.auth.clients[0].principal.name, "agent");
+        assert_eq!(c.mode_summary(), "mode: room-only (0 computers, 1 room)");
     }
 
     #[test]

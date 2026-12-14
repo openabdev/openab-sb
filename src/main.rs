@@ -131,6 +131,7 @@ fn main() -> Result<()> {
                     }
                 }
             }
+            println!("{}", parsed.mode_summary());
             println!(
                 "ok: listen {}, {} computer(s), {} client(s), {} pty attach(es), {} chat room(s){}",
                 parsed.listen,
@@ -231,6 +232,7 @@ async fn serve(path: PathBuf) -> Result<()> {
                    clients = config.auth.clients.len(),
                    pty_attach = config.pty_attach.len(),
                    chat_rooms = config.auth.chat_rooms.len(), "openab-sb listening");
+    tracing::info!("{}", config.mode_summary());
     for name in config.unused_computers() {
         tracing::warn!(computer = %name, "no client or pty attach may use this computer");
     }
