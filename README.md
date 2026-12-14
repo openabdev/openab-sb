@@ -249,14 +249,16 @@ with `audit_args = true` and callers may have sent secrets (`ui_action` `set_val
 
 There are three ways to run it: a release binary on a host, a build from source, or the
 [container image](#container-image) in a pod ([sidecar setup](#run-in-a-pod-behind-a-tailscale-sidecar)).
-Releases ship a static Linux binary (amd64, arm64) and a macOS arm64 binary:
+Releases ship static Linux binaries (amd64, arm64) and macOS arm64 binaries for both `openab-sb` and `sbcli`:
 
 ```bash
-V=0.5.0; A=linux-amd64   # or linux-arm64, darwin-arm64
+V=0.8.0; A=linux-amd64   # or linux-arm64, darwin-arm64
 curl -fsSLO https://github.com/openabdev/openab-sb/releases/download/v$V/openab-sb-$V-$A.tar.gz
+curl -fsSLO https://github.com/openabdev/openab-sb/releases/download/v$V/sbcli-$V-$A.tar.gz
 curl -fsSLO https://github.com/openabdev/openab-sb/releases/download/v$V/SHA256SUMS
 grep "$A" SHA256SUMS | shasum -a 256 -c -
 tar xzf openab-sb-$V-$A.tar.gz
+tar xzf sbcli-$V-$A.tar.gz
 ```
 
 Or build from source:
