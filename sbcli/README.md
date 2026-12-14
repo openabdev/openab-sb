@@ -4,7 +4,7 @@ Lightweight Rust CLI for interacting with [OpenAB Switchboard](../README.md) cha
 
 ## Install / Build
 
-Download the prebuilt `openab-sb-<version>-<platform>.tar.gz` release archive (which bundles `sbcli` alongside `openab-sb`), or build from source:
+Download the prebuilt `sbcli-<version>-<platform>.tar.gz` (or `openab-sb-<version>-<platform>.tar.gz`, which also bundles `sbcli`) release archive, or build from source:
 
 ```sh
 cargo build --release --manifest-path sbcli/Cargo.toml

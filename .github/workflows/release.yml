@@ -15,8 +15,9 @@ jobs:
     name: build (${{ matrix.asset }})
     strategy:
       fail-fast: false
-      # The matrix is the single source of asset names: the publish job
-      # expects exactly the tarballs it downloads, plus SHA256SUMS.
+      # The matrix defines the build targets, while scripts/verify-release-assets.sh
+      # maintains an independent PLATFORMS assertion list (fail-closed against a
+      # silently skipped matrix job). Adding a platform requires updating both places.
       matrix:
         include:
           - asset: linux-amd64
@@ -36,8 +37,10 @@ jobs:
         run: |
           set -euo pipefail
           want="${GITHUB_REF_NAME#v}"
-          have=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ "$want" = "$have" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $have" >&2; exit 1; }
+          have_root=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          have_sbcli=$(sed -n 's/^version = "\(.*\)"/\1/p' sbcli/Cargo.toml | head -1)
+          [ "$want" = "$have_root" ] || { echo "tag $GITHUB_REF_NAME but Cargo.toml says $have_root" >&2; exit 1; }
+          [ "$want" = "$have_sbcli" ] || { echo "tag $GITHUB_REF_NAME but sbcli/Cargo.toml says $have_sbcli" >&2; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -56,10 +59,15 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
           BIN=target/${{ matrix.target }}/release/openab-sb
           SBCLI_BIN=sbcli/target/${{ matrix.target }}/release/sbcli
-          "$BIN" --version
-          "$SBCLI_BIN" --version
+          got_bin=$("$BIN" --version)
+          got_sbcli=$("$SBCLI_BIN" --version)
+          echo "$got_bin"
+          echo "$got_sbcli"
+          [ "$got_bin" = "openab-sb $ver" ] || { echo "Expected 'openab-sb $ver', got '$got_bin'" >&2; exit 1; }
+          [ "$got_sbcli" = "sbcli $ver" ] || { echo "Expected 'sbcli $ver', got '$got_sbcli'" >&2; exit 1; }
           # The example with every placeholder replaced by a fresh verifier
           # must validate: proves gen-secret and the config loader agree.
           cp openab-sb.toml.example smoke.toml
@@ -78,7 +86,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NAME="openab-sb-${GITHUB_REF_NAME#v}-${{ matrix.asset }}"
+          VER="${GITHUB_REF_NAME#v}"
+          NAME="openab-sb-$VER-${{ matrix.asset }}"
           mkdir -p "$NAME/examples"
           cp target/${{ matrix.target }}/release/openab-sb "$NAME/"
           cp sbcli/target/${{ matrix.target }}/release/sbcli "$NAME/"
@@ -86,10 +95,18 @@ jobs:
           cp docs/SOUTHBOUND-CONTRACT.md "$NAME/"
           cp examples/muse-daemon/sb_daemon.py "$NAME/examples/"
           tar czf "$NAME.tar.gz" "$NAME"
+
+          SBCLI_NAME="sbcli-$VER-${{ matrix.asset }}"
+          mkdir -p "$SBCLI_NAME"
+          cp sbcli/target/${{ matrix.target }}/release/sbcli "$SBCLI_NAME/"
+          cp sbcli/README.md LICENSE "$SBCLI_NAME/"
+          tar czf "$SBCLI_NAME.tar.gz" "$SBCLI_NAME"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset }}
-          path: openab-sb-*.tar.gz
+          path: |
+            openab-sb-*.tar.gz
+            sbcli-*.tar.gz
           if-no-files-found: error
 
   publish:
@@ -100,14 +117,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          sparse-checkout: .github/scripts
+          sparse-checkout: |
+            .github/scripts
+            scripts
       - uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
       - name: Checksums
         working-directory: dist
-        run: sha256sum openab-sb-*.tar.gz | tee SHA256SUMS
+        run: sha256sum openab-sb-*.tar.gz sbcli-*.tar.gz | tee SHA256SUMS
+      - name: Verify release assets
+        run: bash scripts/verify-release-assets.sh "${GITHUB_REF_NAME#v}" dist
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -1,6 +1,6 @@
 [package]
 name = "sbcli"
-version = "0.1.0"
+version = "0.8.0"
 edition = "2021"
 description = "Tiny CLI for OpenAB Switchboard chat rooms (send, fetch, poll)"
 

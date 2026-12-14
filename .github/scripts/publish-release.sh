@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Publish the release assets in ./dist to the GitHub Release for $GITHUB_REF_NAME.
 #
-# Expected assets: every dist/openab-sb-<ver>-*.tar.gz (the build matrix is the
-# single source of the platform names) plus SHA256SUMS. Reconciles against an
+# Expected assets: every dist/openab-sb-<ver>-*.tar.gz and
+# dist/sbcli-<ver>-*.tar.gz (the build matrix is the single source of the
+# platform names) plus SHA256SUMS. Reconciles against an
 # existing Release: create when absent, upload only missing assets when partial,
 # no-op when complete. An existing asset counts as present only when its sha256
 # digest equals the local file. Never uses --clobber; any doubt fails closed.
@@ -25,8 +26,8 @@ NOTE="Container image: ghcr.io/openabdev/openab-sb:$VER is pushed after this rel
 expected=()
 while IFS= read -r p; do
   expected+=("$(basename "$p")")
-done < <(find "$DIST" -maxdepth 1 -type f -name "openab-sb-$VER-*.tar.gz" | LC_ALL=C sort)
-[ "${#expected[@]}" -gt 0 ] || fail "No tarballs named openab-sb-$VER-*.tar.gz in $DIST."
+done < <(find "$DIST" -maxdepth 1 -type f \( -name "openab-sb-$VER-*.tar.gz" -o -name "sbcli-$VER-*.tar.gz" \) | LC_ALL=C sort)
+[ "${#expected[@]}" -gt 0 ] || fail "No tarballs named openab-sb-$VER-*.tar.gz or sbcli-$VER-*.tar.gz in $DIST."
 expected+=(SHA256SUMS)
 for n in "${expected[@]}"; do
   [ -f "$DIST/$n" ] || fail "Local file $DIST/$n is missing."
