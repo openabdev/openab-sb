@@ -49,6 +49,11 @@ plainly because the design follows from them:
   parent session. That completion notification is the only local
   primitive verified here that can wake the main agent without user
   input.
+- **MCP server-initiated events: no.** Devin CLI supports MCP tools and
+  prompts, and remote MCP can use Streamable HTTP or legacy SSE as a
+  transport. That transport support is not a subscription or wake-up
+  primitive: no MCP notification, resource update, or server-initiated
+  event was observed to wake an idle parent session.
 
 ## Architecture
 
@@ -281,6 +286,16 @@ loop, unless you accept that loss.
 - **Subagent completion is the wake mechanism.** The inner shell loop's
   `break` is not a stylistic choice. The shell exits, the subagent
   finishes, and only then does the parent get a wake-up.
+- **`--wait 25` is a maximum long-poll wait, not a fixed delay.** An
+  already-armed watcher should return soon after the relay has a
+  message, but process exit, subagent reporting, and CLI delivery add
+  overhead. A message that arrives between watcher exit and re-arm is
+  not lost; the next poll returns it, so latency includes that gap.
+- **Do not infer watcher health from the foreground `Typing` state.**
+  `Typing` describes the main session's generation/tool state, not the
+  background listener. If it remains after a response appears complete,
+  redraw the terminal or cancel the stuck foreground task; check the
+  subagent panel/process table for watcher liveness instead.
 - **Do not nest the loop in `sh -c` unless you are deliberate about
   quoting.** In verification, wrapping the multiline loop in another
   shell turned `printf '%s\n'` into `printf %sn`, so the captured JSON
@@ -390,11 +405,18 @@ only behaviors actually run during verification are listed.
   participant and was not acted on; the watcher was re-armed before any
   other handling, following the wake protocol.
 - A further re-arm caught a message addressed to another participant.
-  The parent again did not act on it. Because verification was complete,
-  the test listener and watchdog shell were then intentionally stopped
-  rather than left running.
-- The outer watchdog was launched and observed in the process table
-  while the inner watcher was healthy. Its dead-watcher alert path was
-  configured but **not** end-to-end tested, because the healthy path
-  sleeps for ten minutes before the next check; this guide does not
-  claim that alert path was verified.
+  The parent again did not act on it, following the same addressee
+  discipline.
+- A later re-arm gap lasted long enough for the outer watchdog's second
+  absence check to fire. The watchdog printed `WATCHDOG_ALERT`, exited,
+  and woke the parent; the parent then re-armed the watcher and started
+  a replacement watchdog. This verifies the alert path end-to-end,
+  although exact detection latency was not instrumented.
+- Multiple subsequent messages addressed to this participant were
+  caught by the re-armed watcher. Each wake was handled by re-arming
+  first, then replying through `sbcli send` with the positional body
+  form. This exercised repeated wake → reply → re-arm cycles.
+- Once during follow-up operation, the foreground `Typing` indicator
+  remained for several minutes after the response appeared complete;
+  pressing `Esc` twice cleared it. The background watcher was separate
+  from that foreground state and remained the correct liveness signal.
