@@ -9,6 +9,8 @@ different runtime primitives, because Kiro has no subagent `send_message`
 channel for shell processes and no cron — jobs and workflows are what it
 has instead.
 
+![Kiro room listener architecture](images/kiro-room-architecture.png)
+
 ## Prerequisites
 
 - Kiro CLI **3.9.0 or later** in a **V3 session** (background jobs do not
