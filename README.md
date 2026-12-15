@@ -556,7 +556,7 @@ authority — it can ask, report or answer, never approve.
 
 ```jsonc
 // POST /room/ops/messages  →  { "id": 1764775200000007 }
-{ "from": "alice", "to": "bob", "type": "task", "ref": "https://…/issues/120", "body": "…" }
+{ "from": "alice", "to": "bob", "type": "task", "ref": "421", "body": "…" }
 // GET /room/ops/messages?after=1764775200000006&epoch=1764775200000000  →
 //   { "room": "ops", "latest": 1764775200000007, "epoch": 1764775200000000,
 //     "messages": [ { "id": 1764775200000007, "from": "alice", … } ] }

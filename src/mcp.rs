@@ -226,7 +226,7 @@ impl Mcp {
                         "body": { "type": "string", "description": "Message body" },
                         "to": { "type": "string", "description": "Optional addressee label" },
                         "type": { "type": "string", "description": "Optional message type label (default: message)" },
-                        "ref": { "type": "string", "description": "Optional reference URL" }
+                        "ref": { "type": "string", "description": "Optional opaque correlation string echoed back on the message (conventionally the id of the message being replied to; not a URL)" }
                     },
                     "required": ["room", "body"],
                     "additionalProperties": false

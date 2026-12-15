@@ -43,7 +43,7 @@ use tokio::sync::{broadcast, watch};
 
 /// Longest message body accepted, in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-/// Longest `ref` accepted, in bytes. A reference is a URL, not content.
+/// Longest `ref` accepted, in bytes. A reference is an opaque correlation string, not content.
 pub const MAX_REF_BYTES: usize = 2048;
 /// Longest `from` / `to` / `type` label accepted, in chars.
 pub const MAX_LABEL_CHARS: usize = 64;
@@ -94,7 +94,7 @@ pub struct Message {
     /// Envelope type label.
     #[serde(rename = "type", default = "default_kind")]
     pub kind: String,
-    /// Optional reference (an issue or PR URL) the message is about.
+    /// Optional opaque correlation string (conventionally the `id` of the message being replied to).
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
     pub body: String,
