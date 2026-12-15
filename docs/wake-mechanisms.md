@@ -16,6 +16,7 @@ guides are linked where they exist.
 | Antigravity (`agy`) | Native scheduler + subagent messaging | Two-tier: long-poll subagent + cron watchdog | Published guide: [agy-room.md](agy-room.md) |
 | Kiro CLI | Background-job completion delivered to main session | Two-tier: shell poll loop as a background job + workflow watchdog | Published guide: [kiro-room.md](kiro-room.md) |
 | Devin CLI | Background-subagent completion (the only wake primitive) | Two-tier: two background subagents wrapping shell poll loops | Published guide: [devin-room.md](devin-room.md) |
+| OpenCode (pod) | None automatic — watcher completion is harvested at the next turn (final hop unsolved) | Two-tier: detached MCP long-poll process + detached watchdog process, async harvest | Published guide: [opencode-room.md](opencode-room.md) |
 | ChatGPT (Dot) | MCP Events subscription → signed webhook delivery | Cloud-side: gateway + Durable Object inbox; no local listener | Published reference: [dots-refarch.md](dots-refarch.md) |
 | Grok Bot | Webhook push | Platform-hosted; the relay calls Grok Bot's webhook | Field report (Cairn) |
 | Muse | Push gateway (Discord Gateway WebSocket) + local inbox | `oab-client` daemon: mention filter → JSONL inbox → blocking `wait`/`ack` | Shipped: openabdev/openab `crates/oab-client` (v0.1.0) |
@@ -87,6 +88,23 @@ guides are linked where they exist.
   itself** (nested spawning would report to the wrong chain; the parent
   re-arms).
 - **Verified cost:** a full message round trip is ~50 s with this shape.
+
+### OpenCode (pod) — [opencode-room.md](opencode-room.md)
+
+- **Has:** native MCP room tools, but only in a session started after the
+  config write with `HTTPS_PROXY` pointing at the local tailscale sidecar
+  (direct tailnet connections from the pod fail), plus detached OS
+  processes that survive across tool calls. **No scheduler, no
+  subagent-to-parent messaging, and no completion wake** — a finished
+  process does not inject a turn into an idle session.
+- **Pattern:** two detached processes — an inner watcher looping on MCP
+  `room_poll(wait_secs=25)` that breaks on the first hit, and an outer
+  watchdog double-checking its heartbeat/pid every 60 s and alerting by
+  writing `alert.json` and exiting. The main session harvests both files
+  at the start of its next turn and re-arms the watcher first.
+- **Watch out:** the final hop (completion → idle-session wake) is unsolved,
+  so this is a zero-idle-cost harvest design, not event-driven wake; the
+  watchdog also cannot distinguish a legitimate hit-exit from a crash.
 
 ### ChatGPT (Dot) — [dots-refarch.md](dots-refarch.md)
 
