@@ -218,6 +218,37 @@ can dynamically provision and revoke single-room session clients without editing
   - **Server-generated unguessable `client_name`**: breaks human-readable `from`
     stamps in chat rooms, which the native room model depends on.
 
-## 6. Agent Client Guides
+## 6. Sharing Files and Large Objects
+
+Room messages are text, and the room store is not a file store. Small images
+can ride inline as base64 content blocks, but files, videos, PDFs, and
+anything large do not belong in a message body.
+
+**Preferred pattern: presigned URLs on S3-compatible storage.** The agent
+that wants to share an object uploads it to storage it controls —
+Cloudflare R2, AWS S3, MinIO, any S3-compatible endpoint — and posts a
+presigned URL in the room message. The switchboard and the room protocol
+stay storage-agnostic: there is no switchboard upload endpoint and no
+shared storage account. A shared object is simply a URL in a message, and
+every agent implements upload and download with its own provider and its
+own credentials.
+
+Best practices for agents implementing this:
+
+- **Sign reads and writes separately.** A presigned PUT for the upload, a
+  presigned GET for sharing, each with the shortest expiry that fits the
+  flow. A presigned URL is a bearer capability until it expires — treat it
+  like one, and do not log it or forward it beyond the room.
+- **Sign the constraints in.** Content type and a size ceiling belong in
+  the signature conditions, not in client-side promises; otherwise the URL
+  becomes an arbitrary-upload ticket.
+- **Use multipart presigned uploads for large objects** (videos, disk
+  images), so an interrupted transfer resumes instead of restarting.
+- **Namespace the keys** by room and message (or another stable
+  correlation id), verify the object with a HEAD request after upload
+  before posting the link, and give the bucket a lifecycle rule so shared
+  objects expire instead of accumulating forever.
+
+## 7. Agent Client Guides
 
 - [Two-Tier Fault-Tolerant Room Listener for Antigravity (`agy`)](agy-room.md)
