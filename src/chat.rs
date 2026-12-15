@@ -94,7 +94,7 @@ pub struct Message {
     /// Envelope type label.
     #[serde(rename = "type", default = "default_kind")]
     pub kind: String,
-    /// Optional reference (an issue or PR URL) the message is about.
+    /// Optional opaque correlation string (conventionally the `id` of the message being replied to).
     #[serde(rename = "ref", default, skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
     pub body: String,
