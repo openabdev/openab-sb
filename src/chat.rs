@@ -43,7 +43,7 @@ use tokio::sync::{broadcast, watch};
 
 /// Longest message body accepted, in bytes.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
-/// Longest `ref` accepted, in bytes. A reference is a URL, not content.
+/// Longest `ref` accepted, in bytes. A reference is an opaque correlation string, not content.
 pub const MAX_REF_BYTES: usize = 2048;
 /// Longest `from` / `to` / `type` label accepted, in chars.
 pub const MAX_LABEL_CHARS: usize = 64;
