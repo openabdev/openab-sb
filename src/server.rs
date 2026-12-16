@@ -438,35 +438,28 @@ async fn post_mcp_for(
     mcp_request(app, addr, headers, Some(computer), raw_query, body).await
 }
 
+/// Verify `Tailscale-User-Login` (exact case-sensitive match after trim; multi-value headers rejected).
 fn check_tailscale_identity(
     headers: &HeaderMap,
     require_user: Option<&str>,
-    require_tag: Option<&str>,
+    _require_tag: Option<&str>,
 ) -> Result<(), &'static str> {
     if let Some(expected_user) = require_user {
-        let actual = headers
-            .get("tailscale-user-login")
-            .and_then(|v| v.to_str().ok())
+        let mut values = headers.get_all("tailscale-user-login").iter();
+        let Some(first) = values.next() else {
+            return Err("missing Tailscale-User-Login");
+        };
+        if values.next().is_some() {
+            return Err("ambiguous Tailscale-User-Login");
+        }
+        let actual = first
+            .to_str()
+            .ok()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("missing Tailscale-User-Login")?;
         if actual != expected_user {
             return Err("Tailscale-User-Login mismatch");
-        }
-    }
-    if let Some(expected_tag) = require_tag {
-        let tags_raw = headers
-            .get("tailscale-user-tags")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("missing Tailscale-User-Tags")?;
-        if !tags_raw
-            .split(',')
-            .map(str::trim)
-            .any(|t| t == expected_tag)
-        {
-            return Err("Tailscale-User-Tags mismatch");
         }
     }
     Ok(())
@@ -3903,5 +3896,42 @@ rooms = ["ops"]
         );
         h.insert("tailscale-user-login", "alice@example.com".parse().unwrap());
         assert!(check_tailscale_identity(&h, Some("alice@example.com"), None).is_ok());
+
+        // Case-sensitive
+        h.insert("tailscale-user-login", "Alice@example.com".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("Tailscale-User-Login mismatch")
+        );
+
+        // Trim + empty
+        h.insert(
+            "tailscale-user-login",
+            "  alice@example.com  ".parse().unwrap(),
+        );
+        assert!(check_tailscale_identity(&h, Some("alice@example.com"), None).is_ok());
+        h.insert("tailscale-user-login", "   ".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("missing Tailscale-User-Login")
+        );
+
+        // Non-UTF-8
+        h.insert(
+            "tailscale-user-login",
+            axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("missing Tailscale-User-Login")
+        );
+
+        // Multi-value rejected as ambiguous
+        h.insert("tailscale-user-login", "alice@example.com".parse().unwrap());
+        h.append("tailscale-user-login", "bob@example.com".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("ambiguous Tailscale-User-Login")
+        );
     }
 }

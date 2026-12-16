@@ -249,6 +249,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     {
         let app = app.clone();
         let path = path.clone();
+        let bound_listen = config.listen;
         let running_audit = (
             config.audit_path.clone(),
             config.audit_args,
@@ -279,6 +280,13 @@ async fn serve(path: PathBuf) -> Result<()> {
                                 "room_cursors_path changed; keeping the old cursor and session-clients files until a \
                                  restart"
                             );
+                        }
+                        if !bound_listen.ip().is_loopback() && fresh.auth.any_require_user() {
+                            tracing::error!(
+                                "reload rejected: require_user requires a loopback bound listener; \
+                                 keeping the old credentials"
+                            );
+                            continue;
                         }
                         let auth = fresh.auth;
                         app.reload_auth(auth, &fresh.pty_attach);

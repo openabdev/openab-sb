@@ -462,6 +462,9 @@ pub struct Auth {
 }
 
 impl Auth {
+    pub fn any_require_user(&self) -> bool {
+        self.clients.iter().any(|c| c.require_user.is_some())
+    }
     /// Constant-time lookup of a presented northbound bearer.
     pub fn client_for(&self, token: &str) -> Option<&Client> {
         let now = crate::session_clients::current_unix_secs();
@@ -1898,10 +1901,21 @@ computers = {{ mac-1 = ["*"] }}
         assert!(Config::parse(&empty).is_err());
 
         let non_loopback = format!(
-            "allow_public_bind = true\n{}",
+            "allow_insecure_bind = true\n{}",
             ok.replace("127.0.0.1:8796", "0.0.0.0:8796")
         );
-        assert!(Config::parse(&non_loopback).is_err());
+        let err = Config::parse(&non_loopback).unwrap_err().to_string();
+        assert!(err.contains("loopback"), "unexpected err: {err}");
+
+        let v6_ok = ok.replace("127.0.0.1:8796", "[::1]:8796");
+        assert!(Config::parse(&v6_ok).is_ok());
+
+        let v6_bad = format!(
+            "allow_insecure_bind = true\n{}",
+            ok.replace("127.0.0.1:8796", "[::]:8796")
+        );
+        let err_v6 = Config::parse(&v6_bad).unwrap_err().to_string();
+        assert!(err_v6.contains("loopback"), "unexpected v6 err: {err_v6}");
 
         let tag = ok.replace(
             "require_user = \"alice@example.com\"",
