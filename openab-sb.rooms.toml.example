@@ -21,8 +21,8 @@ listen = "127.0.0.1:8790"
 name = "ops"
 secret_sha256 = "sha256:REPLACE_ME"
 
-# Room-only client (at least one `[[client]]` or `[[pty_attach]]` is required)
-# for native MCP room tools (`POST /mcp` with `room_send`, `room_fetch`,
+# Optional MCP client (omit if callers only use HTTP or `sbcli` with the room
+# secret) for native MCP room tools (`POST /mcp` with `room_send`, `room_fetch`,
 # `room_poll`). No `computers` field is needed.
 [[client]]
 name = "agent"
