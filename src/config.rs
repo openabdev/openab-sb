@@ -1747,7 +1747,7 @@ rooms = ["ops"]
         let cfg = Config::parse(&chat_only).unwrap();
         assert!(cfg.auth.computers.is_empty());
         assert!(cfg.auth.clients.is_empty());
-        assert!(cfg.auth.pty_attach.is_empty());
+        assert!(cfg.pty_attach.is_empty());
         assert_eq!(cfg.auth.chat_rooms.len(), 1);
         assert_eq!(cfg.mode_summary(), "mode: room-only (0 computers, 1 room)");
 
