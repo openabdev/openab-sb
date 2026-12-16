@@ -118,6 +118,8 @@ impl SessionClientRecord {
             token,
             session_room: Some(self.room.clone()),
             session_room_identity: self.room_identity(),
+            require_user: None,
+            require_tag: None,
             expires_at: self.expires_at,
             session_id: self.session_id.clone(),
         })

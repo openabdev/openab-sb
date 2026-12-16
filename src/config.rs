@@ -107,6 +107,8 @@ struct RawClient {
     max_inflight: Option<usize>,
     /// Optional per-client override for global `audit_args`.
     audit_args: Option<bool>,
+    require_user: Option<String>,
+    require_tag: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,6 +386,10 @@ pub struct Client {
     pub expires_at: Option<u64>,
     /// Session identifier recorded at provisioning time (#63).
     pub session_id: Option<String>,
+    /// Optional Tailscale user login (`Tailscale-User-Login`) required for northbound calls (#20).
+    pub require_user: Option<String>,
+    /// Optional Tailscale tag (`tag:...` in `Tailscale-User-Tags`) required for northbound calls (#20).
+    pub require_tag: Option<String>,
 }
 
 impl Client {
@@ -681,6 +687,8 @@ impl Config {
                 session_room_identity: None,
                 expires_at: None,
                 session_id: None,
+                require_user: c.require_user.map(|s| s.trim().to_string()),
+                require_tag: c.require_tag.map(|s| s.trim().to_string()),
             });
         }
 

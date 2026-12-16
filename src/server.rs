@@ -438,6 +438,40 @@ async fn post_mcp_for(
     mcp_request(app, addr, headers, Some(computer), raw_query, body).await
 }
 
+fn check_tailscale_identity(
+    headers: &HeaderMap,
+    require_user: Option<&str>,
+    require_tag: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(expected_user) = require_user {
+        let actual = headers
+            .get("tailscale-user-login")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing Tailscale-User-Login")?;
+        if actual != expected_user {
+            return Err("Tailscale-User-Login mismatch");
+        }
+    }
+    if let Some(expected_tag) = require_tag {
+        let tags_raw = headers
+            .get("tailscale-user-tags")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing Tailscale-User-Tags")?;
+        if !tags_raw
+            .split(',')
+            .map(str::trim)
+            .any(|t| t == expected_tag)
+        {
+            return Err("Tailscale-User-Tags mismatch");
+        }
+    }
+    Ok(())
+}
+
 async fn mcp_request(
     app: App,
     addr: SocketAddr,
@@ -454,6 +488,21 @@ async fn mcp_request(
         );
         return unauthorized();
     };
+    if let Err(reason) = check_tailscale_identity(
+        &headers,
+        client.require_user.as_deref(),
+        client.require_tag.as_deref(),
+    ) {
+        app.audit.auth_failure(
+            "client_tailscale_identity_denied",
+            json!({
+                "principal": client.principal.name,
+                "peer": peer_label(addr, &headers),
+                "reason": reason,
+            }),
+        );
+        return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
+    }
     // 2. The computer, against this caller's allowlist.
     if computer.is_some() && client.is_session_client() {
         return (
