@@ -2165,5 +2165,76 @@ async fn rotating_client_token_on_reload_rejects_old_and_accepts_new() {
     assert!(
         !vm.is_closed(),
         "rotating a client token must not evict the computer"
+async fn require_user_enforced_on_mcp_and_computers_with_audit() {
+    let audit_path =
+        std::env::temp_dir().join(format!("openab-sb-tbac-audit-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&audit_path);
+    let tok1 = Verifier::of_secret("tbac-caller").render();
+    let tok2 = Verifier::of_secret("tbac-vm").render();
+    let cfg = format!(
+        "listen = \"127.0.0.1:0\"\n         [[computer]]\nname = \"c1\"\nsecret_sha256 = \"{tok2}\"\n         [[client]]\nname = \"c1-client\"\ntoken_sha256 = \"{tok1}\"\n         default_computer = \"c1\"\n         computers = {{ c1 = [\"ping\"] }}\n         require_user = \"alice@example.com\"\n"
+    );
+    let sb = start_audited(&cfg, Some(&audit_path)).await;
+
+    // 1. Token-first: no token -> 401 even with valid Tailscale-User-Login.
+    let unauth = sb
+        .http
+        .get(format!("http://{}/computers", sb.addr))
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status().as_u16(), 401);
+
+    // 2. /computers: missing or mismatched Tailscale-User-Login -> 403.
+    let comp_missing = sb
+        .http
+        .get(format!("http://{}/computers", sb.addr))
+        .bearer_auth("tbac-caller")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_missing.status().as_u16(), 403);
+
+    let comp_mismatch = sb
+        .http
+        .get(format!("http://{}/computers", sb.addr))
+        .bearer_auth("tbac-caller")
+        .header("Tailscale-User-Login", "bob@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_mismatch.status().as_u16(), 403);
+
+    let comp_ok = sb
+        .http
+        .get(format!("http://{}/computers", sb.addr))
+        .bearer_auth("tbac-caller")
+        .header("Tailscale-User-Login", "alice@example.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(comp_ok.status().as_u16(), 200);
+
+    // 3. POST /mcp: mismatched -> 403.
+    let mcp_denied = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("tbac-caller")
+        .header("Tailscale-User-Login", "bob@example.com")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_denied.status().as_u16(), 403);
+
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let denied_count = audit_text
+        .lines()
+        .filter(|l| l.contains("client_tailscale_identity_denied"))
+        .count();
+    assert!(
+        denied_count >= 3,
+        "expected >=3 client_tailscale_identity_denied audit lines, got {denied_count}: {audit_text}"
     );
 }
