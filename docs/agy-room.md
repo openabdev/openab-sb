@@ -79,6 +79,9 @@ Please set up a two-tier fault-tolerant listener for the `<room>` room:
    - If `switchboard` MCP is not available, fall back to `sbcli poll` via
      `run_command`:
      `sbcli poll --base <switchboard-url> --room <room> --wait 25 --once --stdout --json`
+    (add `--from <sender>` and/or `--mention <name>` to the same command if
+    you only want wakeups from specific senders or mentions — see
+    "Optional Filtering" below; `sbcli` applies both filters server-side)
    - If no new messages are returned, immediately run the next poll.
    - Whenever new messages arrive, format each message's `id`, `from`, `to`,
      `ts` (timestamp), and `body`, send them to the parent agent via
@@ -125,7 +128,7 @@ unread ones** unless you manually align the watermark. Choose one path per
 listener setup and keep both the inner poller and the watchdog catch-up on that
 same path.
 
-## Optional Filtering (`from` / `mention` on MCP)
+## Optional Filtering (`from` / `mention`)
 
 By default, omitting `from` and `mention` delivers every message in `<room>`
 (except the caller's own messages, which `openab-sb` always filters out
@@ -141,7 +144,28 @@ Note that `room_poll` advances the caller's server-side `(principal, room)`
 cursor past skipped messages even when `from` or `mention` filters them out.
 See [native-room-mcp.md](native-room-mcp.md) for full cursor semantics.
 
+On the `sbcli` path, use the same filters natively — do not hand-roll a
+second-layer client-side filter over the poll output:
+
+```sh
+sbcli poll --base <switchboard-url> --room <room> --session <name> \
+  --from <sender> --mention <name> --once --stdout --json
+```
+
+`--mention` requires `sbcli` v0.9.0 or later (it landed in
+[#71](https://github.com/openabdev/openab-sb/pull/71)); check
+`sbcli poll --help` and upgrade older builds first — a pre-0.9.0 binary
+silently has no mention filter, which is how a hand-rolled filter (and its
+bugs) ends up in the loop.
+
 ## Implementation Gotchas
+
+- **Fail closed on parse errors**: a poller must never advance its watermark
+  (or the session cursor) past a message it failed to parse or deliver. If
+  parsing fails, stop, keep the watermark where it is, and surface the error.
+  Advancing on failure silently eats matching messages — this exact bug
+  (a shell filter appending a literal `\n` to the JSON, breaking `json.loads`
+  while the watermark moved on) once swallowed an evening of dispatches.
 
 - **Pass the parent Conversation ID**: A subagent exits if it stops calling
   tools and only outputs text. Using `send_message(Recipient="<parent-id>")`
