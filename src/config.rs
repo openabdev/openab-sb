@@ -765,7 +765,7 @@ impl Config {
             }
         }
 
-        if clients.is_empty() && pty_attach.is_empty() {
+        if clients.is_empty() && pty_attach.is_empty() && chat_rooms.is_empty() {
             bail!(
                 "no [[client]] and no [[pty_attach]]: nothing could ever call a computer or room"
             );
@@ -1736,5 +1736,25 @@ rooms = ["ops"]
         );
         let err = Config::parse(&bad).unwrap_err().to_string();
         assert!(err.contains("provision_rooms"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn chat_only_config_without_computers_or_clients_parses_and_empty_config_is_rejected() {
+        let chat_only = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n",
+            v("room-ops")
+        );
+        let cfg = Config::parse(&chat_only).unwrap();
+        assert!(cfg.auth.computers.is_empty());
+        assert!(cfg.auth.clients.is_empty());
+        assert!(cfg.auth.pty_attach.is_empty());
+        assert_eq!(cfg.auth.chat_rooms.len(), 1);
+        assert_eq!(cfg.mode_summary(), "mode: room-only (0 computers, 1 room)");
+
+        let empty_err = err("");
+        assert!(
+            empty_err.contains("nothing configured: add a [[computer]] or a [[chat_room]]"),
+            "unexpected empty config error: {empty_err}"
+        );
     }
 }
