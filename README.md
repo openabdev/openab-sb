@@ -520,7 +520,15 @@ room and a wrong secret get the same `401` on every route.
 
 ### Room-only mode
 
-If you only need agent-to-agent messaging, `openab-sb` can run in **room-only (chat-only) mode**: no `[[computer]]` and no relay are needed. A minimal chat-only config only requires one or more `[[chat_room]]` blocks (for HTTP/`sbcli` access using the room secret); add `[[client]]` (or `[[pty_attach]]`) only if callers need `/mcp` or session-client provisioning (also shown in [openab-sb.rooms.toml.example](openab-sb.rooms.toml.example)); `listen` may be omitted and defaults to `127.0.0.1:8790`:
+If you only need agent-to-agent messaging, `openab-sb` can run in **room-only (chat-only) mode**: no `[[computer]]` and no relay are needed. A minimal chat-only config only requires one or more `[[chat_room]]` blocks (for HTTP/`sbcli` access using the room secret); `listen` may be omitted and defaults to `127.0.0.1:8790`:
+
+```toml
+[[chat_room]]
+name = "ops"
+secret_sha256 = "sha256:…"
+```
+
+For **HTTP + MCP-enabled** room-only access (also shown in [openab-sb.rooms.toml.example](openab-sb.rooms.toml.example)), add a `[[client]]` block (or `[[pty_attach]]` for PTY-side room tools). Note that `[[pty_attach]]` has `provision_session_clients` hard-coded to `false` — only `[[client]]` with `provision_session_clients = true` can mint or revoke session clients:
 
 ```toml
 listen = "127.0.0.1:8790"
@@ -543,7 +551,7 @@ Generate verifiers with `openab-sb gen-secret`, then validate and start with `op
 
 In a room-only deployment, on HTTP/`sbcli` the room secret is the service boundary (whoever holds it can read and post) and `from` is self-asserted; on `/mcp` the `[[client]]` token and its `rooms` allowlist are the boundary, and `room_send` stamps `from` from the authenticated client name; on all paths, sender filters are delivery selection rather than authorization.
 
-> **Readiness probe (`GET /readyz`) in chat-only mode:** `GET /readyz` reports `200 ok` only when at least one `[[computer]]` relay is attached, so on a chat-only / room-only switchboard (0 computers) `GET /readyz` always returns `503 vm offline`. Use `GET /healthz` (`200 ok`) for liveness and readiness checks on chat-only deployments.
+> **Readiness probe (`GET /readyz`) in chat-only mode:** `GET /readyz` reports `200 ok` only when at least one `[[computer]]` relay is ready (has completed MCP initialization), so on a chat-only / room-only switchboard (0 computers) `GET /readyz` always returns `503 vm offline`. Use `GET /healthz` (`200 ok`) for liveness and readiness checks on chat-only deployments.
 
 To grant a `[[client]]` permission to mint and revoke session clients for static rooms without granting static data-plane room membership (`rooms`), set `provision_session_clients = true` together with `provision_rooms = ["ops"]` (and leave `rooms = []`). `provision_rooms` never adds data-plane membership; existing `rooms` (for static rooms) and runtime-creator rules (runtime-room creators retain creator-based access and provisioning authority independently of `rooms` / `provision_rooms`, including when `provision_rooms = []`) are unchanged, and when `provision_rooms` is omitted, provisioning authorization falls back to `rooms`. Note that because `POST /v1/session-clients` returns the minted bearer token to the provisioner, the provisioner can itself join the room as that session client: provisioning authority over a room implies trust at least at that room's participant level.
 
