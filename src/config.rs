@@ -1770,11 +1770,10 @@ rooms = ["ops"]
             err(&client_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]")
         );
 
-        let pty_only = format!(
-            "[[pty_attach]]\nname = \"p\"\nurl = \"http://127.0.0.1:9000/mcp\"\nsecret_file = \"/tmp/sec\"\n"
-        );
+        let pty_only =
+            "[[pty_attach]]\nname = \"p\"\nurl = \"http://127.0.0.1:9000/mcp\"\nsecret_file = \"/tmp/sec\"\n";
         assert!(
-            err(&pty_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]")
+            err(pty_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]")
         );
     }
 
