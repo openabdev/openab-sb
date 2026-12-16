@@ -765,9 +765,11 @@ impl Config {
             }
         }
 
-        if clients.is_empty() && pty_attach.is_empty() {
+        let room_only = computers.is_empty() && !chat_rooms.is_empty();
+        if clients.is_empty() && pty_attach.is_empty() && !room_only {
             bail!(
-                "no [[client]] and no [[pty_attach]]: nothing could ever call a computer or room"
+                "no [[client]] and no [[pty_attach]]: nothing could ever call a computer \
+                 (add a [[client]], a [[pty_attach]], or omit [[computer]] for room-only [[chat_room]] mode)"
             );
         }
 
@@ -1736,5 +1738,76 @@ rooms = ["ops"]
         );
         let err = Config::parse(&bad).unwrap_err().to_string();
         assert!(err.contains("provision_rooms"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn chat_only_config_without_computers_or_clients_parses() {
+        let chat_only = format!(
+            "[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n",
+            v("room-ops")
+        );
+        let cfg = Config::parse(&chat_only).unwrap();
+        assert!(cfg.auth.computers.is_empty());
+        assert!(cfg.auth.clients.is_empty());
+        assert!(cfg.pty_attach.is_empty());
+        assert_eq!(cfg.auth.chat_rooms.len(), 1);
+        assert_eq!(cfg.mode_summary(), "mode: room-only (0 computers, 1 room)");
+    }
+
+    #[test]
+    fn gate_one_rejects_empty_client_only_and_pty_attach_only() {
+        let empty_err = err("");
+        assert!(
+            empty_err.contains("nothing configured: add a [[computer]] or a [[chat_room]]"),
+            "unexpected empty config error: {empty_err}"
+        );
+
+        let client_only = format!(
+            "[[client]]\nname = \"c\"\ntoken_sha256 = \"{}\"\n",
+            v("client-only")
+        );
+        assert!(
+            err(&client_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]")
+        );
+
+        let pty_only =
+            "[[pty_attach]]\nname = \"p\"\nurl = \"http://127.0.0.1:9000/mcp\"\nsecret_file = \"/tmp/sec\"\n";
+        assert!(err(pty_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]"));
+    }
+
+    #[test]
+    fn gate_two_rejects_computer_only_and_computer_with_room_but_no_caller() {
+        let computer_only = format!(
+            "[[computer]]\nname = \"mac\"\nsecret_sha256 = \"{}\"\n",
+            v("comp-only")
+        );
+        let comp_err = err(&computer_only);
+        assert!(
+            comp_err.contains("no [[client]] and no [[pty_attach]]")
+                && comp_err.contains("[[chat_room]]"),
+            "unexpected gate 2 error for computer-only: {comp_err}"
+        );
+
+        let comp_and_room_no_caller = format!(
+            "[[computer]]\nname = \"mac\"\nsecret_sha256 = \"{}\"\n\
+             [[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{}\"\n",
+            v("comp"),
+            v("room")
+        );
+        let both_err = err(&comp_and_room_no_caller);
+        assert!(
+            both_err.contains("no [[client]] and no [[pty_attach]]")
+                && both_err.contains("[[chat_room]]"),
+            "unexpected gate 2 error for computer+room without caller: {both_err}"
+        );
+
+        let comp_room_client = format!(
+            "{comp_and_room_no_caller}[[client]]\nname = \"c\"\ntoken_sha256 = \"{}\"\nrooms = [\"ops\"]\n",
+            v("caller")
+        );
+        let cfg = Config::parse(&comp_room_client).unwrap();
+        assert_eq!(cfg.auth.computers.len(), 1);
+        assert_eq!(cfg.auth.chat_rooms.len(), 1);
+        assert_eq!(cfg.auth.clients.len(), 1);
     }
 }
