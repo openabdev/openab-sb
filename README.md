@@ -133,6 +133,7 @@ name = "muse"
 token_sha256 = "sha256:…"
 computers = { mac-1 = ["sys_info", "screenshot"] }   # deny by default
 max_inflight = 4               # this caller's share of one computer
+audit_args = false             # optional: override global audit_args for this client
 
 [[client]]
 name = "owner"
@@ -195,7 +196,8 @@ may use.
 | `[[pty_attach]]` added or removed, or its `url` or `secret_file` changed | need a restart; each is logged at `warn` on reload (a removed block keeps dialling under its old policy) |
 | `listen`, `[timeouts]` | need a restart; the reload log line names them, and nothing else warns |
 | `allow_insecure_bind` | takes effect only at startup (a reload reads it only to validate `listen`). A reload whose `listen` and `allow_insecure_bind` would not pass `check` (a non-loopback `listen` without it) is rejected whole, like any invalid file |
-| `audit_path`, `audit_args`, `audit_redact_keys` | need a restart; a reload that sees a change logs a `warn` |
+| Global `audit_path`, `audit_args`, `audit_redact_keys` | need a restart; a reload that sees a change logs a `warn` |
+| Per-client `[[client]].audit_args` | reloaded on `SIGHUP`, and applied from that client's next request (and inherited by newly provisioned session clients) |
 
 A reload re-reads and validates the whole file. If it does not validate, the error is logged
 (`reload failed; keeping the old credentials`) and the running configuration stays as it was, so
@@ -234,8 +236,11 @@ Names are compared case-insensitively and ignoring `-`, `_`, `.` and spaces, so 
   of header pairs, say), it is replaced whole.
 
 `audit_redact_keys = ["otp_code", "card_number"]` adds exact names. It cannot remove a
-default; to record no arguments at all, set `audit_args = false`. A change to any of these
-settings needs a restart; a `SIGHUP` that sees one logs a warning. Free-form arguments are
+default; to record no arguments at all, set `audit_args = false` globally or per `[[client]]`
+(for example on a browser-only client while keeping argument logging enabled for other callers).
+A change to the global `audit_path`, `audit_args`, or `audit_redact_keys` settings needs a
+restart (a `SIGHUP` that sees one logs a warning); a per-client `[[client]].audit_args`
+override reloads on `SIGHUP` and takes effect on that client's next request. Free-form arguments are
 not inspected: a password inside a `bash` `command` or an `osascript` `script` (AppleScript
 `keystroke`), a token in a `url` query string or `user:pass@` part, keys sent with `key`
 `press`, a secret in a name/content pair (`{"name": "password", "content": …}`) or in a

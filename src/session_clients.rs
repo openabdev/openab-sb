@@ -83,6 +83,8 @@ pub struct SessionClientRecord {
     pub created_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_args: Option<bool>,
 }
 
 impl SessionClientRecord {
@@ -111,7 +113,7 @@ impl SessionClientRecord {
                 manage_rooms: false,
                 provision_session_clients: false,
                 max_inflight: None,
-                audit_args: None,
+                audit_args: self.audit_args,
             },
             token,
             session_room: Some(self.room.clone()),
@@ -222,6 +224,7 @@ impl SessionClientStore {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create(
         &self,
         client_name: String,
@@ -230,6 +233,7 @@ impl SessionClientStore {
         token_sha256: String,
         session_id: Option<String>,
         expires_at: Option<u64>,
+        audit_args: Option<bool>,
     ) -> std::result::Result<SessionClientRecord, CreateSessionClientError> {
         let mut guard = self.inner.lock();
         if guard.data.clients.contains_key(&client_name) {
@@ -245,6 +249,7 @@ impl SessionClientStore {
             token_sha256,
             created_at,
             expires_at,
+            audit_args,
         };
         guard
             .data
@@ -425,6 +430,7 @@ mod tests {
                 verifier.clone(),
                 Some("sess-id-1".to_owned()),
                 None,
+                None,
             )
             .unwrap();
         assert_eq!(rec.client_name, "sess-1");
@@ -446,6 +452,7 @@ mod tests {
                     instance_id: "static".to_owned()
                 },
                 verifier,
+                None,
                 None,
                 None,
             ),
@@ -488,6 +495,7 @@ mod tests {
                     instance_id: "static".to_owned(),
                 },
                 verifier,
+                None,
                 None,
                 None,
             )
@@ -577,6 +585,7 @@ mod tests {
             token_sha256: Verifier::of_secret("t1").render(),
             created_at: 100,
             expires_at: None,
+            audit_args: None,
         };
         assert!(!rec_no_exp.is_expired_at(100));
         assert!(!rec_no_exp.is_expired_at(u64::MAX));
@@ -598,6 +607,51 @@ mod tests {
         let caller = c2.resolve(None).unwrap();
         assert!(!caller.is_expired_at(199));
         assert!(caller.is_expired_at(200));
+    }
+
+    #[test]
+    fn record_audit_args_propagates_and_deserializes_backward_compatibly() {
+        let dir = std::env::temp_dir().join(format!("oab-sc-audit-args-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("session-clients.json");
+
+        let store = SessionClientStore::open(Some(&path)).unwrap();
+        let verifier = Verifier::of_secret("t-suppressed").render();
+        let rec = store
+            .create(
+                "sess-suppressed".to_owned(),
+                "ops".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "static".to_owned(),
+                },
+                verifier,
+                None,
+                None,
+                Some(false),
+            )
+            .unwrap();
+        assert_eq!(rec.audit_args, Some(false));
+        assert_eq!(rec.to_client().unwrap().principal.audit_args, Some(false));
+
+        // Re-open from disk preserves audit_args.
+        let reopened = SessionClientStore::open(Some(&path)).unwrap();
+        let clients = reopened.clients();
+        assert_eq!(clients.len(), 1);
+        assert_eq!(clients[0].principal.audit_args, Some(false));
+
+        // Legacy record JSON without audit_args field deserializes as None.
+        let legacy_json = serde_json::json!({
+            "client_name": "legacy",
+            "room": "ops",
+            "token_sha256": Verifier::of_secret("t-legacy").render(),
+            "created_at": 100
+        });
+        let legacy: SessionClientRecord = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.audit_args, None);
+        assert_eq!(legacy.to_client().unwrap().principal.audit_args, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

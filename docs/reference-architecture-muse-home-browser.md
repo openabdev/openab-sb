@@ -250,16 +250,30 @@ address, and open a site the profile is logged in to.
 
 ### Tailnet ACL fence
 
-Muse's VM joins the tailnet by interactive owner approval (without `--auth-key`), so it is a
-**user-owned node**, not a `tag:`-owned node. Tailnet ACLs that match `tag:...` will not match
-it, and permissive user-level rules (such as `autogroup:member` → `*:*`) would let the Muse VM
-reach other hosts on the tailnet. Muse's own `api_hosts` allowlist and credential scope are
-Muse-side controls only.
+Tailscale `grants` and `acls` are **additive allow-only**: there are no deny rules, so adding a
+narrow `grants` entry for `muse-vm` **cannot revoke** broader user or autogroup rules that already
+match the node's owning user (such as `autogroup:member` → `*:*`).
 
-Fence the Muse node in the tailnet policy file so it can reach **only** the switchboard host on
-TCP port `443` (replace `<muse-node-ip>` / `<sb-host-ip>` or use `hosts` aliases, and verify the
-effective policy in the Tailscale Admin Console — reading/applying the live tailnet policy
-requires a tailnet admin):
+Because Muse's VM joins the tailnet by interactive owner approval (without `--auth-key`), it is
+a **user-owned node**, not a `tag:`-owned node. Tailnet ACLs that match `tag:...` will not match
+it, and any permissive rule matching its owning user will continue to grant the Muse VM access to
+other hosts on the tailnet. Muse's own `api_hosts` allowlist and credential scope are Muse-side
+controls only.
+
+To actually fence the Muse node so it can reach **only** the switchboard host on TCP port `443`,
+use one of these concrete migration paths alongside the narrow grant below:
+
+1. **Dedicated Tailscale user for Muse (recommended):** enroll the Muse VM under a dedicated
+   Tailscale user that is excluded from broad `autogroup:member` / personal-user rules and
+   appears only in the `muse-vm` → `openab-sb` `tcp:443` grant.
+2. **Replace broad user/autogroup rules with explicit device/host rules:** remove or narrow
+   `autogroup:member` → `*:*` (and any wildcard rule covering your personal user) in the tailnet
+   policy file, and enumerate explicit `hosts`, `tag:`, or `group:` rules so the user-owned
+   `muse-vm` node matches only the `openab-sb` `tcp:443` grant.
+
+Replace `<muse-node-ip>` / `<sb-host-ip>` (or use `hosts` aliases) and verify the effective
+policy in the Tailscale Admin Console (reading/applying the live tailnet policy requires a
+tailnet admin):
 
 ```jsonc
 {
@@ -277,9 +291,8 @@ requires a tailnet admin):
 }
 ```
 
-Ensure no broader `acls` or `grants` rule grants `muse-vm` (or its owning user, if shared) access
-to other tailnet peers or ports. Note that `tailscale serve --https=443` must be used on the
-switchboard host if the stock Muse template (port 443 only) is used.
+Note that `tailscale serve --https=443` must be used on the switchboard host if the stock Muse
+template (port 443 only) is used.
 
 ## Trust and risk
 

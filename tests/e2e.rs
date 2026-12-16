@@ -2002,12 +2002,75 @@ async fn per_client_audit_args_overrides_global_setting() {
         .iter()
         .find(|l| l["principal"] == "muse")
         .expect("muse call missing from audit log");
-    assert_eq!(muse_line["args"], Value::Null, "{muse_line}");
+    assert_eq!(muse_line.get("args"), Some(&Value::Null), "{muse_line}");
     let pty_line = calls
         .iter()
         .find(|l| l["principal"] == "pty")
         .expect("pty call missing from audit log");
     assert!(pty_line["args"].is_string(), "{pty_line}");
+}
+
+#[tokio::test]
+async fn per_client_audit_args_true_overrides_global_false() {
+    let path = std::env::temp_dir().join(format!(
+        "openab-sb-e2e-client-audit-true-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let extra_client = format!(
+        "[[client]]\nname = \"auditor\"\ntoken_sha256 = \"{}\"\n         default_computer = \"default\"\n         computers = {{ default = [\"sys_info\"] }}\n         audit_args = true\n",
+        verifier("auditor-tok"),
+    );
+    let text = config_text("audit_args = false", &extra_client);
+    let sb = start_audited(&text, Some(&path)).await;
+    let _vm = fake_vm(sb.addr, VM_SECRET, "fake-vm").await.unwrap();
+    sb.wait_for_vm("fake-vm").await;
+
+    let auditor_reply = sb
+        .call(
+            "auditor-tok",
+            json!(1),
+            "sys_info",
+            json!({ "probe": "logged-override" }),
+        )
+        .await;
+    assert_eq!(auditor_reply["result"]["isError"], false, "{auditor_reply}");
+
+    let pty_reply = sb
+        .call(
+            PTY_TOKEN,
+            json!(2),
+            "sys_info",
+            json!({ "probe": "suppressed-global" }),
+        )
+        .await;
+    assert_eq!(pty_reply["result"]["isError"], false, "{pty_reply}");
+
+    let log_text = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        log_text.contains("logged-override"),
+        "auditor args missing from audit log: {log_text}"
+    );
+    assert!(
+        !log_text.contains("suppressed-global"),
+        "pty args leaked into audit log when global audit_args = false: {log_text}"
+    );
+    let calls: Vec<Value> = log_text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|l| l["event"] == "call")
+        .collect();
+    let auditor_line = calls
+        .iter()
+        .find(|l| l["principal"] == "auditor")
+        .expect("auditor call missing from audit log");
+    assert!(auditor_line["args"].is_string(), "{auditor_line}");
+    let pty_line = calls
+        .iter()
+        .find(|l| l["principal"] == "pty")
+        .expect("pty call missing from audit log");
+    assert_eq!(pty_line.get("args"), Some(&Value::Null), "{pty_line}");
 }
 
 #[tokio::test]
@@ -2075,19 +2138,24 @@ async fn rotating_client_token_on_reload_rejects_old_and_accepts_new() {
     let rotated = config_text("", "").replace(&verifier(CONNECT_TOKEN), &verifier("connect-next"));
     sb.reload(&rotated);
 
-    // Give the SIGHUP handler a brief moment to swap Auth.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let (old_status, _) = sb
-        .rpc(
-            CONNECT_TOKEN,
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
-        )
-        .await;
-    assert_eq!(
-        old_status, 401,
-        "old client token must stop working after SIGHUP"
-    );
+    // Poll until the SIGHUP handler swaps Auth and rejects the old token.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let (old_status, _) = sb
+            .rpc(
+                CONNECT_TOKEN,
+                json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            )
+            .await;
+        if old_status == 401 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "old client token must stop working after SIGHUP (last status={old_status})"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 
     let after = sb
         .call("connect-next", json!(3), "sys_info", json!({}))
