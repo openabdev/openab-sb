@@ -501,7 +501,7 @@ impl Mcp {
         };
 
         let started = Instant::now();
-        let audit_args = self.audit.args(arguments);
+        let audit_args = self.audit.args_for(arguments, who.audit_args);
         let record = |outcome: &str, code: Option<i64>, bytes: usize| {
             self.audit.event(
                 "call",

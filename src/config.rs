@@ -105,6 +105,8 @@ struct RawClient {
     #[serde(default)]
     provision_session_clients: bool,
     max_inflight: Option<usize>,
+    /// Optional per-client override for global `audit_args`.
+    audit_args: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -259,6 +261,8 @@ pub struct Principal {
     /// This caller's in-flight cap on one computer. `None` = half the live
     /// socket's `max_inflight`, rounded up.
     pub max_inflight: Option<usize>,
+    /// Optional per-caller override for global `audit_args`.
+    pub audit_args: Option<bool>,
 }
 
 impl Principal {
@@ -278,6 +282,7 @@ impl Principal {
                     manage_rooms: self.manage_rooms,
                     provision_session_clients: self.provision_session_clients,
                     max_inflight: self.max_inflight,
+                    audit_args: self.audit_args,
                     wildcard: self.computers.is_any(),
                     client_token: None,
                     is_session: false,
@@ -296,6 +301,7 @@ impl Principal {
                         manage_rooms: self.manage_rooms,
                         provision_session_clients: self.provision_session_clients,
                         max_inflight: self.max_inflight,
+                        audit_args: self.audit_args,
                         wildcard: self.computers.is_any(),
                         client_token: None,
                         is_session: false,
@@ -311,6 +317,7 @@ impl Principal {
                     manage_rooms: self.manage_rooms,
                     provision_session_clients: self.provision_session_clients,
                     max_inflight: self.max_inflight,
+                    audit_args: self.audit_args,
                     wildcard: false,
                     client_token: None,
                     is_session: false,
@@ -333,6 +340,8 @@ pub struct Caller {
     pub manage_rooms: bool,
     pub provision_session_clients: bool,
     pub max_inflight: Option<usize>,
+    /// Optional per-caller override for global `audit_args`.
+    pub audit_args: Option<bool>,
     /// The principal's `computers` is `"*"`.
     pub wildcard: bool,
     /// For `[[client]]` requests, the token verifier that authenticated the
@@ -665,6 +674,7 @@ impl Config {
                     manage_rooms: c.manage_rooms,
                     provision_session_clients: c.provision_session_clients,
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
+                    audit_args: c.audit_args,
                 },
                 token,
                 session_room: None,
@@ -747,6 +757,7 @@ impl Config {
                     manage_rooms: false,
                     provision_session_clients: false,
                     max_inflight: in_flight_cap(p.max_inflight, &owner)?,
+                    audit_args: None,
                 },
                 url: p.url,
                 secret_file: expand_home(&p.secret_file),
@@ -1736,5 +1747,43 @@ rooms = ["ops"]
         );
         let err = Config::parse(&bad).unwrap_err().to_string();
         assert!(err.contains("provision_rooms"), "unexpected err: {err}");
+    }
+
+    #[test]
+    fn per_client_audit_args_parses_and_propagates_to_caller() {
+        let text = format!(
+            r#"[[computer]]
+name = "mac-1"
+secret_sha256 = "{}"
+[[client]]
+name = "muse"
+token_sha256 = "{}"
+computers = {{ mac-1 = ["browser_navigate"] }}
+audit_args = false
+[[client]]
+name = "agent"
+token_sha256 = "{}"
+computers = {{ mac-1 = ["*"] }}
+"#,
+            v("mac"),
+            v("muse"),
+            v("agent"),
+        );
+        let c = Config::parse(&text).unwrap();
+        assert!(c.audit_args);
+        let muse = c
+            .auth
+            .client_for("muse")
+            .unwrap()
+            .resolve(Some("mac-1"))
+            .unwrap();
+        assert_eq!(muse.audit_args, Some(false));
+        let agent = c
+            .auth
+            .client_for("agent")
+            .unwrap()
+            .resolve(Some("mac-1"))
+            .unwrap();
+        assert_eq!(agent.audit_args, None);
     }
 }

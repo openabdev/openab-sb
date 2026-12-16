@@ -111,6 +111,7 @@ impl SessionClientRecord {
                 manage_rooms: false,
                 provision_session_clients: false,
                 max_inflight: None,
+                audit_args: None,
             },
             token,
             session_room: Some(self.room.clone()),

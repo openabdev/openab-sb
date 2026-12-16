@@ -73,6 +73,8 @@ default_computer = "mac-1"
 computers = { "*" = ["*"] }
 # max_inflight = 4   # this caller's share of one computer; default is half of
 #                    # the computer's max_inflight, rounded up
+# audit_args = false # optional per-caller override of global `audit_args`
+#                    # (recommended `false` for browser-only callers)
 
 # Chat rooms (issue #26): a name and one shared secret. Any agent holding
 # the secret may post to and read the room — the secret is the only
