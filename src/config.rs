@@ -1931,5 +1931,18 @@ computers = {{ mac-1 = ["*"] }}
         );
         let tag_err = Config::parse(&tag).unwrap_err().to_string();
         assert!(tag_err.contains("WhoIs"), "unexpected tag err: {tag_err}");
+
+        for extra in [
+            "manage_rooms = true",
+            "provision_session_clients = true",
+            "manage_rooms = true\nprovision_session_clients = true",
+        ] {
+            let combo = format!("{ok}{extra}\n");
+            let combo_err = Config::parse(&combo).unwrap_err().to_string();
+            assert!(
+                combo_err.contains("require_user cannot be combined with manage_rooms or provision_session_clients"),
+                "unexpected combo err for {extra:?}: {combo_err}"
+            );
+        }
     }
 }
