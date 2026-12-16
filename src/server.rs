@@ -438,6 +438,33 @@ async fn post_mcp_for(
     mcp_request(app, addr, headers, Some(computer), raw_query, body).await
 }
 
+/// Verify `Tailscale-User-Login` (exact case-sensitive match after trim; multi-value headers rejected).
+fn check_tailscale_identity(
+    headers: &HeaderMap,
+    require_user: Option<&str>,
+    _require_tag: Option<&str>,
+) -> Result<(), &'static str> {
+    if let Some(expected_user) = require_user {
+        let mut values = headers.get_all("tailscale-user-login").iter();
+        let Some(first) = values.next() else {
+            return Err("missing Tailscale-User-Login");
+        };
+        if values.next().is_some() {
+            return Err("ambiguous Tailscale-User-Login");
+        }
+        let actual = first
+            .to_str()
+            .ok()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("missing Tailscale-User-Login")?;
+        if actual != expected_user {
+            return Err("Tailscale-User-Login mismatch");
+        }
+    }
+    Ok(())
+}
+
 async fn mcp_request(
     app: App,
     addr: SocketAddr,
@@ -454,6 +481,21 @@ async fn mcp_request(
         );
         return unauthorized();
     };
+    if let Err(reason) = check_tailscale_identity(
+        &headers,
+        client.require_user.as_deref(),
+        client.require_tag.as_deref(),
+    ) {
+        app.audit.auth_failure(
+            "client_tailscale_identity_denied",
+            json!({
+                "principal": client.principal.name,
+                "peer": peer_label(addr, &headers),
+                "reason": reason,
+            }),
+        );
+        return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
+    }
     // 2. The computer, against this caller's allowlist.
     if computer.is_some() && client.is_session_client() {
         return (
@@ -566,13 +608,29 @@ async fn computers(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
 ) -> Response {
-    let Some(principal) = app.principal(&headers) else {
+    let Some(client) = app.client(&headers) else {
         app.audit.auth_failure(
             "client_auth_fail",
             json!({ "peer": peer_label(addr, &headers) }),
         );
         return unauthorized();
     };
+    if let Err(reason) = check_tailscale_identity(
+        &headers,
+        client.require_user.as_deref(),
+        client.require_tag.as_deref(),
+    ) {
+        app.audit.auth_failure(
+            "client_tailscale_identity_denied",
+            json!({
+                "principal": client.principal.name,
+                "peer": peer_label(addr, &headers),
+                "reason": reason,
+            }),
+        );
+        return (StatusCode::FORBIDDEN, "forbidden\n").into_response();
+    }
+    let principal = client.principal;
     let hub = &app.mcp.hub;
     let list: Vec<Value> = app
         .reachable(&principal)
@@ -3821,5 +3879,59 @@ rooms = ["ops"]
         assert!(app2.session_clients.get("sess-r5-4").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_tailscale_identity_enforces_user_and_fails_closed() {
+        let mut h = HeaderMap::new();
+        assert!(check_tailscale_identity(&h, None, None).is_ok());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("missing Tailscale-User-Login")
+        );
+        h.insert("tailscale-user-login", "bob@example.com".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("Tailscale-User-Login mismatch")
+        );
+        h.insert("tailscale-user-login", "alice@example.com".parse().unwrap());
+        assert!(check_tailscale_identity(&h, Some("alice@example.com"), None).is_ok());
+
+        // Case-sensitive
+        h.insert("tailscale-user-login", "Alice@example.com".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("Tailscale-User-Login mismatch")
+        );
+
+        // Trim + empty
+        h.insert(
+            "tailscale-user-login",
+            "  alice@example.com  ".parse().unwrap(),
+        );
+        assert!(check_tailscale_identity(&h, Some("alice@example.com"), None).is_ok());
+        h.insert("tailscale-user-login", "   ".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("missing Tailscale-User-Login")
+        );
+
+        // Non-UTF-8
+        h.insert(
+            "tailscale-user-login",
+            axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("missing Tailscale-User-Login")
+        );
+
+        // Multi-value rejected as ambiguous
+        h.insert("tailscale-user-login", "alice@example.com".parse().unwrap());
+        h.append("tailscale-user-login", "bob@example.com".parse().unwrap());
+        assert_eq!(
+            check_tailscale_identity(&h, Some("alice@example.com"), None),
+            Err("ambiguous Tailscale-User-Login")
+        );
     }
 }

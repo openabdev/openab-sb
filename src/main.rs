@@ -249,6 +249,7 @@ async fn serve(path: PathBuf) -> Result<()> {
     {
         let app = app.clone();
         let path = path.clone();
+        let bound_listen = config.listen;
         let running_audit = (
             config.audit_path.clone(),
             config.audit_args,
@@ -279,6 +280,13 @@ async fn serve(path: PathBuf) -> Result<()> {
                                 "room_cursors_path changed; keeping the old cursor and session-clients files until a \
                                  restart"
                             );
+                        }
+                        if !reload_permits_auth(bound_listen, &fresh.auth) {
+                            tracing::error!(
+                                "reload rejected: require_user requires a loopback bound listener; \
+                                 keeping the old credentials"
+                            );
+                            continue;
                         }
                         let auth = fresh.auth;
                         app.reload_auth(auth, &fresh.pty_attach);
@@ -336,8 +344,13 @@ fn unpersisted_room_cursors_note(config: &Config) -> Option<&'static str> {
     )
 }
 
+fn reload_permits_auth(bound_listen: std::net::SocketAddr, auth: &openab_sb::config::Auth) -> bool {
+    bound_listen.ip().is_loopback() || !auth.any_require_user()
+}
+
 #[cfg(test)]
 mod tests {
+    use super::reload_permits_auth;
     use super::*;
 
     #[test]
@@ -364,5 +377,23 @@ rooms = [\"ops\"]
         ))
         .unwrap();
         assert!(unpersisted_room_cursors_note(&with_path).is_none());
+    }
+
+    #[test]
+    fn reload_rejects_require_user_on_non_loopback_bound_listener() {
+        let tok1 = openab_sb::auth::Verifier::of_secret("t1").render();
+        let tok2 = openab_sb::auth::Verifier::of_secret("t2").render();
+        let cfg = openab_sb::config::Config::parse(&format!(
+            "listen = \"127.0.0.1:0\"\n             [[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{tok1}\"\n             [[client]]\nname = \"c1\"\ntoken_sha256 = \"{tok2}\"\nrooms = [\"ops\"]\nrequire_user = \"alice@example.com\"\n"
+        ))
+        .unwrap();
+        assert!(!reload_permits_auth(
+            "0.0.0.0:8796".parse().unwrap(),
+            &cfg.auth
+        ));
+        assert!(reload_permits_auth(
+            "127.0.0.1:8796".parse().unwrap(),
+            &cfg.auth
+        ));
     }
 }
