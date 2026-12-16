@@ -62,8 +62,10 @@ default_computer = "mac-1"
 computers = { mac-1 = ["sys_info", "screenshot", "mouse", "key"], muse-vm = ["sys_info"] }
 # rooms = ["ops"]   # optional: grant native MCP room tools (`room_send`, `room_fetch`, `room_poll`)
 #                   # A room-only client may omit `computers` when `rooms` is set.
-# require_user = "alice@example.com"  # optional: bind northbound calls to Tailscale-User-Login
+# require_user = "alice@example.com"  # optional: bind /mcp, /mcp/{computer}, /computers to Tailscale-User-Login
+#                                     # (case-sensitive after trim; multi-value/empty/non-UTF-8 fail closed).
 #                                     # Requires loopback `listen` behind `tailscale serve` (not cloudflared/direct-bind).
+#                                     # Cannot be combined with `manage_rooms` or `provision_session_clients`.
 #                                     # `require_tag` is reserved/unsupported (rejected at config load).
 
 # `"*"` is every computer, including ones configured later: for the owner only.

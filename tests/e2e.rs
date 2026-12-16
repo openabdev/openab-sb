@@ -2216,7 +2216,7 @@ async fn require_user_enforced_on_mcp_and_computers_with_audit() {
         .unwrap();
     assert_eq!(comp_ok.status().as_u16(), 200);
 
-    // 3. POST /mcp: mismatched -> 403.
+    // 3. POST /mcp: mismatched -> 403, matching -> not 403 (reaches MCP/offline 503), unknown computer with wrong user -> 403 before 404.
     let mcp_denied = sb
         .http
         .post(format!("http://{}/mcp", sb.addr))
@@ -2228,13 +2228,46 @@ async fn require_user_enforced_on_mcp_and_computers_with_audit() {
         .unwrap();
     assert_eq!(mcp_denied.status().as_u16(), 403);
 
+    let mcp_unknown_comp_denied = sb
+        .http
+        .post(format!("http://{}/mcp/nonexistent", sb.addr))
+        .bearer_auth("tbac-caller")
+        .header("Tailscale-User-Login", "bob@example.com")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_unknown_comp_denied.status().as_u16(), 403);
+
+    let mcp_ok = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth("tbac-caller")
+        .header("Tailscale-User-Login", "alice@example.com")
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(mcp_ok.status().as_u16(), 403);
+
     let audit_text = std::fs::read_to_string(&audit_path).unwrap();
-    let denied_count = audit_text
-        .lines()
-        .filter(|l| l.contains("client_tailscale_identity_denied"))
-        .count();
     assert!(
-        denied_count >= 3,
-        "expected >=3 client_tailscale_identity_denied audit lines, got {denied_count}: {audit_text}"
+        !audit_text.contains("tbac-caller"),
+        "token leaked into audit: {audit_text}"
     );
+    let denied_lines: Vec<serde_json::Value> = audit_text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["event"] == "client_tailscale_identity_denied")
+        .collect();
+    assert!(
+        denied_lines.len() >= 4,
+        "expected >=4 denied lines, got {}: {audit_text}",
+        denied_lines.len()
+    );
+    for entry in &denied_lines {
+        assert_eq!(entry["principal"], "c1-client");
+        assert!(entry["peer"].is_string());
+        assert!(entry["reason"].is_string());
+    }
 }

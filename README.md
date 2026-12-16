@@ -651,7 +651,7 @@ number of computers — so a v1 client, whose `tools = [...]` maps to a named gr
 
 ## Trust
 
-- **`require_user` (Tailscale Serve only)**: setting `require_user = "alice@example.com"` on a `[[client]]` binds northbound `POST /mcp` / `GET /computers` calls to `Tailscale-User-Login` (partial #20: user-login binding behind `tailscale serve` only; no tag binding, no node binding, no WhoIs, no identity-attribution audit yet; `require_tag` is rejected at config load). It requires a loopback `listen` address behind `tailscale serve` — `cloudflared` or other non-Serve loopback tunnels are NOT valid fronts, direct sidecar port `:8790` access must be ACL-blocked, and local processes on the same host are inside the trust boundary.
+- **`require_user` (Tailscale Serve only)**: setting `require_user = "alice@example.com"` on a `[[client]]` binds `/mcp`, `/mcp/{computer}`, and `/computers` calls to `Tailscale-User-Login` (exact case-sensitive match after trim; multi-value, empty, and non-UTF-8 headers fail closed; cannot be combined with `manage_rooms` or `provision_session_clients`; partial #20: user-login binding behind `tailscale serve` only; no tag binding, no node binding, no WhoIs, no identity-attribution audit yet; `require_tag` is rejected at config load). It requires a loopback `listen` address behind `tailscale serve` — `cloudflared` or other non-Serve loopback tunnels are NOT valid fronts, direct sidecar port `:8790` access must be ACL-blocked, and local processes on the same host are inside the trust boundary.
 
 The switchboard holds credentials for both sides and can make any attached computer do
 anything its tools allow. Run it only on a machine you trust. It stores only `sha256:`

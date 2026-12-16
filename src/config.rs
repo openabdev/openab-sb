@@ -386,7 +386,7 @@ pub struct Client {
     pub expires_at: Option<u64>,
     /// Session identifier recorded at provisioning time (#63).
     pub session_id: Option<String>,
-    /// Optional Tailscale user login (`Tailscale-User-Login`) required for northbound calls (#20).
+    /// Optional Tailscale user login (`Tailscale-User-Login`) required for `/mcp`, `/mcp/{computer}`, and `/computers` (#20).
     pub require_user: Option<String>,
     /// Reserved/unsupported: `require_tag` is rejected at config load (requires LocalAPI WhoIs).
     pub require_tag: Option<String>,
@@ -699,6 +699,11 @@ impl Config {
                         if !listen.ip().is_loopback() {
                             anyhow::bail!(
                                 "{owner}: require_user requires a loopback listen address behind tailscale serve (direct-bind cannot trust Tailscale-User-Login headers)"
+                            );
+                        }
+                        if c.manage_rooms || c.provision_session_clients {
+                            anyhow::bail!(
+                                "{owner}: require_user cannot be combined with manage_rooms or provision_session_clients"
                             );
                         }
                         Some(trimmed)
@@ -1889,6 +1894,9 @@ computers = {{ mac-1 = ["*"] }}
         assert_eq!(cfg.auth.computers.len(), 1);
         assert_eq!(cfg.auth.chat_rooms.len(), 1);
         assert_eq!(cfg.auth.clients.len(), 1);
+    }
+
+    #[test]
     fn require_user_requires_loopback_and_non_empty_and_rejects_require_tag() {
         let tok1 = Verifier::of_secret("tok1").render();
         let tok2 = Verifier::of_secret("tok2").render();
@@ -1921,6 +1929,7 @@ computers = {{ mac-1 = ["*"] }}
             "require_user = \"alice@example.com\"",
             "require_tag = \"tag:grok\"",
         );
-        assert!(Config::parse(&tag).is_err());
+        let tag_err = Config::parse(&tag).unwrap_err().to_string();
+        assert!(tag_err.contains("WhoIs"), "unexpected tag err: {tag_err}");
     }
 }
