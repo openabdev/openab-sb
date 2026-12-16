@@ -1735,6 +1735,7 @@ async fn session_clients_create(
         token_sha256,
         req.session_id.clone(),
         resolved_expires_at,
+        caller.principal.audit_args,
     ) {
         Ok(rec) => rec,
         Err(CreateSessionClientError::AlreadyExists) => {
@@ -3165,6 +3166,7 @@ manage_rooms = true
                 verifier,
                 None,
                 None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3245,6 +3247,7 @@ provision_session_clients = true
                 verifier,
                 None,
                 None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3317,6 +3320,7 @@ provision_session_clients = true
                 "ops".to_owned(),
                 app.chat.room_identity("ops").unwrap(),
                 verifier,
+                None,
                 None,
                 None,
             )
@@ -3475,6 +3479,7 @@ provision_session_clients = {provision}
                 existing_verifier,
                 None,
                 None,
+                None,
             )
             .unwrap();
         app.auth
@@ -3618,6 +3623,7 @@ provision_session_clients = true
                 verifier,
                 None,
                 None,
+                None,
             )
             .unwrap();
         app.auth.write().clients.push(rec.to_client().unwrap());
@@ -3682,6 +3688,7 @@ provision_session_clients = true
                 "rt-r5-3".to_owned(),
                 app.chat.room_identity("rt-r5-3").unwrap(),
                 Verifier::of_secret(token).render(),
+                None,
                 None,
                 None,
             )
@@ -3759,6 +3766,7 @@ provision_session_clients = true
                 "ops".to_owned(),
                 app.chat.room_identity("ops").unwrap(),
                 Verifier::of_secret(token).render(),
+                None,
                 None,
                 None,
             )

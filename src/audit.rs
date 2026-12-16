@@ -194,7 +194,18 @@ impl Audit {
 
     /// Render call arguments for the audit line, or `None` when disabled.
     pub fn args(&self, arguments: Option<&Value>) -> Option<String> {
-        if !self.log_args {
+        self.args_for(arguments, None)
+    }
+
+    /// Render call arguments for the audit line, honoring an optional per-caller
+    /// `audit_args` override (`Some(false)` suppresses arguments even when global
+    /// `audit_args` is `true`; `Some(true)` enables them when global is `false`).
+    pub fn args_for(
+        &self,
+        arguments: Option<&Value>,
+        client_override: Option<bool>,
+    ) -> Option<String> {
+        if !client_override.unwrap_or(self.log_args) {
             return None;
         }
         let text = arguments
@@ -454,6 +465,18 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         let _ = std::fs::remove_file(&path);
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn args_for_honors_per_client_override() {
+        let global_on = Audit::with_sink(Box::new(std::io::sink()), true);
+        let global_off = Audit::with_sink(Box::new(std::io::sink()), false);
+        let sample = json!({ "url": "https://example.com", "text": "secret" });
+
+        assert!(global_on.args_for(Some(&sample), None).is_some());
+        assert!(global_on.args_for(Some(&sample), Some(false)).is_none());
+        assert!(global_off.args_for(Some(&sample), None).is_none());
+        assert!(global_off.args_for(Some(&sample), Some(true)).is_some());
     }
 
     #[test]

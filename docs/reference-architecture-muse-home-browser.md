@@ -141,12 +141,17 @@ computers = { mac-1 = [
   "browser_take_screenshot", "browser_console_messages", "browser_resize",
 ] }
 max_inflight = 2
+audit_args = false
 ```
 
 The list above is the OpenAB Computer `desktop` browser set
 (`ToolProfile.desktopBrowserTools`) plus `sys_info`. Trim it further if the task allows.
-Deliberately **absent**: `mouse`, `key`, `osascript`, `exec*`, `screenshot` of the whole
-desktop. Then `openab-sb check -c openab-sb.toml` and `openab-sb serve -c openab-sb.toml`.
+Deliberately **absent**: `mouse`, `key`, `osascript`, `exec*`, and whole-desktop `screenshot`
+(the 2026-10-26 PoC included `screenshot`, which exposes notifications, menu bar, and other
+windows outside the browser; browser-only callers should use `browser_take_screenshot` instead).
+Setting `audit_args = false` on the `muse` `[[client]]` overrides global `audit_args = true` so
+text typed or filled into browser forms is not written to `audit.jsonl`. Then
+`openab-sb check -c openab-sb.toml` and `openab-sb serve -c openab-sb.toml`.
 Put TLS in front — see [Exposing the switchboard](#exposing-the-switchboard).
 
 ### 2. Mac mini
@@ -169,6 +174,23 @@ computer, which is why the switchboard allowlist above is what keeps Muse to the
 
 With the packaged installer, put the URL, secret and profile in
 `~/.config/oab-instance-mcp/switchboard.{url,secret,profile}` and re-run the installer.
+
+#### Dedicated browser profile
+
+Use a **dedicated persistent Playwright profile** for lent browser sessions that need a
+pre-authenticated site, or Playwright MCP's **`--isolated` (throwaway) mode** when no login is
+needed. Never point Playwright MCP at your daily Chrome/Chromium profile.
+
+To create and seed a dedicated persistent profile on the Mac mini:
+
+1. Pick a dedicated directory outside your daily browser data, e.g.
+   `~/.config/openab-pw-mcp/profile-muse` (mode `0700`).
+2. Launch Playwright's Chromium interactively once with `--user-data-dir ~/.config/openab-pw-mcp/profile-muse`
+   and sign in **only** to the site(s) the task needs, then quit Chromium so the profile lock is
+   released.
+3. Configure the Playwright MCP upstream (`poc/pw-mcp`) to pass
+   `--user-data-dir ~/.config/openab-pw-mcp/profile-muse` (or `--isolated` for a clean,
+   non-persistent session per browser context).
 
 ### 3. Muse
 
@@ -226,6 +248,76 @@ address, and open a site the profile is logged in to.
   tokens, rotate with `SIGHUP`, and keep the allowlist narrow.
 - If Muse only reaches approved addresses, that address is the switchboard's front.
 
+### Tailnet ACL fence
+
+Tailscale `grants` and `acls` are **additive allow-only**: there are no deny rules, so adding a
+narrow `grants` entry for `muse-vm` **cannot revoke** broader user or autogroup rules that already
+match the node's owning user (such as `autogroup:member` → `*:*`).
+
+Because Muse's VM joins the tailnet by interactive owner approval (without `--auth-key`), it is
+a **user-owned node**, not a `tag:`-owned node. Tailnet ACLs that match `tag:...` will not match
+it, and any permissive rule matching its owning user will continue to grant the Muse VM access to
+other hosts on the tailnet. Muse's own `api_hosts` allowlist and credential scope are Muse-side
+controls only.
+
+To actually fence the Muse node so it can reach **only** the switchboard host on TCP port `443`,
+apply **Path 2** (or cross-tailnet node sharing to a separate tailnet) alongside the narrow grant
+below; **Path 1** is administrative hygiene on top of that rewrite, not a standalone fence:
+
+1. **Dedicated Tailscale user for Muse (administrative hygiene, not standalone):** enroll the
+   Muse VM under a dedicated Tailscale user. Because every direct member of a tailnet belongs to
+   `autogroup:member` and Tailscale ACLs have no negative selector to exclude a user from
+   `autogroup:member`, a dedicated user **still matches any broad `autogroup:member` rule**
+   (such as `autogroup:member` → `*:*`). Path 1 therefore **only takes effect together with
+   Path 2's policy rewrite** (replacing `autogroup:member` with a custom `group:` that
+   omits the Muse user) or by placing the Muse VM in a separate tailnet with cross-tailnet node
+   sharing. Combined with Path 2, a dedicated user keeps the Muse node's identity and blast
+   radius separated from your personal user.
+2. **Replace broad user/autogroup rules with explicit device/host/group rules (required on a
+   shared tailnet):** remove or narrow `autogroup:member` → `*:*` (and any wildcard rule
+   covering the Muse node's owning user) in the tailnet policy file, and enumerate explicit
+   `hosts`, `tag:`, or `group:` rules (omitting the Muse user) so the user-owned `muse-vm`
+   node matches only the `openab-sb` `tcp:443` grant.
+
+Replace the placeholder `hosts` IPs (`100.x.y.z/32`, `100.a.b.c/32`, `100.c.d.e/32`) and
+`<muse-user@example.com>` with real values—in particular, instantiate `other-peer` with a real
+non-switchboard tailnet peer so the negative `deny` assertions actually validate isolation—and
+verify the effective policy (including the `tests` assertions) in the Tailscale Admin Console
+(reading/applying the live tailnet policy requires a tailnet admin):
+
+```jsonc
+{
+  "hosts": {
+    "muse-vm": "100.x.y.z/32",
+    "openab-sb": "100.a.b.c/32",
+    "other-peer": "100.c.d.e/32"
+  },
+  "grants": [
+    {
+      "src": ["muse-vm"],
+      "dst": ["openab-sb"],
+      "ip": ["tcp:443"]
+    }
+  ],
+  "tests": [
+    {
+      "src": "muse-vm",
+      "proto": "tcp",
+      "accept": ["openab-sb:443"],
+      "deny": ["openab-sb:22", "other-peer:443", "other-peer:22"]
+    },
+    {
+      "src": "<muse-user@example.com>",
+      "proto": "tcp",
+      "deny": ["other-peer:443", "other-peer:22"]
+    }
+  ]
+}
+```
+
+Note that `tailscale serve --https=443` must be used on the switchboard host if the stock Muse
+template (port 443 only) is used.
+
 ## Trust and risk
 
 - **The browser profile is lent whole.** Muse can act as any account logged in to that
@@ -264,6 +356,11 @@ address, and open a site the profile is logged in to.
   sessions Muse's own browser presents.
 - **Public front untested.** Only the tailnet route was exercised. Whether Muse accepts a
   Cloudflare certificate was not tested, and a public host would need a new registered connection.
+- **Live detach & live Muse key rotation.** At the switchboard boundary, detaching the computer
+  mid-session (`offline_computer_after_detach_returns_text_error_without_dropping_connector`) and
+  rotating a `[[client]]` token via direct `reload_auth` (`rotating_client_token_on_reload_rejects_old_and_accepts_new`)
+  are covered in `tests/e2e.rs` (real `SIGHUP` signal handling is deferred to `#100`); exercising
+  both end-to-end against a live Muse session remains a manual operator check.
 
 ## Muse results
 

@@ -3786,3 +3786,106 @@ async fn issue_63_rate_limited_audit_input_is_bounded() {
     assert_eq!(rl_event["session_id"], Value::Null);
     assert_eq!(rl_event["room"].as_str().unwrap().chars().count(), 64);
 }
+
+#[tokio::test]
+async fn session_client_inherits_parent_audit_args_across_reload() {
+    let dir = TempDir::new("inherit-audit-args");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {ops:?}
+
+[[client]]
+name = "muse-parent"
+token_sha256 = {muse_parent:?}
+rooms = ["ops"]
+provision_session_clients = true
+audit_args = false
+
+[[client]]
+name = "verbose-parent"
+token_sha256 = {verbose_parent:?}
+rooms = ["ops"]
+provision_session_clients = true
+audit_args = true
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        ops = verifier(OPS_ROOM_SECRET),
+        muse_parent = verifier("muse-parent-tok"),
+        verbose_parent = verifier("verbose-parent-tok"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    let resp_false = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("muse-parent-tok")
+        .json(&json!({ "room": "ops", "client_name": "muse-sess-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_false.status().as_u16(), 201);
+
+    let resp_true = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("verbose-parent-tok")
+        .json(&json!({ "room": "ops", "client_name": "verbose-sess-1" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_true.status().as_u16(), 201);
+
+    // Trigger SIGHUP-equivalent reload_auth and verify the session clients still authenticate
+    // and retain their inherited audit_args in the persisted store / rebuilt Client objects.
+    let cfg_path = dir.path.join("reload.toml");
+    std::fs::write(&cfg_path, &toml).unwrap();
+    let fresh = openab_sb::config::Config::load(&cfg_path).unwrap();
+    sb.app.reload_auth(fresh.auth, &fresh.pty_attach);
+
+    let tok_false = resp_false.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let tok_true = resp_true.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for tok in [&tok_false, &tok_true] {
+        let history = sb
+            .http
+            .get(format!("http://{}/room/ops/messages?after=0", sb.addr))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(history.status().as_u16(), 200);
+    }
+
+    // Re-open persisted session-clients store from disk and verify audit_args survived
+    // both on the record and on the reconstructed Client principal.
+    let sc_path = dir.path.join("session-clients.json");
+    let reopened = openab_sb::session_clients::SessionClientStore::open(Some(&sc_path)).unwrap();
+    assert_eq!(reopened.get("muse-sess-1").unwrap().audit_args, Some(false));
+    assert_eq!(
+        reopened.get("verbose-sess-1").unwrap().audit_args,
+        Some(true)
+    );
+    let clients = reopened.clients();
+    let muse_client = clients
+        .iter()
+        .find(|c| c.principal.name == "muse-sess-1")
+        .expect("muse-sess-1 client");
+    assert_eq!(muse_client.principal.audit_args, Some(false));
+    let verbose_client = clients
+        .iter()
+        .find(|c| c.principal.name == "verbose-sess-1")
+        .expect("verbose-sess-1 client");
+    assert_eq!(verbose_client.principal.audit_args, Some(true));
+}
