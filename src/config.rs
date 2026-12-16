@@ -1766,12 +1766,16 @@ rooms = ["ops"]
             "[[client]]\nname = \"c\"\ntoken_sha256 = \"{}\"\n",
             v("client-only")
         );
-        assert!(err(&client_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]"));
+        assert!(
+            err(&client_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]")
+        );
 
         let pty_only = format!(
             "[[pty_attach]]\nname = \"p\"\nurl = \"http://127.0.0.1:9000/mcp\"\nsecret_file = \"/tmp/sec\"\n"
         );
-        assert!(err(&pty_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]"));
+        assert!(
+            err(&pty_only).contains("nothing configured: add a [[computer]] or a [[chat_room]]")
+        );
     }
 
     #[test]
@@ -1782,7 +1786,8 @@ rooms = ["ops"]
         );
         let comp_err = err(&computer_only);
         assert!(
-            comp_err.contains("no [[client]] and no [[pty_attach]]") && comp_err.contains("[[chat_room]]"),
+            comp_err.contains("no [[client]] and no [[pty_attach]]")
+                && comp_err.contains("[[chat_room]]"),
             "unexpected gate 2 error for computer-only: {comp_err}"
         );
 
@@ -1794,7 +1799,8 @@ rooms = ["ops"]
         );
         let both_err = err(&comp_and_room_no_caller);
         assert!(
-            both_err.contains("no [[client]] and no [[pty_attach]]") && both_err.contains("[[chat_room]]"),
+            both_err.contains("no [[client]] and no [[pty_attach]]")
+                && both_err.contains("[[chat_room]]"),
             "unexpected gate 2 error for computer+room without caller: {both_err}"
         );
 
