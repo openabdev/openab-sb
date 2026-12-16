@@ -687,8 +687,28 @@ impl Config {
                 session_room_identity: None,
                 expires_at: None,
                 session_id: None,
-                require_user: c.require_user.map(|s| s.trim().to_string()),
-                require_tag: c.require_tag.map(|s| s.trim().to_string()),
+                require_user: match c.require_user {
+                    Some(u) => {
+                        let trimmed = u.trim().to_string();
+                        if trimmed.is_empty() {
+                            anyhow::bail!("{owner}: require_user must not be empty");
+                        }
+                        if !listen.ip().is_loopback() {
+                            anyhow::bail!(
+                                "{owner}: require_user requires a loopback listen address behind tailscale serve (direct-bind cannot trust Tailscale-User-Login headers)"
+                            );
+                        }
+                        Some(trimmed)
+                    }
+                    None => None,
+                },
+                require_tag: if c.require_tag.is_some() {
+                    anyhow::bail!(
+                        "{owner}: require_tag is not supported via tailscale serve headers (requires LocalAPI WhoIs)"
+                    );
+                } else {
+                    None
+                },
             });
         }
 
@@ -1866,5 +1886,27 @@ computers = {{ mac-1 = ["*"] }}
         assert_eq!(cfg.auth.computers.len(), 1);
         assert_eq!(cfg.auth.chat_rooms.len(), 1);
         assert_eq!(cfg.auth.clients.len(), 1);
+    fn require_user_requires_loopback_and_non_empty_and_rejects_require_tag() {
+        let tok1 = Verifier::of_secret("tok1").render();
+        let tok2 = Verifier::of_secret("tok2").render();
+        let ok = format!(
+            "listen = \"127.0.0.1:8796\"\n[[chat_room]]\nname = \"ops\"\nsecret_sha256 = \"{tok1}\"\n[[client]]\nname = \"c1\"\ntoken_sha256 = \"{tok2}\"\nrooms = [\"ops\"]\nrequire_user = \"alice@example.com\"\n"
+        );
+        assert!(Config::parse(&ok).is_ok());
+
+        let empty = ok.replace("alice@example.com", "   ");
+        assert!(Config::parse(&empty).is_err());
+
+        let non_loopback = format!(
+            "allow_public_bind = true\n{}",
+            ok.replace("127.0.0.1:8796", "0.0.0.0:8796")
+        );
+        assert!(Config::parse(&non_loopback).is_err());
+
+        let tag = ok.replace(
+            "require_user = \"alice@example.com\"",
+            "require_tag = \"tag:grok\"",
+        );
+        assert!(Config::parse(&tag).is_err());
     }
 }
