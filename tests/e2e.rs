@@ -2165,6 +2165,10 @@ async fn rotating_client_token_on_reload_rejects_old_and_accepts_new() {
     assert!(
         !vm.is_closed(),
         "rotating a client token must not evict the computer"
+    );
+}
+
+#[tokio::test]
 async fn require_user_enforced_on_mcp_and_computers_with_audit() {
     let audit_path =
         std::env::temp_dir().join(format!("openab-sb-tbac-audit-{}.jsonl", std::process::id()));
