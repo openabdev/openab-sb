@@ -388,7 +388,7 @@ pub struct Client {
     pub session_id: Option<String>,
     /// Optional Tailscale user login (`Tailscale-User-Login`) required for northbound calls (#20).
     pub require_user: Option<String>,
-    /// Optional Tailscale tag (`tag:...` in `Tailscale-User-Tags`) required for northbound calls (#20).
+    /// Reserved/unsupported: `require_tag` is rejected at config load (requires LocalAPI WhoIs).
     pub require_tag: Option<String>,
 }
 
