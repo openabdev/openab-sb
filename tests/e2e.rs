@@ -225,8 +225,9 @@ async fn start() -> Sb {
 }
 
 impl Sb {
-    /// SIGHUP: credentials, the computer table and the policy of every running
-    /// `[[pty_attach]]`, from the config the operator just wrote.
+    /// Direct in-process `reload_auth` call (credentials, the computer table, and the
+    /// policy of every running `[[pty_attach]]` from parsed config); real `SIGHUP`
+    /// signal handling is deferred to #100.
     fn reload(&self, text: &str) {
         let fresh = Config::parse(text).expect("reload config");
         self.app.reload_auth(fresh.auth, &fresh.pty_attach);
@@ -2138,7 +2139,7 @@ async fn rotating_client_token_on_reload_rejects_old_and_accepts_new() {
     let rotated = config_text("", "").replace(&verifier(CONNECT_TOKEN), &verifier("connect-next"));
     sb.reload(&rotated);
 
-    // Poll until the SIGHUP handler swaps Auth and rejects the old token.
+    // Poll until `reload_auth` swaps Auth and rejects the old token (real SIGHUP signal handling is deferred to #100).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         let (old_status, _) = sb
@@ -2152,7 +2153,7 @@ async fn rotating_client_token_on_reload_rejects_old_and_accepts_new() {
         }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "old client token must stop working after SIGHUP (last status={old_status})"
+            "old client token must stop working after reload_auth (last status={old_status})"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

@@ -279,9 +279,11 @@ below; **Path 1** is administrative hygiene on top of that rewrite, not a standa
    `hosts`, `tag:`, or `group:` rules (omitting the Muse user) so the user-owned `muse-vm`
    node matches only the `openab-sb` `tcp:443` grant.
 
-Replace `<muse-node-ip>` / `<sb-host-ip>` (or use `hosts` aliases) and verify the effective
-policy (including the `tests` assertions) in the Tailscale Admin Console (reading/applying the
-live tailnet policy requires a tailnet admin):
+Replace the placeholder `hosts` IPs (`100.x.y.z/32`, `100.a.b.c/32`, `100.c.d.e/32`) and
+`<muse-user@example.com>` with real values—in particular, instantiate `other-peer` with a real
+non-switchboard tailnet peer so the negative `deny` assertions actually validate isolation—and
+verify the effective policy (including the `tests` assertions) in the Tailscale Admin Console
+(reading/applying the live tailnet policy requires a tailnet admin):
 
 ```jsonc
 {
@@ -300,8 +302,14 @@ live tailnet policy requires a tailnet admin):
   "tests": [
     {
       "src": "muse-vm",
+      "proto": "tcp",
       "accept": ["openab-sb:443"],
       "deny": ["openab-sb:22", "other-peer:443", "other-peer:22"]
+    },
+    {
+      "src": "<muse-user@example.com>",
+      "proto": "tcp",
+      "deny": ["other-peer:443", "other-peer:22"]
     }
   ]
 }
@@ -350,9 +358,9 @@ template (port 443 only) is used.
   Cloudflare certificate was not tested, and a public host would need a new registered connection.
 - **Live detach & live Muse key rotation.** At the switchboard boundary, detaching the computer
   mid-session (`offline_computer_after_detach_returns_text_error_without_dropping_connector`) and
-  rotating a `[[client]]` token via `SIGHUP` (`rotating_client_token_on_reload_rejects_old_and_accepts_new`)
-  are covered in `tests/e2e.rs`; exercising both end-to-end against a live Muse session remains a
-  manual operator check.
+  rotating a `[[client]]` token via direct `reload_auth` (`rotating_client_token_on_reload_rejects_old_and_accepts_new`)
+  are covered in `tests/e2e.rs` (real `SIGHUP` signal handling is deferred to `#100`); exercising
+  both end-to-end against a live Muse session remains a manual operator check.
 
 ## Muse results
 
