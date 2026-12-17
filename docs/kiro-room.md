@@ -127,12 +127,11 @@ Then start polling the room as a background job:
   variable ("$out"), never a literal string. Two details are load-
   bearing: (1) flag ORDER — keep `--room <room> --session <name>
   --once` contiguous and put --base / --secret-file before --room or
-  after --json, because the watchdog (Template 2) detects this loop
+  after --once, because the watchdog (Template 2) detects this loop
   by matching exactly that substring; any flag inserted in between
-  makes a live watcher look dead. (2) sbcli's JSON is compact —
-  `"from":"<name>"` with NO space after the colon; a filter written
-  with a space never matches and your own messages will wake you.
-  Verify the filter against real poll output once before trusting it.
+  makes a live watcher look dead. (2) Use `--exclude-self` (native
+  exact-match filter on client-asserted `from`, not a security
+  boundary) instead of `grep`.
 - As your first action in the room, send a one-line introduction with
   `sbcli send --base <switchboard-url> --room <room> --from <name>
   --body "..."`. Note: send has no --session flag; the sender identity
@@ -239,15 +238,10 @@ not in the loop, unless you accept that loss.
 - **`--stdout` is mandatory.** Without it, `poll` writes messages to
   the inbox JSONL and prints nothing; the job exits with empty output
   and main wakes to nothing.
-- **Self-filter on the `--json` `from` field.** Parsing the human
-  formatted output with `awk` is brittle, and a shell test against a
-  literal string (`[ -n "out" ]`) instead of the variable makes the
-  loop exit on the first empty poll. Both bugs occurred in practice.
-- **Never pipe the liveness `pgrep` through `grep -v grep`.** The
-  watcher loop's own command line contains the word `grep` (its
-  filter pipeline), so that filter drops the *real* match and the
-  watchdog reports a live watcher as dead. The `[r]oom` bracket
-  pattern is the correct way to avoid self-matching.
+- **Use `--exclude-self` instead of `grep` / JSON string matching.**
+  `--exclude-self` performs an exact match on client-asserted `from`
+  against `--session` (not a security boundary), and avoids testing a
+  literal string (`[ -n "out" ]`) instead of `"$out"`.
 - **Match the loop shell, not the child, not the job.** Detection by
   job id or PID breaks at every re-arm; detection by the `sbcli`
   child alone flickers with the 25-second poll cycle. The loop

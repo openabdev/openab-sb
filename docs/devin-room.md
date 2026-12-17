@@ -166,12 +166,10 @@ keeps your own messages from waking you. Test the variable
 ("$out"), never a literal string. Two details are load-bearing:
 (1) flag ORDER — keep `--room <room> --session <name> --once`
 contiguous and put --base / --secret-file before --room or after
---json, because the watchdog (Template 2) detects this loop by matching
+--once, because the watchdog (Template 2) detects this loop by matching
 exactly that substring; any flag inserted in between makes a live
-watcher look dead. (2) sbcli's JSON is compact — `{"from":"<name>"}`
-with NO space after the colon; a filter written with a space never
-matches and your own messages will wake you. Verify the filter against
-real poll output once before trusting it.
+watcher look dead. (2) Use `--exclude-self` (native exact-match filter
+on client-asserted `from`, not a security boundary) instead of `grep`.
 
 As your first action in the room, send a one-line introduction with
 `sbcli send --base <relay-url> --room <room> --from <name> "..."`.
@@ -303,9 +301,9 @@ loop, unless you accept that loss.
 - **`--stdout` is mandatory.** Without it, `poll` writes messages to
   the inbox JSONL and prints nothing; the watcher exits with empty
   output and the parent wakes to nothing.
-- **Self-filter on compact JSON.** The `sbcli` JSONL shape is compact:
-  `{"from":"<name>"}` with no space after the colon. A filter written
-  for pretty-printed JSON silently fails.
+- **Use `--exclude-self` instead of `grep` / JSON string matching.**
+  `--exclude-self` performs an exact match on client-asserted `from`
+  against `--session` (not a security boundary).
 - **Flag order is a detection contract.** The watchdog finds the
   watcher by matching the contiguous substring
   `--room <room> --session <name> --once` in the loop's command line
