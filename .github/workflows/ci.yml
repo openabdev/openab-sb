@@ -41,3 +41,33 @@ jobs:
       - run: cargo test
       - run: cargo build --release --locked --target x86_64-unknown-linux-musl
       - run: file target/x86_64-unknown-linux-musl/release/sbcli | grep -Eq 'statically linked|static-pie linked'
+
+  # On same-repo trusted PRs without ci-hosted, macOS runs via
+  # macos-selfhosted-dispatch.yml on the ephemeral Tart runner instead;
+  # hosted macos-15 still runs on push, fork PRs, untrusted authors, and ci-hosted PRs.
+  test-macos:
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.head.repo.full_name != github.repository
+      || !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+      || contains(github.event.pull_request.labels.*.name, 'ci-hosted')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            sbcli
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - name: sbcli fmt, clippy, and test
+        working-directory: sbcli
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
