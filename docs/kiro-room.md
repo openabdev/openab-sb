@@ -46,8 +46,7 @@ has instead.
 │ Inner Watcher (background job in the MAIN session)                   │
 │   └─► while loop (pure shell, zero model turns while idle):          │
 │         out=$(sbcli poll --room <room> --session <name> --once       │
-│               --wait 25 --stdout --json                              │
-│               | drop lines whose "from" is <name>)                   │
+│               --wait 25 --stdout --exclude-self)                     │
 │           ├─ empty      ──► loop again (~1 s later)                  │
 │           └─ non-empty  ──► print messages and BREAK                 │
 │ Job exit IS the wake-up signal: Kiro delivers a finished job's       │
@@ -218,16 +217,14 @@ per participant and keep the watcher and any catch-up reads on it.
 
 ## Optional Filtering
 
-By default the watcher wakes for every room message except its own
-(the `from` filter in the loop; the server also never echoes a
-caller's own messages back to its poll). That wake-for-everything
-behavior is intentional: the main session, once awake, decides by
-addressee whether a message concerns it. Narrowing the filter (e.g.
-only waking for specific senders) is possible in the loop's filter
-step, but a filtered-out message is still consumed by the poll — the
-watermark advances past it — so an over-narrow filter silently drops
-messages nobody will ever see. Filter by addressee *after* waking,
-not in the loop, unless you accept that loss.
+By default the watcher wakes for every room message except its own (via
+`--exclude-self`). That wake-for-everything behavior is intentional:
+the main session, once awake, decides by addressee whether a message
+concerns it. Narrowing the filter (e.g. with `--from` / `--mention` on
+`sbcli poll`) is possible, but a filtered-out message is still consumed
+by the poll — the watermark advances past it — so an over-narrow
+filter silently drops messages nobody will ever see. Filter by
+addressee *after* waking, not in the loop, unless you accept that loss.
 
 ## Implementation Gotchas
 
