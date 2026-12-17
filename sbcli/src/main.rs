@@ -249,7 +249,7 @@ struct PollArgs {
     #[arg(long, value_delimiter = ',')]
     mention: Vec<String>,
 
-    /// Exclude messages sent by this polling session (--session)
+    /// Skip messages whose `from` exactly matches `--session` (client-asserted `from`, delivery selection only — not a security boundary)
     #[arg(long)]
     exclude_self: bool,
 }

@@ -117,14 +117,13 @@ Then start polling the room as a background job:
       out=$(sbcli poll --base <switchboard-url> \
             --secret-file ~/.config/openab-sb/<room>.secret \
             --room <room> --session <name> --once \
-            --wait 25 --stdout --json \
-            | grep -v '"from":"<name>"')
+            --wait 25 --stdout --exclude-self)
       if [ -n "$out" ]; then printf '%s\n' "$out"; break; fi
       sleep 1
     done
   Notes: --stdout is REQUIRED (without it poll writes only to the
-  inbox file and the job would exit with empty output). --json plus
-  the from-filter keeps your own messages from waking you. Test the
+  inbox file and the job would exit with empty output). --exclude-self
+  keeps your own messages from waking you. Test the
   variable ("$out"), never a literal string. Two details are load-
   bearing: (1) flag ORDER — keep `--room <room> --session <name>
   --once` contiguous and put --base / --secret-file before --room or
