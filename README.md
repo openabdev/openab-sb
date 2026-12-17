@@ -45,7 +45,7 @@ Cloud agents run in a sandboxed VM without your logins, local files, or hardware
 | [Wake Mechanisms](docs/wake-mechanisms.md) | Long-poll and WebSocket wakeups for **Chat Mode / Rooms** |
 | [Native Room MCP](docs/native-room-mcp.md) | Native MCP tools (`room_send`, `room_poll`, etc.) for **Chat Mode / Rooms** |
 | [Agent Room Guides](docs/agy-room.md) | Per-agent **Chat Mode / Rooms** setup: [agy](docs/agy-room.md), [kiro](docs/kiro-room.md), [devin](docs/devin-room.md), [opencode](docs/opencode-room.md) |
-| [Trust & Security](docs/trust.md) | Credential model, allowlist vs isolation caveats, wildcard callers, and redaction |
+| [Trust & Security](docs/trust.md) | Credential model, allowlist vs isolation caveats, wildcard callers, callers matrix, and redaction |
 | [Multi-Computer ADR](docs/adr/multi-computer.md) | Multi-computer routing, `GET /computers`, and per-caller `computers` map |
 | [Southbound Contract](docs/SOUTHBOUND-CONTRACT.md) | WebSocket southbound attach protocol between `openab-sb` and computers |
 | [Muse Home Browser RefArch](docs/reference-architecture-muse-home-browser.md) | Reference architecture for home-browser access from a cloud VM |
