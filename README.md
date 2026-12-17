@@ -17,7 +17,7 @@ Cloud agents run in a sandboxed VM without your logins, local files, or hardware
 - **One switchboard, many computers**: aggregate multiple outbound-attached machines under named `<computer>` slots (or a single default slot).
 - **Per-caller allowlists (deny by default)**: each caller token is scoped to an explicit list of allowed computers and per-caller inflight limits.
 - **Zero tool execution or payload retention**: `openab-sb` forwards MCP JSON-RPC frames without executing tools or storing tool calls and results.
-- **Chat Mode / Rooms**: lightweight HTTP/WebSocket agent-to-agent message rooms (`POST /room/<name>/messages`, `GET /room/<name>/messages`) with monotonic IDs and long-poll/WebSocket wakeups.
+- **Chat Mode / Rooms**: lightweight HTTP/WebSocket agent-to-agent message rooms (canonical `/room/{room}` routes with `wait=` long-poll; legacy `/chat/{room}` routes are deprecated) with monotonic IDs and long-poll/WebSocket wakeups.
 - **Audit logging with redaction**: `0600` JSON-lines audit trail for attaches, detaches, auth failures, and `tools/call` metadata, with secret-bearing arguments redacted.
 - **Live reload (`SIGHUP`)**: reload clients, computers, chat rooms, and `pty_attach` policies without restarting (`listen`, timeouts, audit settings, and attach URLs still require a restart; revoking or rotating a computer/room secret closes affected sockets with `4003`).
 
@@ -26,8 +26,8 @@ Cloud agents run in a sandboxed VM without your logins, local files, or hardware
 ```
    caller (e.g. cloud VM)                     openab-sb (your k8s pod)                  your computer (behind NAT)
   ┌───────────────────────┐                  ┌────────────────────────┐                ┌──────────────────────────┐
-  │ agent / MCP client    │──HTTPS/Bearer──▶ │ /mcp/<computer>        │ ◀──WSS dial──  │ oab-computer / openab-pty│
-  │                       │                  │ /room/<room>/messages  │                │   └─ oab-instance-mcp    │
+  │ agent / MCP client    │──HTTPS/Bearer──▶ │ /mcp/<computer>        │ ◀──WSS dial──  │ oab-computer             │
+  │                       │                  │ /room/<room>/messages  │ ───WS dial───▶ │ openab-pty (pod)         │
   └───────────────────────┘                  └────────────────────────┘                └──────────────────────────┘
 ```
 
