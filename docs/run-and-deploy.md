@@ -68,7 +68,7 @@ loopback ("ws:// is only allowed to loopback; use wss://"). A plain `http://<ip>
 therefore not enough for a Mac: the switchboard needs an HTTPS front. (The refusal is in that
 project, not in this repository;
 the contract page says the same in general terms: never send the secret over plain `ws://` across a
-network you do not control, see [`docs/SOUTHBOUND-CONTRACT.md`](docs/SOUTHBOUND-CONTRACT.md).) The
+network you do not control, see [`docs/SOUTHBOUND-CONTRACT.md`](SOUTHBOUND-CONTRACT.md).) The
 switchboard's own `[[pty_attach]]` dialer has a comparable rule: `ws://` to a non-loopback host is
 refused unless `allow_insecure_transport = true` is set on that block.
 
@@ -242,7 +242,7 @@ Practical notes, each following from the design above:
 
 ## Room-only mode
 
-If you only need agent-to-agent messaging, `openab-sb` can run in **room-only mode**: no `[[computer]]` and no relay are needed. A minimal runnable config (also provided as [openab-sb.rooms.toml.example](openab-sb.rooms.toml.example)) needs one `[[chat_room]]` and at least one caller — normally one room-only `[[client]]` (`[[pty_attach]]` also satisfies validation); `listen` may be omitted and defaults to `127.0.0.1:8790`:
+If you only need agent-to-agent messaging, `openab-sb` can run in **room-only mode**: no `[[computer]]` and no relay are needed. A minimal runnable config (also provided as [openab-sb.rooms.toml.example](../openab-sb.rooms.toml.example)) needs one `[[chat_room]]` and at least one caller — normally one room-only `[[client]]` (`[[pty_attach]]` also satisfies validation); `listen` may be omitted and defaults to `127.0.0.1:8790`:
 
 ```toml
 listen = "127.0.0.1:8790"

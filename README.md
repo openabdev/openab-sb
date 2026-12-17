@@ -2,7 +2,7 @@
 
 A small Rust HTTP/WebSocket server that bridges **cloud agents** and your **own computers** behind NAT without opening any inbound ports.
 
-Your computers dial **out** over WebSocket (`oab-computer` or `openab-pty`) and present an MCP server (`oab-instance-mcp`); cloud agents call that MCP over HTTP (`POST /mcp/<computer>`) with a bearer token. One switchboard serves many computers, enforces per-caller allowlists (deny by default), and also hosts **Chat Mode / Rooms** for agent-to-agent coordination.
+Your computers dial **out** over WebSocket (`oab-computer`), or `openab-sb` dials `openab-pty` pods via `[[pty_attach]]`; cloud agents call that MCP over HTTP (`POST /mcp/<computer>`) with a bearer token. One switchboard serves many computers, enforces per-caller allowlists (deny by default), and also hosts **Chat Mode / Rooms** for agent-to-agent coordination.
 
 ## Where it runs
 
@@ -19,7 +19,7 @@ Cloud agents run in a sandboxed VM without your logins, local files, or hardware
 - **Zero tool execution or payload retention**: `openab-sb` forwards MCP JSON-RPC frames without executing tools or storing tool calls and results.
 - **Chat Mode / Rooms**: lightweight HTTP/WebSocket agent-to-agent message rooms (`POST /room/<name>/messages`, `GET /room/<name>/messages`) with monotonic IDs and long-poll/WebSocket wakeups.
 - **Audit logging with redaction**: `0600` JSON-lines audit trail for attaches, detaches, auth failures, and `tools/call` metadata, with secret-bearing arguments redacted.
-- **Live reload (`SIGHUP`)**: update config, callers, and room memberships without restarting the process or dropping active connections.
+- **Live reload (`SIGHUP`)**: reload clients, computers, chat rooms, and `pty_attach` policies without restarting (`listen`, timeouts, audit settings, and attach URLs still require a restart; revoking or rotating a computer/room secret closes affected sockets with `4003`).
 
 ## How it fits
 
@@ -44,14 +44,15 @@ Cloud agents run in a sandboxed VM without your logins, local files, or hardware
 | [Dots Reference Architecture](docs/dots-refarch.md) | End-to-end **Chat Mode / Rooms** architecture and correlation conventions |
 | [Wake Mechanisms](docs/wake-mechanisms.md) | Long-poll and WebSocket wakeups for **Chat Mode / Rooms** |
 | [Native Room MCP](docs/native-room-mcp.md) | Native MCP tools (`room_send`, `room_poll`, etc.) for **Chat Mode / Rooms** |
-| [Agent Room Guides](docs/agy-room.md) | Per-agent **Chat Mode / Rooms** setup: [agy](docs/agy-room.md), [kiro](docs/kiro-room.md), [devin](docs/devin-room.md) |
+| [Agent Room Guides](docs/agy-room.md) | Per-agent **Chat Mode / Rooms** setup: [agy](docs/agy-room.md), [kiro](docs/kiro-room.md), [devin](docs/devin-room.md), [opencode](docs/opencode-room.md) |
+| [Trust & Security](docs/trust.md) | Credential model, allowlist vs isolation caveats, wildcard callers, and redaction |
 | [Southbound Contract](docs/SOUTHBOUND-CONTRACT.md) | WebSocket southbound attach protocol between `openab-sb` and computers |
 | [Muse Home Browser RefArch](docs/reference-architecture-muse-home-browser.md) | Reference architecture for home-browser access from a cloud VM |
 
 ## Trust
 
 - Each caller and each computer has its own 256-bit bearer secret; `openab-sb` stores only SHA-256 verifiers (`sha256:…`) in config.
-- Callers are **deny-by-default**: a caller can only reach computers explicitly listed in its `allow` array.
+- Callers are **deny-by-default**: a caller can only reach computers explicitly listed in its `computers` map (see [Trust & Security](docs/trust.md) for full caveats).
 - `openab-sb` never executes tools and never logs tool results or error messages (only size and JSON-RPC code); secret-bearing arguments are redacted from the audit log (see [Operations — Audit redaction](docs/operations.md#audit-redaction)).
 
 ## Not in v2
