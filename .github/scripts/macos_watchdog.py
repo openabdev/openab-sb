@@ -227,6 +227,7 @@ def cmd_watch(gh: GitHubClient, repo: str) -> int:
     prs = gh.request("GET", f"/repos/{repo}/pulls?state=open&per_page=30")
     workflow_runs_cache: list[dict[str, Any]] | None = None
     fallback_runs_cache: list[dict[str, Any]] | None = None
+    had_error = False
     for pr in prs:
         num = pr["number"]
         sha = (pr.get("head") or {}).get("sha")
@@ -290,7 +291,8 @@ def cmd_watch(gh: GitHubClient, repo: str) -> int:
                 gh.request("POST", f"/repos/{repo}/issues/{num}/labels", {"labels": [HOSTED_LABEL]})
         except Exception as exc:
             print(f"PR #{num} ({sha[:7]}): watchdog error: {exc}", file=sys.stderr)
-    return 0
+            had_error = True
+    return 1 if had_error else 0
 
 
 def main() -> int:

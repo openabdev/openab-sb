@@ -18,9 +18,12 @@ jobs:
   dispatch:
     name: Gate A check & dispatch self-hosted macOS
     if: >-
-      (github.event.action != 'labeled' && github.event.action != 'unlabeled' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
-      || (github.event.action == 'labeled' && github.event.label.name == 'ci-selfhosted')
-      || (github.event.action == 'unlabeled' && github.event.label.name == 'ci-hosted' && !contains(github.event.pull_request.labels.*.name, 'ci-hosted'))
+      !contains(github.event.pull_request.labels.*.name, 'ci-hosted')
+      && (
+        (github.event.action != 'labeled' && github.event.action != 'unlabeled')
+        || (github.event.action == 'labeled' && github.event.label.name == 'ci-selfhosted')
+        || (github.event.action == 'unlabeled' && github.event.label.name == 'ci-hosted')
+      )
     runs-on: ubuntu-24.04
     steps:
       - name: Enforce Gate A and dispatch bound to head SHA
