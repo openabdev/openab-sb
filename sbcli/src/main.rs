@@ -248,6 +248,10 @@ struct PollArgs {
     /// Mention filter (OR, token-boundary @<name> match; repeatable or comma-separated)
     #[arg(long, value_delimiter = ',')]
     mention: Vec<String>,
+
+    /// Skip messages whose `from` exactly matches `--session` (client-asserted `from`, delivery selection only — not a security boundary)
+    #[arg(long)]
+    exclude_self: bool,
 }
 
 #[derive(Serialize)]
@@ -678,6 +682,7 @@ fn persist_poll_page(
     data: &FetchResponse,
     stdout: bool,
     json_out: bool,
+    exclude_from: Option<&str>,
 ) -> Result<()> {
     if data.reset {
         eprintln!(
@@ -693,10 +698,20 @@ fn persist_poll_page(
     let next_epoch = data.epoch.or(wm.epoch);
     let base_id = if data.reset { 0 } else { wm.id };
     let new_msgs: Vec<&ChatMessage> = data.messages.iter().filter(|m| m.id > base_id).collect();
+    let visible_msgs: Vec<&ChatMessage> = match exclude_from {
+        Some(self_name) => new_msgs
+            .iter()
+            .copied()
+            .filter(|m| m.from != self_name)
+            .collect(),
+        None => new_msgs.clone(),
+    };
     let scanned_id = data.cursor.unwrap_or(0);
 
     if !new_msgs.is_empty() {
-        append_inbox(inbox_path, &new_msgs)?;
+        if !visible_msgs.is_empty() {
+            append_inbox(inbox_path, &visible_msgs)?;
+        }
         let max_id = new_msgs
             .iter()
             .map(|m| m.id)
@@ -711,7 +726,7 @@ fn persist_poll_page(
         *wm = next_wm;
 
         if stdout {
-            for m in &new_msgs {
+            for m in &visible_msgs {
                 if json_out {
                     println!("{}", serde_json::to_string(m)?);
                 } else {
@@ -773,6 +788,7 @@ fn cmd_poll(
                     &data,
                     args.stdout,
                     args.json,
+                    args.exclude_self.then_some(args.session.as_str()),
                 ) {
                     eprintln!("sbcli poll persist error: {err:#}");
                     if args.once {
@@ -1118,7 +1134,7 @@ mod tests {
             reset: false,
             cursor: None,
         };
-        persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false).unwrap();
+        persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false, None).unwrap();
         assert_eq!(wm.id, 11);
 
         let saved = fs::read_to_string(&inbox).unwrap();
@@ -1145,7 +1161,7 @@ mod tests {
             reset: true,
             cursor: None,
         };
-        persist_poll_page(&mut wm, &wm_path, &inbox, &reset_page, false, false).unwrap();
+        persist_poll_page(&mut wm, &wm_path, &inbox, &reset_page, false, false, None).unwrap();
         assert_eq!(
             wm,
             Watermark {
@@ -1290,7 +1306,7 @@ weIcCh7HAg==
             reset: false,
             cursor: Some(12),
         };
-        persist_poll_page(&mut wm, &wm_path, &inbox_path, &page, false, false).unwrap();
+        persist_poll_page(&mut wm, &wm_path, &inbox_path, &page, false, false, None).unwrap();
         assert_eq!(wm.id, 12);
         let persisted = read_watermark(&wm_path).unwrap();
         assert_eq!(persisted.id, 12);
@@ -1469,5 +1485,95 @@ weIcCh7HAg==
             }
             _ => panic!("expected Poll"),
         }
+    }
+
+    fn msg(id: u64, from: &str, body: &str) -> ChatMessage {
+        ChatMessage {
+            id,
+            from: from.to_string(),
+            to: None,
+            msg_type: "message".to_string(),
+            ref_id: None,
+            body: body.to_string(),
+            ts: "2026-12-16T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn exclude_self_self_only_page_advances_watermark_without_inbox_output() {
+        let dir = temp_dir("exclude_self");
+        let wm_path = dir.join("room.agy.watermark");
+        let inbox = dir.join("room.agy.inbox.jsonl");
+        let mut wm = Watermark {
+            epoch: Some(777),
+            id: 5,
+        };
+        let page = FetchResponse {
+            messages: vec![msg(6, "agy", "self-1"), msg(7, "agy", "self-2")],
+            latest: None,
+            epoch: Some(777),
+            reset: false,
+            cursor: None,
+        };
+        persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false, Some("agy")).unwrap();
+        assert_eq!(wm.id, 7);
+        assert_eq!(read_watermark(&wm_path).unwrap().id, 7);
+        assert!(
+            !inbox.exists(),
+            "self-only page must not create/append inbox"
+        );
+    }
+
+    #[test]
+    fn exclude_self_mixed_page_filters_only_self_and_advances_watermark() {
+        let dir = temp_dir("exclude_self");
+        let wm_path = dir.join("room.agy.watermark");
+        let inbox = dir.join("room.agy.inbox.jsonl");
+        let mut wm = Watermark {
+            epoch: Some(777),
+            id: 5,
+        };
+        let page = FetchResponse {
+            messages: vec![
+                msg(6, "agy", "self-1"),
+                msg(7, "ttmuse", "peer-1"),
+                msg(8, "agy", "self-2"),
+            ],
+            latest: None,
+            epoch: Some(777),
+            reset: false,
+            cursor: None,
+        };
+        persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false, Some("agy")).unwrap();
+        assert_eq!(wm.id, 8);
+        let saved = fs::read_to_string(&inbox).unwrap();
+        let lines: Vec<&str> = saved.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("peer-1"));
+        assert!(!lines[0].contains("self-"));
+    }
+
+    #[test]
+    fn exclude_self_legacy_watermark_format_advances() {
+        let dir = temp_dir("exclude_self");
+        let wm_path = dir.join("room.agy.watermark");
+        let inbox = dir.join("room.agy.inbox.jsonl");
+        fs::write(&wm_path, "5\n").unwrap();
+        let mut wm = read_watermark(&wm_path).unwrap();
+        assert_eq!(wm, Watermark { epoch: None, id: 5 });
+
+        let page = FetchResponse {
+            messages: vec![msg(6, "agy", "self-only")],
+            latest: None,
+            epoch: None,
+            reset: false,
+            cursor: None,
+        };
+        persist_poll_page(&mut wm, &wm_path, &inbox, &page, false, false, Some("agy")).unwrap();
+        assert_eq!(
+            read_watermark(&wm_path).unwrap(),
+            Watermark { epoch: None, id: 6 }
+        );
+        assert!(!inbox.exists());
     }
 }

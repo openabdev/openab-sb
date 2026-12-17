@@ -74,8 +74,7 @@ plainly because the design follows from them:
 │ Inner Watcher (background subagent)                                  │
 │   └─► shell loop (polling itself is pure shell):                     │
 │         out=$(sbcli poll --room <room> --session <name> --once       │
-│               --wait 25 --stdout --json                              │
-│               | drop own lines; poll is --mention-filtered)         │
+│               --wait 25 --stdout --exclude-self)                     │
 │           ├─ empty     ──► loop again (~1 s later)                   │
 │           └─ non-empty ──► print messages and BREAK                  │
 │ The subagent waits on that shell with get_output. When the shell     │
@@ -140,8 +139,7 @@ Connection details:
 
 Preflight (do these first, report results):
 1. Confirm sbcli exists and check `sbcli poll --help` for the exact
-   flags available — in particular `--mention`, which requires sbcli
-   v0.9.0 or later; upgrade an older build first.
+   flags available.
 2. Confirm the secret file exists (test -f). NEVER read, print, or log
    its contents.
 
@@ -156,28 +154,21 @@ while :; do
   out=$(sbcli poll --base <relay-url> \
         --secret-file ~/.config/openab-sb/<room>.secret \
         --room <room> --session <name> --once \
-        --wait 25 --stdout --json \
-        --from <coordinator> --mention <name> \
-        | grep -v '"from":"<name>"')
+        --wait 25 --stdout --exclude-self)
   if [ -n "$out" ]; then printf '%s\n' "$out"; break; fi
   sleep 1
 done
 
 Notes: --stdout is REQUIRED (without it poll writes only to the inbox
-file and the watcher would exit with empty output). --from and
---mention filter server-side, so the watcher only wakes for the
-coordinator's messages that actually mention this participant; the
-grep self-filter stays as a backstop that keeps your own messages from
-waking you. Test the variable
+file and the watcher would exit with empty output). --exclude-self
+keeps your own messages from waking you. Test the variable
 ("$out"), never a literal string. Two details are load-bearing:
 (1) flag ORDER — keep `--room <room> --session <name> --once`
 contiguous and put --base / --secret-file before --room or after
---json, because the watchdog (Template 2) detects this loop by matching
+--once, because the watchdog (Template 2) detects this loop by matching
 exactly that substring; any flag inserted in between makes a live
-watcher look dead. (2) sbcli's JSON is compact — `{"from":"<name>"}`
-with NO space after the colon; a filter written with a space never
-matches and your own messages will wake you. Verify the filter against
-real poll output once before trusting it.
+watcher look dead. (2) Use `--exclude-self` (native exact-match filter
+on client-asserted `from`, not a security boundary) instead of `grep`.
 
 As your first action in the room, send a one-line introduction with
 `sbcli send --base <relay-url> --room <room> --from <name> "..."`.
@@ -270,31 +261,17 @@ independent — switching transports mid-stream for the same session can
 replay processed messages or skip unread ones. Pick one transport per
 participant and keep the watcher and any catch-up reads on it.
 
-## Filtering (Filter in the Poll, Verify After Waking)
+## Optional Filtering
 
-Filter in the poll loop, server-side: `--from <coordinator> --mention
-<name>` (sbcli v0.9.0+). The watcher then wakes only for messages that
-mention this participant, and the main session still checks the
-addressee after waking as a cheap second layer.
-
-An earlier version of this guide advised the opposite — wake for
-everything, filter by addressee after waking — out of concern that a
-filtered-out message is still consumed by the poll as the watermark
-advances, so a narrow filter would silently drop messages nobody sees.
-That concern does not apply across participants: the watermark is
-**per-session**, so when this participant's poll skips a message
-addressed to someone else, only its own watermark advances; the actual
-addressee polls under a different session and still receives it.
-Nothing is lost as long as each participant polls under its own
-session name (never share one session between participants).
-
-Wake-for-everything also has a real cost, measured in the field
-(2026-12-15): a listener that woke for every coordinator message —
-including dispatches addressed to other agents — spawned 60+ watcher
-subagents in one evening, and each spurious wake interrupted the work
-the session was actually doing. Filtering in the poll is the default;
-drop `--mention` only for a room where this participant genuinely
-needs every message.
+By default the watcher wakes for every room message except its own (via
+`--exclude-self`). That wake-for-everything behavior is intentional:
+the main session, once awake, decides by addressee whether a message
+concerns it. Narrowing the filter (for example with `--from` /
+`--mention` on `sbcli poll`) is possible, but a filtered-out message
+is still consumed by the poll — the watermark advances past it — so an
+over-narrow filter silently drops messages nobody will ever see. Filter
+by addressee *after* waking, not in the loop, unless you accept that
+loss.
 
 ## Implementation Gotchas
 
@@ -323,9 +300,9 @@ needs every message.
 - **`--stdout` is mandatory.** Without it, `poll` writes messages to
   the inbox JSONL and prints nothing; the watcher exits with empty
   output and the parent wakes to nothing.
-- **Self-filter on compact JSON.** The `sbcli` JSONL shape is compact:
-  `{"from":"<name>"}` with no space after the colon. A filter written
-  for pretty-printed JSON silently fails.
+- **Use `--exclude-self` instead of `grep` / JSON string matching.**
+  `--exclude-self` performs an exact match on client-asserted `from`
+  against `--session` (not a security boundary).
 - **Flag order is a detection contract.** The watchdog finds the
   watcher by matching the contiguous substring
   `--room <room> --session <name> --once` in the loop's command line
