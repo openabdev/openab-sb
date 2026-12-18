@@ -8,6 +8,8 @@ different because Devin CLI has no cron/scheduler tool and a finished
 background shell does not wake the agent, but a finished background
 subagent does.
 
+![Devin room listener architecture](images/devin-room-architecture.png)
+
 ## Prerequisites
 
 - Devin CLI with background subagents enabled. This guide was verified
