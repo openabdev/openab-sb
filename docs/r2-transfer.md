@@ -13,7 +13,8 @@ The signing, validation, credential custody, and rate-limiting core lives in the
 - **Method:** `PUT` only.
 - **TTL:** Default `300` seconds, hard ceiling `900` seconds. Values `< 1` or `> max_ttl_secs` (or `> 900`) are **rejected**, never silently clamped.
 - **`content_length`:** **Required** integer (`1..=max_content_length_bytes`, default `104857600` = 100 MiB). Signed exactly into `SignedHeaders`.
-- **`content_type`:** Optional validated MIME header; when supplied, it is signed exactly into `SignedHeaders`.
+- **`content_type`:** Optional validated MIME header; consecutive ASCII spaces are collapsed to a single space (matching SigV4 canonicalization), and the exact signed value is returned in both `content_type` and `headers["content-type"]`.
+- **Rate / byte issuance caps:** `max_requests_per_minute` and `max_bytes_per_hour` are enforced in memory per `(principal, prefix)` (reset on restart; separate buckets apply per allowed prefix). `max_bytes_per_hour` is a cumulative **signed-issuance cap**, **not** a storage quota guarantee — issued URLs may go unused or be replayed/overwritten until expiry.
 - **Server-generated unique object keys:** Callers provide `prefix` (must match their allowlist) and optional `filename` (sanitized basename without path separators or `..`). The server always generates:
   - With filename: `<prefix><YYYYMMDDTHHMMSSZ>-<16-hex-random>-<sanitized_filename>`
   - Without filename: `<prefix><YYYYMMDDTHHMMSSZ>-<16-hex-random>`
@@ -62,10 +63,11 @@ The credentials file is JSON with `access_key_id` and `secret_access_key`:
 
 1. **Deny by default:** `[[client]]` entries without non-empty `r2_prefixes` neither see `r2_presign_put` in `tools/list` nor can invoke it via `tools/call`.
 2. **Session clients always denied:** Dynamically provisioned session-scoped callers (`is_session_client() == true`) never see `r2_presign_put` and are always refused.
-3. **SIGHUP hot-reload:** Removing a caller or removing entries from `r2_prefixes` revokes access immediately on the next request.
-4. **`require_user`:** `Tailscale-User-Login` enforcement applies identically to other built-in MCP tools when configured on the caller.
-5. **Prefix validation:** `r2_prefixes` are validated at config load time (non-empty, trailing `/`, safe ASCII `[A-Za-z0-9._/-]`, no leading `/`, no `.`/`..` segments, no `//`).
-6. **R2-only callers:** A `[[client]]` with `r2_prefixes` and no `computers`/`rooms` is permitted and resolves via bare `POST /mcp`.
+3. **SIGHUP hot-reload:** Removing a caller or removing entries from `r2_prefixes` revokes access on the next request once reload succeeds. If `Config::load` fails on SIGHUP, `openab-sb` emits `config_reload_failed` and **continues serving the previous authorization and credentials** — revocation is only effective once `r2_credentials_reloaded` (and `config_reloaded`) appears in the audit log.
+4. **Reload & shutdown lifecycle:** Adding or removing `[r2_transfer]` after startup requires a process restart (though clearing callers' `r2_prefixes` revokes issuance on reload). Already-issued presigned URLs are bearer capabilities and remain valid until `expires_at` even after revocation or server shutdown.
+5. **`require_user`:** `Tailscale-User-Login` enforcement applies identically to other built-in MCP tools when configured on the caller.
+6. **Prefix validation:** `r2_prefixes` are validated at config load time (non-empty, trailing `/`, safe ASCII `[A-Za-z0-9._/-]`, no leading `/`, no `.`/`..` segments, no `//`).
+7. **R2-only callers:** A `[[client]]` with `r2_prefixes` and no `computers`/`rooms` is permitted and resolves via bare `POST /mcp`.
 
 ## Key Custody & Kubernetes Secret Mount
 
@@ -80,7 +82,7 @@ The credentials file is JSON with `access_key_id` and `secret_access_key`:
 - **Events:**
   - `r2_presign`: emitted on issuance with `principal`, `peer`, `request_id`, `bucket`, `prefix`, `key`, `content_length`, `content_type`, `ttl_secs`, `expires_at`, and `key_fingerprint` (last 4 characters of `access_key_id`).
   - `r2_presign_denied`: emitted on policy, validation, or rate-limit rejection.
-  - `r2_credentials_reloaded` / `r2_credentials_reload_failed`: emitted on `SIGHUP` credential reload, logging only the 4-character fingerprint (and `previous_fingerprint` / `changed` flag), never raw keys.
+  - `r2_credentials_reloaded` / `r2_credentials_reload_failed` / `config_reload_failed`: emitted on `SIGHUP` reload. Credential reload events log only the 4-character fingerprint (and `previous_fingerprint` / `changed` flag), never raw keys. A `config_reload_failed` event means config parsing/policy failed and the previous authorization and credentials remain active.
 - **Redaction:** `DEFAULT_REDACT_FRAGMENTS` in `src/audit.rs` includes `signature`, `xamzsignature`, `presignedurl`, and `uploadurl`.
 - **Debug safety:** `R2Credentials` does not derive `Debug`, `Serialize`, or `Display`; its custom `Debug` prints only the 4-character fingerprint. `PresignPutResponse`'s custom `Debug` redacts `url`.
 - **Audit caveat:** Audit logs prove **who obtained a presigned URL**, NOT **who actually used it** to upload data.

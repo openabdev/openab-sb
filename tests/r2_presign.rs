@@ -252,6 +252,14 @@ provision_session_clients = true
     )
     .await;
     assert_eq!(call_unauth["result"]["isError"], true);
+    assert_eq!(
+        call_unauth["result"]["structuredContent"]["error"],
+        "no_r2_prefixes"
+    );
+    assert!(call_unauth["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("r2_presign_put refused: no_r2_prefixes"));
 
     let (_, call_sess) = post_mcp(
         &base,
@@ -268,6 +276,14 @@ provision_session_clients = true
     )
     .await;
     assert_eq!(call_sess["result"]["isError"], true);
+    assert_eq!(
+        call_sess["result"]["structuredContent"]["error"],
+        "session_client_forbidden"
+    );
+    assert!(call_sess["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("r2_presign_put refused: session_client_forbidden"));
 
     // 4. Missing content_length and TTL > 900 are refused.
     let (_, call_no_len) = post_mcp(
@@ -285,6 +301,14 @@ provision_session_clients = true
     )
     .await;
     assert_eq!(call_no_len["result"]["isError"], true);
+    assert_eq!(
+        call_no_len["result"]["structuredContent"]["error"],
+        "missing_content_length"
+    );
+    assert!(call_no_len["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("r2_presign_put refused: missing_content_length"));
 
     let (_, call_ttl_over) = post_mcp(
         &base,
@@ -301,6 +325,14 @@ provision_session_clients = true
     )
     .await;
     assert_eq!(call_ttl_over["result"]["isError"], true);
+    assert_eq!(
+        call_ttl_over["result"]["structuredContent"]["error"],
+        "invalid_ttl_secs"
+    );
+    assert!(call_ttl_over["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .starts_with("r2_presign_put refused: invalid_ttl_secs"));
 
     // 5. SIGHUP reload immediately revokes removed r2_prefixes and logs fingerprint change.
     std::fs::write(
@@ -371,6 +403,16 @@ provision_session_clients = true
     assert_eq!(reload_ev["changed"], true);
 
     assert!(events.iter().any(|e| e["event"] == "r2_presign_denied"));
+
+    // 7. Verify record_reload_failed emits config_reload_failed without leaking secrets.
+    app.record_reload_failed("simulated reload parse failure");
+    let raw_audit_after = std::fs::read_to_string(&audit_file).unwrap();
+    let fail_ev = raw_audit_after
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["event"] == "config_reload_failed")
+        .unwrap();
+    assert_eq!(fail_ev["reason"], "simulated reload parse failure");
 
     handle.abort();
     let _ = std::fs::remove_file(&creds_path);
