@@ -19,7 +19,7 @@ The signing, validation, credential custody, and rate-limiting core lives in the
   - With filename: `<prefix><YYYYMMDDTHHMMSSZ>-<16-hex-random>-<sanitized_filename>`
   - Without filename: `<prefix><YYYYMMDDTHHMMSSZ>-<16-hex-random>`
 - **Arbitrary full object keys are never accepted.**
-- **Retention:** Configure a 7-day bucket lifecycle rule to expire staged objects automatically.
+- **Retention (required):** The transfer bucket **must** configure an object lifecycle rule to delete **all objects after 1 day** (required hygiene for a low-trust transfer zone, not optional). Objects are strictly short-lived transfers and must not linger; uncollected files are automatically purged after 1 day.
 
 ### Tool Parameters
 
@@ -90,7 +90,7 @@ The credentials file is JSON with `access_key_id` and `secret_access_key`:
 ## Accepted Risks
 
 1. **Bucket-scoped token (`Object Read & Write`):** Because R2 tokens scoped to `muse-transfer` grant `Object Read & Write` on the bucket, compromise of the issuer token means the entire bucket can be read or deleted until revoked.
-2. **Replay / overwrite within TTL:** A presigned PUT URL is a bearer capability that can be replayed or used to overwrite its target object until `expires_at`. Mitigations are short TTLs (default `300`s, hard max `900`s), server-generated unique object keys, a 7-day bucket lifecycle, and issuance auditing.
+2. **Replay / overwrite within TTL:** A presigned PUT URL is a bearer capability that can be replayed or used to overwrite its target object until `expires_at`. Mitigations are short TTLs (default `300`s, hard max `900`s), server-generated unique object keys, a mandatory 1-day bucket lifecycle rule deleting all objects, and issuance auditing.
 
 ## Migration Sequence (With Rollback Points)
 
