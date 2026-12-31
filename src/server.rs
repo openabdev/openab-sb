@@ -125,6 +125,10 @@ impl App {
         let pty_rooms = Arc::new(RwLock::new(pty_map));
         let (reload_tx, _) = tokio::sync::watch::channel(0u64);
         let auth_mutation = Arc::new(parking_lot::Mutex::new(()));
+        let r2 = match &config.r2_transfer {
+            Some(r2_cfg) => Some(crate::r2::R2Service::open(r2_cfg.clone())?),
+            None => None,
+        };
         Ok(Self {
             mcp: Mcp {
                 hub,
@@ -137,6 +141,7 @@ impl App {
                 audit: audit.clone(),
                 session_clients: session_clients.clone(),
                 auth_mutation: auth_mutation.clone(),
+                r2,
             },
             auth,
             attachers: Arc::new(RwLock::new(Vec::new())),
@@ -305,6 +310,44 @@ impl App {
         *self.mcp.pty_rooms.write() = pty_rooms_map(pty_attach);
         self.mcp.reload_tx.send_modify(|seq| *seq += 1);
         self.audit.event("config_reloaded", json!({}));
+    }
+
+    /// Reload R2 transfer credentials and settings from the mounted Secret file.
+    /// On failure, the previously loaded credentials remain active.
+    pub fn reload_r2(&self, r2_config: Option<&crate::r2::R2Config>) {
+        match (&self.mcp.r2, r2_config) {
+            (Some(service), Some(cfg)) => match service.reload(cfg.clone()) {
+                Ok(report) => {
+                    self.audit.event(
+                        "r2_credentials_reloaded",
+                        json!({
+                            "fingerprint": report.fingerprint,
+                            "previous_fingerprint": report.previous_fingerprint,
+                            "changed": report.changed,
+                        }),
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(%error, "R2 credential reload failed; keeping previous credentials");
+                    self.audit.event(
+                        "r2_credentials_reload_failed",
+                        json!({ "reason": error.to_string() }),
+                    );
+                }
+            },
+            (None, Some(_)) => {
+                tracing::warn!(
+                    "[r2_transfer] added after startup; restart required to enable r2_presign_put"
+                );
+            }
+            (Some(_), None) => {
+                tracing::warn!(
+                    "[r2_transfer] removed from config; restart required to disable the service \
+                     (clients with removed r2_prefixes are revoked immediately)"
+                );
+            }
+            (None, None) => {}
+        }
     }
 
     pub fn spawn_pty_attachers(
@@ -537,6 +580,11 @@ async fn mcp_request(
     }
     let default_from = parse_from_query(raw_query.as_deref());
     let default_mention = parse_list_query(raw_query.as_deref(), "mention");
+    let peer = peer_label(addr, &headers);
+    let mut req_id_bytes = [0u8; 8];
+    let request_id = getrandom::fill(&mut req_id_bytes)
+        .ok()
+        .map(|()| hex::encode(req_id_bytes));
     match app
         .mcp
         .handle_with_defaults(
@@ -544,6 +592,8 @@ async fn mcp_request(
             request,
             default_from.as_deref(),
             default_mention.as_deref(),
+            Some(&peer),
+            request_id.as_deref(),
         )
         .await
     {

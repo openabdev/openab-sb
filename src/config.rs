@@ -58,6 +58,20 @@ struct RawConfig {
     pty_attach: Vec<RawPtyAttach>,
     #[serde(default, rename = "chat_room")]
     chat_rooms: Vec<RawChatRoom>,
+    r2_transfer: Option<RawR2Transfer>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawR2Transfer {
+    account_id: String,
+    bucket: String,
+    credentials_file: String,
+    default_ttl_secs: Option<u64>,
+    max_ttl_secs: Option<u64>,
+    max_content_length_bytes: Option<u64>,
+    max_requests_per_minute: Option<usize>,
+    max_bytes_per_hour: Option<u64>,
 }
 
 fn default_true() -> bool {
@@ -104,6 +118,10 @@ struct RawClient {
     manage_rooms: bool,
     #[serde(default)]
     provision_session_clients: bool,
+    /// Allowed R2 object key prefixes for `r2_presign_put` (PUT-only).
+    /// Deny-by-default: empty or absent hides the tool and refuses calls.
+    #[serde(default)]
+    r2_prefixes: Vec<String>,
     max_inflight: Option<usize>,
     /// Optional per-client override for global `audit_args`.
     audit_args: Option<bool>,
@@ -260,6 +278,8 @@ pub struct Principal {
     pub manage_rooms: bool,
     /// Whether this client can provision/revoke session-scoped room clients (#50).
     pub provision_session_clients: bool,
+    /// Allowed R2 object key prefixes for `r2_presign_put` (PUT-only).
+    pub r2_prefixes: BTreeSet<String>,
     /// This caller's in-flight cap on one computer. `None` = half the live
     /// socket's `max_inflight`, rounded up.
     pub max_inflight: Option<usize>,
@@ -283,6 +303,7 @@ impl Principal {
                     rooms: self.rooms.clone(),
                     manage_rooms: self.manage_rooms,
                     provision_session_clients: self.provision_session_clients,
+                    r2_prefixes: self.r2_prefixes.clone(),
                     max_inflight: self.max_inflight,
                     audit_args: self.audit_args,
                     wildcard: self.computers.is_any(),
@@ -302,6 +323,7 @@ impl Principal {
                         rooms: self.rooms.clone(),
                         manage_rooms: self.manage_rooms,
                         provision_session_clients: self.provision_session_clients,
+                        r2_prefixes: self.r2_prefixes.clone(),
                         max_inflight: self.max_inflight,
                         audit_args: self.audit_args,
                         wildcard: self.computers.is_any(),
@@ -311,21 +333,25 @@ impl Principal {
                         expires_at: None,
                     })
                 }
-                None => (!self.rooms.is_empty() || self.manage_rooms).then(|| Caller {
-                    principal: self.name.clone(),
-                    computer: None,
-                    tools: None,
-                    rooms: self.rooms.clone(),
-                    manage_rooms: self.manage_rooms,
-                    provision_session_clients: self.provision_session_clients,
-                    max_inflight: self.max_inflight,
-                    audit_args: self.audit_args,
-                    wildcard: false,
-                    client_token: None,
-                    is_session: false,
-                    session_room_identity: None,
-                    expires_at: None,
-                }),
+                None => {
+                    (!self.rooms.is_empty() || self.manage_rooms || !self.r2_prefixes.is_empty())
+                        .then(|| Caller {
+                            principal: self.name.clone(),
+                            computer: None,
+                            tools: None,
+                            rooms: self.rooms.clone(),
+                            manage_rooms: self.manage_rooms,
+                            provision_session_clients: self.provision_session_clients,
+                            r2_prefixes: self.r2_prefixes.clone(),
+                            max_inflight: self.max_inflight,
+                            audit_args: self.audit_args,
+                            wildcard: false,
+                            client_token: None,
+                            is_session: false,
+                            session_room_identity: None,
+                            expires_at: None,
+                        })
+                }
             },
         }
     }
@@ -341,6 +367,7 @@ pub struct Caller {
     pub rooms: BTreeSet<String>,
     pub manage_rooms: bool,
     pub provision_session_clients: bool,
+    pub r2_prefixes: BTreeSet<String>,
     pub max_inflight: Option<usize>,
     /// Optional per-caller override for global `audit_args`.
     pub audit_args: Option<bool>,
@@ -493,6 +520,7 @@ pub struct Config {
     pub timeouts: Timeouts,
     pub auth: Auth,
     pub pty_attach: Vec<PtyAttach>,
+    pub r2_transfer: Option<crate::r2::R2Config>,
 }
 
 impl Config {
@@ -577,10 +605,35 @@ impl Config {
                 max_inflight: in_flight_cap(c.max_inflight, &owner)?.unwrap_or(max_inflight),
             });
         }
-        if computers.is_empty() && raw.chat_rooms.is_empty() {
+        if computers.is_empty() && raw.chat_rooms.is_empty() && raw.r2_transfer.is_none() {
             bail!("nothing configured: add a [[computer]] or a [[chat_room]]");
         }
         let configured: Vec<&str> = computers.iter().map(|c| c.name.as_str()).collect();
+
+        // ---- r2 transfer -----------------------------------------------
+        let r2_transfer = match raw.r2_transfer {
+            Some(r2) => {
+                let cfg = crate::r2::R2Config {
+                    account_id: r2.account_id,
+                    bucket: r2.bucket,
+                    credentials_file: expand_home(&r2.credentials_file),
+                    default_ttl_secs: r2.default_ttl_secs.unwrap_or(crate::r2::DEFAULT_TTL_SECS),
+                    max_ttl_secs: r2.max_ttl_secs.unwrap_or(crate::r2::MAX_TTL_SECS),
+                    max_content_length_bytes: r2
+                        .max_content_length_bytes
+                        .unwrap_or(crate::r2::DEFAULT_MAX_CONTENT_LENGTH_BYTES),
+                    max_requests_per_minute: r2
+                        .max_requests_per_minute
+                        .unwrap_or(crate::r2::DEFAULT_MAX_REQUESTS_PER_MINUTE),
+                    max_bytes_per_hour: r2
+                        .max_bytes_per_hour
+                        .unwrap_or(crate::r2::DEFAULT_MAX_BYTES_PER_HOUR),
+                };
+                cfg.validate()?;
+                Some(cfg)
+            }
+            None => None,
+        };
 
         // ---- chat rooms --------------------------------------------------
         let mut chat_rooms: Vec<ChatRoom> = Vec::new();
@@ -644,6 +697,15 @@ impl Config {
                 .as_deref()
                 .map(|list| parse_rooms(list, &configured_rooms, &owner, "provision_rooms"))
                 .transpose()?;
+            let mut r2_prefixes = BTreeSet::new();
+            for raw_prefix in &c.r2_prefixes {
+                let normalized = crate::r2::validate_prefix(raw_prefix)
+                    .with_context(|| format!("{owner}: `r2_prefixes` entry {raw_prefix:?}"))?;
+                r2_prefixes.insert(normalized);
+            }
+            if !r2_prefixes.is_empty() && r2_transfer.is_none() {
+                bail!("{owner}: `r2_prefixes` is set, but `[r2_transfer]` is not configured");
+            }
             let access = match (c.tools.as_deref(), c.computers.as_ref()) {
                 (Some(_), Some(_)) => bail!(
                     "{owner}: `tools` and `computers` are both set. `tools` is the v1 form \
@@ -661,10 +723,15 @@ impl Config {
                 }
                 (None, Some(map)) => ComputerAccess::parse(map, &owner)?,
                 (None, None) => {
-                    if rooms.is_empty() && !c.manage_rooms && !c.provision_session_clients {
+                    if rooms.is_empty()
+                        && !c.manage_rooms
+                        && !c.provision_session_clients
+                        && r2_prefixes.is_empty()
+                    {
                         bail!(
-                            "{owner}: no `computers` and no `rooms`; name at least one computer \
-                             and its tools (or {{ \"*\" = [\"*\"] }}), or list `rooms`"
+                            "{owner}: no `computers`, no `rooms`, and no `r2_prefixes`; name at \
+                             least one computer and its tools (or {{ \"*\" = [\"*\"] }}), list \
+                             `rooms`, or list `r2_prefixes`"
                         );
                     }
                     ComputerAccess::None
@@ -682,6 +749,7 @@ impl Config {
                     provision_rooms,
                     manage_rooms: c.manage_rooms,
                     provision_session_clients: c.provision_session_clients,
+                    r2_prefixes,
                     max_inflight: in_flight_cap(c.max_inflight, &owner)?,
                     audit_args: c.audit_args,
                 },
@@ -792,6 +860,7 @@ impl Config {
                     provision_rooms: None,
                     manage_rooms: false,
                     provision_session_clients: false,
+                    r2_prefixes: BTreeSet::new(),
                     max_inflight: in_flight_cap(p.max_inflight, &owner)?,
                     audit_args: None,
                 },
@@ -834,6 +903,7 @@ impl Config {
                 chat_rooms,
             },
             pty_attach,
+            r2_transfer,
         })
     }
 

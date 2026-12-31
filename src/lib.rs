@@ -11,6 +11,7 @@ pub mod hub;
 pub mod mcp;
 pub(crate) mod persist;
 pub mod pty;
+pub mod r2;
 pub mod relay;
 pub mod server;
 pub mod session_clients;

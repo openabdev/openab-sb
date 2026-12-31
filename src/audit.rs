@@ -77,6 +77,10 @@ pub const DEFAULT_REDACT_FRAGMENTS: &[&str] = &[
     "bearer",
     "jwt",
     "privkey",
+    "signature",
+    "xamzsignature",
+    "presignedurl",
+    "uploadurl",
 ];
 /// Objects whose every value is redacted while their names are kept, because
 /// the names say nothing about the values: `exec`'s `env` (`GH_PAT`,
@@ -486,5 +490,28 @@ mod tests {
         assert!(!sanitized.chars().any(char::is_control));
         assert_eq!(sanitized.chars().count(), MAX_AUDIT_ROOM_CHARS);
         assert!(sanitized.starts_with("ops-"));
+    }
+
+    #[test]
+    fn r2_signature_and_presigned_urls_are_redacted() {
+        let sig_canary = "sig-canary-998877665544";
+        let url_canary =
+            "https://example.r2.cloudflarestorage.com/b/k?X-Amz-Signature=sig-canary-998877665544";
+        let on = Audit::with_sink(Box::new(std::io::sink()), true);
+        let payload = json!({
+            "signature": sig_canary,
+            "X-Amz-Signature": sig_canary,
+            "presigned_url": url_canary,
+            "presignedUrl": url_canary,
+            "upload_url": url_canary,
+            "uploadUrl": url_canary,
+            "bucket": "muse-transfer",
+            "key": "inbox/alice/file.bin",
+        });
+        let rendered = on.args(Some(&payload)).unwrap();
+        assert!(!rendered.contains(sig_canary), "{rendered}");
+        assert!(!rendered.contains("cloudflarestorage"), "{rendered}");
+        assert!(rendered.contains("muse-transfer"), "{rendered}");
+        assert!(rendered.contains("\"key\":\"<redacted:"), "{rendered}");
     }
 }
