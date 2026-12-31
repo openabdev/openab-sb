@@ -32,6 +32,7 @@ pub const ROOM_LIST_TOOL: &str = "room_list";
 pub const ROOM_CREATE_TOOL: &str = "room_create";
 pub const ROOM_UPDATE_TOOL: &str = "room_update";
 pub const ROOM_DELETE_TOOL: &str = "room_delete";
+pub const R2_PRESIGN_PUT_TOOL: &str = "r2_presign_put";
 /// Server-side wait cap for `room_poll`, short enough to stay under typical
 /// MCP client tool-call timeouts.
 pub const MAX_ROOM_POLL_WAIT_SECS: u64 = 25;
@@ -64,6 +65,7 @@ pub struct Mcp {
     pub audit: Audit,
     pub session_clients: crate::session_clients::SessionClientStore,
     pub auth_mutation: Arc<parking_lot::Mutex<()>>,
+    pub r2: Option<crate::r2::R2Service>,
 }
 
 enum MemberTicket {
@@ -81,7 +83,8 @@ impl Mcp {
     /// Answer one JSON-RPC message for one caller on one computer. `None` = it
     /// was a notification.
     pub async fn handle(&self, who: &Caller, request: Value) -> Option<Value> {
-        self.handle_with_defaults(who, request, None, None).await
+        self.handle_with_defaults(who, request, None, None, None, None)
+            .await
     }
 
     /// Answer one JSON-RPC message with an optional request-level default
@@ -92,18 +95,21 @@ impl Mcp {
         request: Value,
         default_from: Option<&[String]>,
     ) -> Option<Value> {
-        self.handle_with_defaults(who, request, default_from, None)
+        self.handle_with_defaults(who, request, default_from, None, None, None)
             .await
     }
 
     /// Answer one JSON-RPC message with optional request-level default
-    /// filters (from `?from=` and `?mention=`) for `room_fetch` / `room_poll`.
+    /// filters (from `?from=` and `?mention=`) for `room_fetch` / `room_poll`,
+    /// plus optional audit metadata (`peer` and `request_id`).
     pub async fn handle_with_defaults(
         &self,
         who: &Caller,
         request: Value,
         default_from: Option<&[String]>,
         default_mention: Option<&[String]>,
+        peer: Option<&str>,
+        request_id: Option<&str>,
     ) -> Option<Value> {
         let Some(object) = request.as_object() else {
             return Some(rpc_error(
@@ -131,8 +137,16 @@ impl Mcp {
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => Some(self.tools_list(who, id, request).await),
             "tools/call" => Some(
-                self.tools_call(who, id, request, default_from, default_mention)
-                    .await,
+                self.tools_call(
+                    who,
+                    id,
+                    request,
+                    default_from,
+                    default_mention,
+                    peer,
+                    request_id,
+                )
+                .await,
             ),
             _ => Some(rpc_error(
                 id,
@@ -375,13 +389,90 @@ impl Mcp {
         tools
     }
 
+    fn r2_presign_put_tool(prefixes: &BTreeSet<String>, r2: &crate::r2::R2Service) -> Value {
+        let cfg = r2.config();
+        let allowed: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+        json!({
+            "name": R2_PRESIGN_PUT_TOOL,
+            "description": format!(
+                "Issue a short-lived PUT-only presigned URL for uploading an object to the \
+                 low-trust staging bucket `{}` under one of your allowed prefixes ({}). \
+                 Object keys are generated server-side; `content_length` is required and signed. \
+                 Never upload secrets, credentials, or PII.",
+                cfg.bucket,
+                allowed.join(", ")
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prefix": {
+                        "type": "string",
+                        "description": "Object key prefix (must end with `/` and match your allowlist)"
+                    },
+                    "filename": {
+                        "type": "string",
+                        "description": "Optional basename appended after the server-generated timestamp and random id"
+                    },
+                    "content_length": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": cfg.max_content_length_bytes,
+                        "description": "Exact payload byte length (required and signed)"
+                    },
+                    "content_type": {
+                        "type": "string",
+                        "description": "Optional MIME Content-Type header (if provided, signed exactly)"
+                    },
+                    "ttl_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": cfg.max_ttl_secs,
+                        "description": format!(
+                            "Optional URL lifetime in seconds (default {}, max {}; values above max are rejected)",
+                            cfg.default_ttl_secs, cfg.max_ttl_secs
+                        )
+                    }
+                },
+                "required": ["prefix", "content_length"],
+                "additionalProperties": false
+            }
+        })
+    }
+
+    fn live_client_r2_prefixes(&self, who: &Caller) -> BTreeSet<String> {
+        if who.is_session {
+            return BTreeSet::new();
+        }
+        let Some(token) = &who.client_token else {
+            return BTreeSet::new();
+        };
+        let now = crate::session_clients::current_unix_secs();
+        let auth = self.auth.read();
+        auth.clients
+            .iter()
+            .find(|client| {
+                client.principal.name == who.principal
+                    && !client.is_expired_at(now)
+                    && !client.is_session_client()
+                    && client.token.matches(token)
+            })
+            .map(|client| client.principal.r2_prefixes.clone())
+            .unwrap_or_default()
+    }
+
     async fn tools_list(&self, who: &Caller, id: Value, request: Value) -> Value {
+        let live_r2_prefixes = self.live_client_r2_prefixes(who);
         let builtin_tools = |computer: Option<&str>| -> Vec<Value> {
             let mut list = Vec::new();
             if let Some(computer) = computer {
                 list.push(Self::status_tool(computer));
             }
             list.extend(Self::room_tools(&who.rooms, who.manage_rooms));
+            if let Some(r2) = &self.r2 {
+                if !who.is_session && !live_r2_prefixes.is_empty() {
+                    list.push(Self::r2_presign_put_tool(&live_r2_prefixes, r2));
+                }
+            }
             list
         };
         let (Some(computer), Some(tools_allow)) = (&who.computer, &who.tools) else {
@@ -436,7 +527,10 @@ impl Mcp {
             tool.get("name")
                 .and_then(Value::as_str)
                 .is_some_and(|name| {
-                    name != STATUS_TOOL && !is_room_tool(name) && tools_allow.allows(name)
+                    name != STATUS_TOOL
+                        && name != R2_PRESIGN_PUT_TOOL
+                        && !is_room_tool(name)
+                        && tools_allow.allows(name)
                 })
         });
         tools.extend(builtin_tools(Some(computer)));
@@ -447,6 +541,7 @@ impl Mcp {
         response
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn tools_call(
         &self,
         who: &Caller,
@@ -454,6 +549,8 @@ impl Mcp {
         request: Value,
         default_from: Option<&[String]>,
         default_mention: Option<&[String]>,
+        peer: Option<&str>,
+        request_id: Option<&str>,
     ) -> Value {
         let params = request.get("params");
         let Some(name) = params
@@ -469,6 +566,10 @@ impl Mcp {
         let arguments = params.and_then(|p| p.get("arguments"));
         if arguments.is_some_and(|a| !a.is_object()) {
             return rpc_error(id, -32602, "params.arguments must be an object");
+        }
+
+        if name == R2_PRESIGN_PUT_TOOL {
+            return self.call_r2_presign_put(who, id, arguments, peer, request_id);
         }
 
         if is_room_tool(&name) {
@@ -586,6 +687,184 @@ impl Mcp {
                 record(outcome, Some(error.rpc_code()), 0);
                 rpc_error(id, error.rpc_code(), error.message())
             }
+        }
+    }
+
+    fn call_r2_presign_put(
+        &self,
+        who: &Caller,
+        id: Value,
+        arguments: Option<&Value>,
+        peer: Option<&str>,
+        request_id: Option<&str>,
+    ) -> Value {
+        let deny =
+            |reason: &str, prefix: Option<&str>, content_length: Option<u64>, msg: String| {
+                self.audit.event(
+                    "r2_presign_denied",
+                    json!({
+                        "principal": who.principal,
+                        "peer": peer,
+                        "request_id": request_id,
+                        "prefix": prefix,
+                        "content_length": content_length,
+                        "reason": reason,
+                    }),
+                );
+                tool_result(id.clone(), msg, None, true)
+            };
+
+        if who.is_session {
+            return deny(
+                "session_client_forbidden",
+                None,
+                None,
+                format!(
+                    "session-scoped caller `{}` is not allowed to use `{R2_PRESIGN_PUT_TOOL}`",
+                    who.principal
+                ),
+            );
+        }
+
+        let Some(r2) = &self.r2 else {
+            return deny(
+                "r2_not_configured",
+                None,
+                None,
+                format!("`{R2_PRESIGN_PUT_TOOL}` is not configured on this switchboard"),
+            );
+        };
+
+        let allowed_prefixes = self.live_client_r2_prefixes(who);
+        if allowed_prefixes.is_empty() {
+            return deny(
+                "no_r2_prefixes",
+                None,
+                None,
+                format!(
+                    "caller `{}` is not allowed to use `{R2_PRESIGN_PUT_TOOL}`",
+                    who.principal
+                ),
+            );
+        }
+
+        let empty = Map::new();
+        let args = arguments.and_then(Value::as_object).unwrap_or(&empty);
+        for key in args.keys() {
+            if !matches!(
+                key.as_str(),
+                "prefix" | "filename" | "content_length" | "content_type" | "ttl_secs"
+            ) {
+                return deny(
+                    "unexpected_argument",
+                    None,
+                    None,
+                    format!("unexpected argument `{key}`"),
+                );
+            }
+        }
+
+        let Some(prefix) = args.get("prefix").and_then(Value::as_str) else {
+            return deny(
+                "missing_prefix",
+                None,
+                None,
+                "`prefix` is required and must be a string".to_owned(),
+            );
+        };
+
+        let Some(content_length) = args.get("content_length").and_then(Value::as_u64) else {
+            return deny(
+                "missing_content_length",
+                Some(prefix),
+                None,
+                "`content_length` is required and must be a positive integer".to_owned(),
+            );
+        };
+
+        let filename = match args.get("filename") {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some(s) => Some(s),
+                None => {
+                    return deny(
+                        "invalid_filename",
+                        Some(prefix),
+                        Some(content_length),
+                        "`filename` must be a string".to_owned(),
+                    );
+                }
+            },
+        };
+
+        let content_type = match args.get("content_type") {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some(s) => Some(s),
+                None => {
+                    return deny(
+                        "invalid_content_type",
+                        Some(prefix),
+                        Some(content_length),
+                        "`content_type` must be a string".to_owned(),
+                    );
+                }
+            },
+        };
+
+        let ttl_secs = match args.get("ttl_secs") {
+            None => None,
+            Some(v) => match v.as_u64() {
+                Some(n) => Some(n),
+                None => {
+                    return deny(
+                        "invalid_ttl_secs",
+                        Some(prefix),
+                        Some(content_length),
+                        "`ttl_secs` must be a positive integer".to_owned(),
+                    );
+                }
+            },
+        };
+
+        match r2.presign_put(
+            &who.principal,
+            &allowed_prefixes,
+            crate::r2::PresignPutRequest {
+                prefix,
+                filename,
+                content_length,
+                content_type,
+                ttl_secs,
+            },
+        ) {
+            Ok((response, key_fingerprint)) => {
+                // Audit records issuance metadata ONLY — never the signed URL or signature.
+                self.audit.event(
+                    "r2_presign",
+                    json!({
+                        "principal": who.principal,
+                        "peer": peer,
+                        "request_id": request_id,
+                        "bucket": response.bucket,
+                        "prefix": prefix,
+                        "key": response.key,
+                        "content_length": response.content_length,
+                        "content_type": response.content_type,
+                        "ttl_secs": response.ttl_secs,
+                        "expires_at": response.expires_at,
+                        "key_fingerprint": key_fingerprint,
+                    }),
+                );
+                let payload = serde_json::to_value(&response).unwrap_or_else(|_| json!({}));
+                tool_result(id, payload.to_string(), Some(payload), false)
+            }
+            Err(err) => deny(
+                &err.reason,
+                Some(prefix),
+                Some(content_length),
+                format!("r2_presign_put refused: {}", err.reason),
+            ),
         }
     }
 

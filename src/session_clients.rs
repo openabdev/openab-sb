@@ -112,6 +112,7 @@ impl SessionClientRecord {
                 provision_rooms: None,
                 manage_rooms: false,
                 provision_session_clients: false,
+                r2_prefixes: BTreeSet::new(),
                 max_inflight: None,
                 audit_args: self.audit_args,
             },

@@ -290,10 +290,11 @@ async fn serve(path: PathBuf) -> Result<()> {
                         }
                         let auth = fresh.auth;
                         app.reload_auth(auth, &fresh.pty_attach);
+                        app.reload_r2(fresh.r2_transfer.as_ref());
                         tracing::info!(
-                            "clients, computers, chat rooms, in-flight limits and pty-attach policies \
-                             reloaded (listen, timeouts, audit settings and the attach urls need a \
-                             restart)"
+                            "clients, computers, chat rooms, in-flight limits, r2 credentials and \
+                             pty-attach policies reloaded (listen, timeouts, audit settings and \
+                             the attach urls need a restart)"
                         );
                     }
                     Err(error) => {
