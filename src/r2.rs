@@ -40,7 +40,10 @@ pub const MAX_TTL_SECS: u64 = 900;
 pub const DEFAULT_MAX_CONTENT_LENGTH_BYTES: u64 = 104_857_600;
 /// Default per-(principal, prefix) issuance cap per minute.
 pub const DEFAULT_MAX_REQUESTS_PER_MINUTE: usize = 30;
-/// Default per-(principal, prefix) cumulative signed bytes cap per hour (1 GiB).
+/// Default per-(principal, prefix) cumulative signed-issuance cap per hour (1 GiB).
+///
+/// This caps total bytes authorized across issued presigned URLs, not actual
+/// bucket storage usage (issued URLs may go unused or be replayed until expiry).
 pub const DEFAULT_MAX_BYTES_PER_HOUR: u64 = 1_073_741_824;
 /// Maximum accepted length of a sanitized filename basename.
 pub const MAX_FILENAME_CHARS: usize = 128;
@@ -246,9 +249,13 @@ pub struct R2Service {
     inner: Arc<R2Inner>,
 }
 
+struct R2Snapshot {
+    config: R2Config,
+    credentials: R2Credentials,
+}
+
 struct R2Inner {
-    config: RwLock<R2Config>,
-    credentials: RwLock<Option<R2Credentials>>,
+    state: RwLock<R2Snapshot>,
     limiter: Mutex<RateLimiter>,
 }
 
@@ -260,8 +267,10 @@ impl R2Service {
         let creds = R2Credentials::load(&config.credentials_file)?;
         Ok(Self {
             inner: Arc::new(R2Inner {
-                config: RwLock::new(config),
-                credentials: RwLock::new(Some(creds)),
+                state: RwLock::new(R2Snapshot {
+                    config,
+                    credentials: creds,
+                }),
                 limiter: Mutex::new(RateLimiter::default()),
             }),
         })
@@ -272,26 +281,30 @@ impl R2Service {
         config.validate()?;
         Ok(Self {
             inner: Arc::new(R2Inner {
-                config: RwLock::new(config),
-                credentials: RwLock::new(Some(creds)),
+                state: RwLock::new(R2Snapshot {
+                    config,
+                    credentials: creds,
+                }),
                 limiter: Mutex::new(RateLimiter::default()),
             }),
         })
     }
 
-    /// Re-read credentials (and swap config) on SIGHUP.
-    /// On credential load failure, the previous credentials and config remain active.
+    /// Atomically re-read credentials and swap config + credentials on SIGHUP.
+    /// On validation or credential load failure, the previous snapshot remains active.
     pub fn reload(&self, new_config: R2Config) -> Result<ReloadReport> {
         new_config.validate()?;
         let fresh = R2Credentials::load(&new_config.credentials_file)?;
         let new_fp = fresh.fingerprint().to_owned();
         let previous_fingerprint = {
-            let mut creds_guard = self.inner.credentials.write();
-            let prev = creds_guard.as_ref().map(|c| c.fingerprint().to_owned());
-            *creds_guard = Some(fresh);
-            prev
+            let mut state = self.inner.state.write();
+            let prev = state.credentials.fingerprint().to_owned();
+            *state = R2Snapshot {
+                config: new_config,
+                credentials: fresh,
+            };
+            Some(prev)
         };
-        *self.inner.config.write() = new_config;
         let changed = previous_fingerprint.as_deref() != Some(new_fp.as_str());
         Ok(ReloadReport {
             previous_fingerprint,
@@ -301,15 +314,11 @@ impl R2Service {
     }
 
     pub fn config(&self) -> R2Config {
-        self.inner.config.read().clone()
+        self.inner.state.read().config.clone()
     }
 
     pub fn fingerprint(&self) -> Option<String> {
-        self.inner
-            .credentials
-            .read()
-            .as_ref()
-            .map(|c| c.fingerprint().to_owned())
+        Some(self.inner.state.read().credentials.fingerprint().to_owned())
     }
 
     /// Validate policy, enforce rate/byte caps, generate a unique object key,
@@ -348,24 +357,21 @@ impl R2Service {
             return Err(PresignError::denied("prefix_not_allowed"));
         }
 
-        let config = self.inner.config.read().clone();
+        let (config, creds) = {
+            let state = self.inner.state.read();
+            (state.config.clone(), state.credentials.clone())
+        };
         if config.max_ttl_secs == 0 || config.max_ttl_secs > MAX_TTL_SECS {
             return Err(PresignError::internal("invalid_max_ttl_config"));
         }
 
         let ttl_secs = req.ttl_secs.unwrap_or(config.default_ttl_secs);
         if ttl_secs == 0 || ttl_secs > config.max_ttl_secs || ttl_secs > MAX_TTL_SECS {
-            return Err(PresignError::invalid(format!(
-                "ttl_secs must be 1..={}",
-                config.max_ttl_secs.min(MAX_TTL_SECS)
-            )));
+            return Err(PresignError::invalid("invalid_ttl_secs"));
         }
 
         if req.content_length == 0 || req.content_length > config.max_content_length_bytes {
-            return Err(PresignError::invalid(format!(
-                "content_length must be 1..={}",
-                config.max_content_length_bytes
-            )));
+            return Err(PresignError::invalid("invalid_content_length"));
         }
 
         let content_type = match req.content_type {
@@ -378,13 +384,6 @@ impl R2Service {
 
         let key = generate_object_key(&prefix, now, random_hex, req.filename)
             .map_err(|_| PresignError::invalid("invalid_filename"))?;
-
-        let creds = self
-            .inner
-            .credentials
-            .read()
-            .clone()
-            .ok_or_else(|| PresignError::internal("credentials_unavailable"))?;
 
         // Atomic check-and-record against per-(principal, prefix) caps.
         {
@@ -647,7 +646,26 @@ pub fn validate_content_type(raw: &str) -> Result<String> {
             bail!("content_type parameters contain invalid characters");
         }
     }
-    Ok(trimmed.to_owned())
+    Ok(collapse_spaces(trimmed))
+}
+
+/// Collapse runs of ASCII spaces to a single space, matching AWS SigV4
+/// canonical header value normalization (`Trimall`).
+fn collapse_spaces(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
 }
 
 /// Sanitize a caller-supplied filename into a safe basename.
@@ -1104,5 +1122,158 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             assert_eq!(mode, 0o400);
         }
+    }
+
+    #[test]
+    fn content_type_normalizes_repeated_whitespace_and_matches_signature() {
+        assert_eq!(
+            validate_content_type("text/plain;   charset=utf-8").unwrap(),
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(
+            validate_content_type("  text/plain;charset=utf-8  ").unwrap(),
+            "text/plain;charset=utf-8"
+        );
+        assert!(validate_content_type("text/plain;\tcharset=utf-8").is_err());
+
+        let svc = R2Service::with_credentials(
+            sample_config(PathBuf::from("/nonexistent")),
+            sample_creds(),
+        )
+        .unwrap();
+        let allow = BTreeSet::from(["inbox/alice/".to_owned()]);
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 30, 0).unwrap();
+        let t0 = Instant::now();
+
+        let (resp, _) = svc
+            .presign_put_at(
+                "alice",
+                &allow,
+                PresignPutRequest {
+                    prefix: "inbox/alice/",
+                    filename: Some("note.txt"),
+                    content_length: 42,
+                    content_type: Some("text/plain;   charset=utf-8"),
+                    ttl_secs: Some(120),
+                },
+                now,
+                t0,
+                "aabbccdd",
+            )
+            .unwrap();
+
+        assert_eq!(
+            resp.content_type.as_deref(),
+            Some("text/plain; charset=utf-8")
+        );
+        assert_eq!(
+            resp.headers.get("content-type").map(String::as_str),
+            Some("text/plain; charset=utf-8")
+        );
+
+        let expected_url = sign_put_url(
+            "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com",
+            "muse-transfer",
+            &resp.key,
+            &sample_creds(),
+            now,
+            120,
+            42,
+            Some("text/plain; charset=utf-8"),
+        );
+        assert_eq!(resp.url, expected_url);
+    }
+
+    #[test]
+    fn reload_is_atomic_across_concurrent_presigns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pid = std::process::id();
+        let creds_a_path = std::env::temp_dir().join(format!("openab-sb-r2-gen-a-{pid}.json"));
+        let creds_b_path = std::env::temp_dir().join(format!("openab-sb-r2-gen-b-{pid}.json"));
+        std::fs::write(
+            &creds_a_path,
+            r#"{"access_key_id":"GENAKEYID1111","secret_access_key":"GENASECRET1111"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &creds_b_path,
+            r#"{"access_key_id":"GENBKEYID2222","secret_access_key":"GENBSECRET2222"}"#,
+        )
+        .unwrap();
+
+        let mut cfg_a = sample_config(creds_a_path.clone());
+        cfg_a.bucket = "bucket-gen-a".to_owned();
+        cfg_a.max_requests_per_minute = 1_000_000;
+        cfg_a.max_bytes_per_hour = u64::MAX / 2;
+
+        let mut cfg_b = sample_config(creds_b_path.clone());
+        cfg_b.bucket = "bucket-gen-b".to_owned();
+        cfg_b.max_requests_per_minute = 1_000_000;
+        cfg_b.max_bytes_per_hour = u64::MAX / 2;
+
+        let svc = R2Service::open(cfg_a.clone()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reloader = stop.clone();
+        let svc_reloader = svc.clone();
+
+        let reloader = std::thread::spawn(move || {
+            let mut flip = false;
+            while !stop_reloader.load(Ordering::Relaxed) {
+                let target = if flip { cfg_a.clone() } else { cfg_b.clone() };
+                svc_reloader.reload(target).unwrap();
+                flip = !flip;
+            }
+        });
+
+        let allow = BTreeSet::from(["inbox/alice/".to_owned()]);
+        let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 30, 0).unwrap();
+        let mut readers = Vec::new();
+        for tid in 0..4 {
+            let svc_reader = svc.clone();
+            let allow_reader = allow.clone();
+            readers.push(std::thread::spawn(move || {
+                for i in 0..500 {
+                    let (resp, fp) = svc_reader
+                        .presign_put_at(
+                            "alice",
+                            &allow_reader,
+                            PresignPutRequest {
+                                prefix: "inbox/alice/",
+                                filename: None,
+                                content_length: 10,
+                                content_type: Some("text/plain"),
+                                ttl_secs: Some(60),
+                            },
+                            now,
+                            Instant::now(),
+                            &format!("{tid:x}{i:04x}"),
+                        )
+                        .unwrap();
+                    match fp.as_str() {
+                        "1111" => {
+                            assert_eq!(resp.bucket, "bucket-gen-a");
+                            assert!(resp.url.contains("/bucket-gen-a/"));
+                            assert!(resp.url.contains("GENAKEYID1111"));
+                        }
+                        "2222" => {
+                            assert_eq!(resp.bucket, "bucket-gen-b");
+                            assert!(resp.url.contains("/bucket-gen-b/"));
+                            assert!(resp.url.contains("GENBKEYID2222"));
+                        }
+                        other => panic!("unexpected fingerprint: {other}"),
+                    }
+                }
+            }));
+        }
+
+        for r in readers {
+            r.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        reloader.join().unwrap();
+
+        let _ = std::fs::remove_file(&creds_a_path);
+        let _ = std::fs::remove_file(&creds_b_path);
     }
 }

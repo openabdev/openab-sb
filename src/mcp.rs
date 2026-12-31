@@ -711,7 +711,17 @@ impl Mcp {
                         "reason": reason,
                     }),
                 );
-                tool_result(id.clone(), msg, None, true)
+                let formatted = if msg.starts_with("r2_presign_put refused:") {
+                    msg
+                } else {
+                    format!("r2_presign_put refused: {reason}: {msg}")
+                };
+                tool_result(
+                    id.clone(),
+                    formatted,
+                    Some(json!({ "error": reason })),
+                    true,
+                )
             };
 
         if who.is_session {

@@ -286,6 +286,9 @@ async fn serve(path: PathBuf) -> Result<()> {
                                 "reload rejected: require_user requires a loopback bound listener; \
                                  keeping the old credentials"
                             );
+                            app.record_reload_failed(
+                                "require_user requires a loopback bound listener",
+                            );
                             continue;
                         }
                         let auth = fresh.auth;
@@ -298,7 +301,8 @@ async fn serve(path: PathBuf) -> Result<()> {
                         );
                     }
                     Err(error) => {
-                        tracing::error!(%error, "reload failed; keeping the old credentials")
+                        tracing::error!(%error, "reload failed; keeping the old credentials");
+                        app.record_reload_failed(&error.to_string());
                     }
                 }
             }

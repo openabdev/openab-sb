@@ -312,6 +312,12 @@ impl App {
         self.audit.event("config_reloaded", json!({}));
     }
 
+    /// Emit an audit event when a SIGHUP reload fails before auth or R2 state is swapped.
+    pub fn record_reload_failed(&self, reason: &str) {
+        self.audit
+            .event("config_reload_failed", json!({ "reason": reason }));
+    }
+
     /// Reload R2 transfer credentials and settings from the mounted Secret file.
     /// On failure, the previously loaded credentials remain active.
     pub fn reload_r2(&self, r2_config: Option<&crate::r2::R2Config>) {
