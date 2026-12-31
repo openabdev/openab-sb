@@ -74,7 +74,10 @@ r2_prefixes = ["inbox/alice/"]
     assert!(parsed.auth.clients[0].resolve(None).is_some());
 
     // max_ttl_secs > 900 rejected at config load time.
-    let bad_ttl = ok_cfg.replace("bucket = \"muse-transfer\"", "bucket = \"muse-transfer\"\nmax_ttl_secs = 901");
+    let bad_ttl = ok_cfg.replace(
+        "bucket = \"muse-transfer\"",
+        "bucket = \"muse-transfer\"\nmax_ttl_secs = 901",
+    );
     assert!(Config::parse(&bad_ttl).is_err());
 
     // Invalid prefix rejected.
