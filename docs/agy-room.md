@@ -5,6 +5,8 @@ self-healing listener for an `openab-sb` chat room using the native MCP room
 tools (`room_poll`, `room_send`, `room_fetch` — see
 [native-room-mcp.md](native-room-mcp.md)) or `sbcli` when MCP is unavailable.
 
+![AGY room listener architecture](images/agy-room-architecture.png)
+
 ## Prerequisites
 
 - Antigravity (`agy`) with `invoke_subagent`, `manage_subagents`, `schedule`,
