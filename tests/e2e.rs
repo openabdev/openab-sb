@@ -2275,3 +2275,411 @@ async fn require_user_enforced_on_mcp_and_computers_with_audit() {
         assert!(entry["reason"].is_string());
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sighup_reloads_client_tokens_preserves_session_clients_and_warns_on_restart_only_changes()
+{
+    struct TempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("openab-sb-{label}-{}-{seq}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    struct ChildGuard(Option<std::process::Child>);
+
+    impl ChildGuard {
+        fn id(&self) -> u32 {
+            self.0.as_ref().expect("child already reaped").id()
+        }
+
+        fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+            self.0.as_mut().expect("child already reaped").try_wait()
+        }
+
+        fn wait_for_exit(mut self, timeout: Duration) -> std::process::ExitStatus {
+            let mut child = self.0.take().expect("child already reaped");
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait failed") {
+                    return status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("openab-sb did not exit within {timeout:?} after SIGTERM");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    fn send_signal(pid: u32, sig: &str) {
+        let status = std::process::Command::new("kill")
+            .args([sig, &pid.to_string()])
+            .status()
+            .expect("failed to invoke kill");
+        assert!(status.success(), "kill {sig} {pid} exited with {status}");
+    }
+
+    fn write_config_atomic(path: &std::path::Path, content: &str) {
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, content).unwrap();
+        std::fs::rename(&tmp, path).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_config(
+        addr: SocketAddr,
+        audit_path: &std::path::Path,
+        global_audit_args: bool,
+        cursors_path: &std::path::Path,
+        caller_token: &str,
+        parent_false_token: &str,
+        parent_false_audit_args: bool,
+        parent_true_token: &str,
+    ) -> String {
+        format!(
+            r#"
+listen = "{addr}"
+audit_path = {audit_path:?}
+audit_args = {global_audit_args}
+room_cursors_path = {cursors_path:?}
+
+[[computer]]
+name = "c1"
+secret_sha256 = {vm_secret:?}
+
+[[chat_room]]
+name = "ops"
+secret_sha256 = {room_secret:?}
+
+[[client]]
+name = "caller"
+token_sha256 = {caller:?}
+default_computer = "c1"
+computers = {{ c1 = ["sys_info"] }}
+audit_args = true
+
+[[client]]
+name = "parent-false"
+token_sha256 = {parent_false:?}
+rooms = ["ops"]
+provision_session_clients = true
+audit_args = {parent_false_audit_args}
+
+[[client]]
+name = "parent-true"
+token_sha256 = {parent_true:?}
+rooms = ["ops"]
+provision_session_clients = true
+audit_args = true
+"#,
+            vm_secret = verifier(VM_SECRET),
+            room_secret = verifier("ops-room-secret-0123456789"),
+            caller = verifier(caller_token),
+            parent_false = verifier(parent_false_token),
+            parent_true = verifier(parent_true_token),
+        )
+    }
+
+    const CALLER_V1: &str = "caller-v1-token-0123456789";
+    const CALLER_V2: &str = "caller-v2-token-0123456789";
+    const PARENT_FALSE_V1: &str = "parent-false-v1-0123456789";
+    const PARENT_FALSE_V2: &str = "parent-false-v2-0123456789";
+    const PARENT_TRUE_V1: &str = "parent-true-v1-0123456789";
+    const PARENT_TRUE_V2: &str = "parent-true-v2-0123456789";
+
+    let dir = TempDir::new("sighup-e2e");
+    let config_path = dir.path.join("openab-sb.toml");
+    let audit_path = dir.path.join("audit.jsonl");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let alt_cursors_path = dir.path.join("room-cursors-alt.json");
+    let session_clients_path = dir.path.join("session-clients.json");
+    let stderr_path = dir.path.join("stderr.log");
+
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+
+    let initial_cfg = render_config(
+        addr,
+        &audit_path,
+        true,
+        &cursors_path,
+        CALLER_V1,
+        PARENT_FALSE_V1,
+        false,
+        PARENT_TRUE_V1,
+    );
+    write_config_atomic(&config_path, &initial_cfg);
+
+    let stderr_file = std::fs::File::create(&stderr_path).unwrap();
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_openab-sb"))
+        .args(["serve", "--config"])
+        .arg(&config_path)
+        .env("RUST_LOG", "openab_sb=info")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(stderr_file)
+        .spawn()
+        .expect("failed to spawn openab-sb binary");
+    let mut child = ChildGuard(Some(child));
+
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // Wait for /healthz to come up.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("openab-sb exited early with {status}:\n{stderr}");
+        }
+        if let Ok(resp) = http.get(format!("http://{addr}/healthz")).send().await {
+            if resp.status().as_u16() == 200 {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for openab-sb /healthz on {addr}:\n{}",
+            std::fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Attach a fake computer and wait for /readyz.
+    let vm = fake_vm(addr, VM_SECRET, "vm-1").await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(resp) = http.get(format!("http://{addr}/readyz")).send().await {
+            if resp.status().as_u16() == 200 {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for /readyz"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Verify initial caller token works.
+    let resp = http
+        .get(format!("http://{addr}/computers"))
+        .bearer_auth(CALLER_V1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+
+    // Provision two session clients with distinct inherited audit_args values.
+    let resp_false = http
+        .post(format!("http://{addr}/v1/session-clients"))
+        .bearer_auth(PARENT_FALSE_V1)
+        .json(&json!({ "room": "ops", "client_name": "sess-false" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_false.status().as_u16(), 201);
+    let sess_false_tok = resp_false.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let resp_true = http
+        .post(format!("http://{addr}/v1/session-clients"))
+        .bearer_auth(PARENT_TRUE_V1)
+        .json(&json!({ "room": "ops", "client_name": "sess-true" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_true.status().as_u16(), 201);
+    let sess_true_tok = resp_true.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for tok in [&sess_false_tok, &sess_true_tok] {
+        let resp = http
+            .get(format!("http://{addr}/room/ops/messages?after=0"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // Update config with:
+    // - rotated [[client]] tokens for caller and both parent clients
+    // - changed parent-false audit_args (false -> true)
+    // - restart-only changes: global audit_args (true -> false) and room_cursors_path
+    let reloaded_cfg = render_config(
+        addr,
+        &audit_path,
+        false,
+        &alt_cursors_path,
+        CALLER_V2,
+        PARENT_FALSE_V2,
+        true,
+        PARENT_TRUE_V2,
+    );
+    write_config_atomic(&config_path, &reloaded_cfg);
+
+    // Deliver a real SIGHUP signal to the running openab-sb process.
+    send_signal(child.id(), "-HUP");
+
+    // Poll until the old caller token is rejected with 401.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("openab-sb exited unexpectedly after SIGHUP with {status}:\n{stderr}");
+        }
+        let status = http
+            .get(format!("http://{addr}/computers"))
+            .bearer_auth(CALLER_V1)
+            .send()
+            .await
+            .unwrap()
+            .status()
+            .as_u16();
+        if status == 401 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "old caller token still accepted after SIGHUP (last status={status}):\n{}",
+            std::fs::read_to_string(&stderr_path).unwrap_or_default()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // New caller token works for /computers and MCP tool calls; VM stays attached.
+    let computers_resp = http
+        .get(format!("http://{addr}/computers"))
+        .bearer_auth(CALLER_V2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(computers_resp.status().as_u16(), 200);
+
+    let mcp_resp = http
+        .post(format!("http://{addr}/mcp"))
+        .bearer_auth(CALLER_V2)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "sys_info", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_resp.status().as_u16(), 200);
+    let mcp_body: Value = mcp_resp.json().await.unwrap();
+    assert_eq!(mcp_body["result"]["isError"], false, "{mcp_body}");
+    assert!(!vm.is_closed(), "SIGHUP token rotation must not evict VM");
+
+    // Old parent tokens are rejected; new parent tokens work.
+    for old_tok in [PARENT_FALSE_V1, PARENT_TRUE_V1] {
+        let resp = http
+            .post(format!("http://{addr}/v1/session-clients"))
+            .bearer_auth(old_tok)
+            .json(&json!({ "room": "ops", "client_name": "should-fail" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 401);
+    }
+    for (idx, new_tok) in [PARENT_FALSE_V2, PARENT_TRUE_V2].iter().enumerate() {
+        let resp = http
+            .post(format!("http://{addr}/v1/session-clients"))
+            .bearer_auth(new_tok)
+            .json(&json!({ "room": "ops", "client_name": format!("after-reload-{idx}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 201);
+    }
+
+    // Previously provisioned session clients survive SIGHUP and still authenticate.
+    for tok in [&sess_false_tok, &sess_true_tok] {
+        let resp = http
+            .get(format!("http://{addr}/room/ops/messages?after=0"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+    }
+
+    // Persisted session-clients.json retains inherited audit_args values.
+    let reopened =
+        openab_sb::session_clients::SessionClientStore::open(Some(&session_clients_path)).unwrap();
+    assert_eq!(reopened.get("sess-false").unwrap().audit_args, Some(false));
+    assert_eq!(reopened.get("sess-true").unwrap().audit_args, Some(true));
+
+    // Audit log records config_reloaded.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audit_text.lines().any(|l| {
+            serde_json::from_str::<Value>(l)
+                .ok()
+                .is_some_and(|v| v["event"] == "config_reloaded")
+        }),
+        "missing config_reloaded event in audit log:\n{audit_text}"
+    );
+
+    // Gracefully terminate the child process with SIGTERM so logs flush cleanly.
+    send_signal(child.id(), "-TERM");
+    let exit_status = child.wait_for_exit(Duration::from_secs(5));
+    assert!(
+        exit_status.success(),
+        "expected clean exit on SIGTERM, got {exit_status}"
+    );
+
+    // Verify SIGHUP handler logged restart-only warnings and the reload info line.
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    assert!(
+        stderr.contains("audit_path, audit_args or audit_redact_keys changed"),
+        "missing audit restart-only warning in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("room_cursors_path changed"),
+        "missing room_cursors_path restart-only warning in stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("clients, computers, chat rooms, in-flight limits, r2 credentials and pty-attach policies reloaded"),
+        "missing reload confirmation log in stderr:\n{stderr}"
+    );
+}
