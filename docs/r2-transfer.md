@@ -72,6 +72,7 @@ The credentials file is JSON with `access_key_id` and `secret_access_key`:
 ## Key Custody & Kubernetes Secret Mount
 
 - Mount the R2 credentials Secret as a **read-only `tmpfs` volume** (`defaultMode: 0400`, **no `subPath`**).
+  - `defaultMode: 0400` (decimal `256`) only works when the Pod runs as `root`. For non-root Pods (e.g., running with UID/`fsGroup` `10001`), use `defaultMode: 0440` (decimal `288`, or adjust for `fsGroup`) so the group can read the mounted Secret file.
   - Without `subPath`, kubelet atomically updates the mounted directory when the Secret changes, and `SIGHUP` re-reads the updated file in place.
   - `src/r2.rs` never calls `set_permissions` on `credentials_file`, avoiding `EROFS` on read-only mounts.
 - **No Kubernetes API access for `openab-sb`:** The `openab-sb` container requires zero Kubernetes API permissions. Where a pod keeps `automountServiceAccountToken: true`, document it as a sidecar exception solely for the Tailscale sidecar's `TS_KUBE_SECRET` state storage.
@@ -95,7 +96,7 @@ The credentials file is JSON with `access_key_id` and `secret_access_key`:
 ## Migration Sequence (With Rollback Points)
 
 1. **Create new R2 token** scoped strictly to `Object Read & Write` on the staging bucket. *(Rollback: delete the new token; existing flow is untouched.)*
-2. **Create/update the Kubernetes Secret** with the new JSON credentials (`defaultMode: 0400`, no `subPath` mount). *(Rollback: revert the Secret data or omit `[r2_transfer]`.)*
+2. **Create/update the Kubernetes Secret** with the new JSON credentials (`defaultMode: 0400` for `root`, or `0440` for non-root Pods with `fsGroup`; no `subPath` mount). *(Rollback: revert the Secret data or omit `[r2_transfer]`.)*
 3. **Wait for kubelet Secret volume sync** in the pod. *(Rollback: previous Secret version remains mounted if not yet rotated.)*
 4. **Reload (`SIGHUP`) or restart `openab-sb`.** *(Rollback: on reload failure, `openab-sb` keeps the previously loaded credentials and emits `r2_credentials_reload_failed`.)*
 5. **Verify key fingerprint & roundtrip PUT:** Confirm `r2_credentials_reloaded` reports the expected 4-character fingerprint, call `r2_presign_put`, upload a disposable test object, and verify receipt. *(Rollback: keep old token active until roundtrip passes.)*
