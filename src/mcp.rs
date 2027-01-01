@@ -411,7 +411,7 @@ impl Mcp {
                     },
                     "filename": {
                         "type": "string",
-                        "description": "Optional basename appended after the server-generated timestamp and random id"
+                        "description": "Optional basename placed under a server-generated random directory segment"
                     },
                     "content_length": {
                         "type": "integer",

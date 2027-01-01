@@ -16,8 +16,9 @@ The signing, validation, credential custody, and rate-limiting core lives in the
 - **`content_type`:** Optional validated MIME header; consecutive ASCII spaces are collapsed to a single space (matching SigV4 canonicalization), and the exact signed value is returned in both `content_type` and `headers["content-type"]`.
 - **Rate / byte issuance caps:** `max_requests_per_minute` and `max_bytes_per_hour` are enforced in memory per `(principal, prefix)` (reset on restart; separate buckets apply per allowed prefix). `max_bytes_per_hour` is a cumulative **signed-issuance cap**, **not** a storage quota guarantee — issued URLs may go unused or be replayed/overwritten until expiry.
 - **Server-generated unique object keys:** Callers provide `prefix` (must match their allowlist) and optional `filename` (sanitized basename without path separators or `..`). The server always generates:
-  - With filename: `<prefix><YYYYMMDDTHHMMSSZ>-<16-hex-random>-<sanitized_filename>`
-  - Without filename: `<prefix><YYYYMMDDTHHMMSSZ>-<16-hex-random>`
+  - With filename: `<prefix><32-hex-random>/<sanitized_filename>`
+  - Without filename: `<prefix><32-hex-random>/<YYYYMMDDTHHMMSSZ>`
+  - The random directory segment is generated server-side on every presign with 128 bits of OS entropy (32 lowercase hex characters, URL-safe). Callers cannot choose or predict the directory segment; the returned `key` reflects the final object path.
 - **Arbitrary full object keys are never accepted.**
 - **Retention (required):** The transfer bucket **must** configure an object lifecycle rule to delete **all objects after 1 day** (required hygiene for a low-trust transfer zone, not optional). Objects are strictly short-lived transfers and must not linger; uncollected files are automatically purged after 1 day.
 
@@ -27,7 +28,7 @@ The signing, validation, credential custody, and rate-limiting core lives in the
 | --- | --- | --- |
 | `prefix` | Yes | Ends with `/`, safe ASCII `[A-Za-z0-9._/-]`, no leading `/`, no `..` or `//`, must match caller's `r2_prefixes` |
 | `content_length` | Yes | Exact upload byte count (`1..=max_content_length_bytes`), signed |
-| `filename` | No | Sanitized basename appended after timestamp + random id |
+| `filename` | No | Sanitized basename placed under the server-generated random directory segment |
 | `content_type` | No | Validated MIME type, signed when present |
 | `ttl_secs` | No | `1..=max_ttl_secs` (hard max `900`), default `300` |
 

@@ -230,11 +230,48 @@ provision_session_clients = true
     assert_eq!(sc["method"], "PUT");
     assert_eq!(sc["bucket"], "muse-transfer");
     assert_eq!(sc["content_length"], 42);
-    assert!(sc["key"].as_str().unwrap().starts_with("inbox/alice/"));
-    assert!(sc["key"].as_str().unwrap().ends_with("-note.txt"));
+    let key = sc["key"].as_str().unwrap();
+    let rest = key.strip_prefix("inbox/alice/").unwrap();
+    let parts: Vec<&str> = rest.split('/').collect();
+    assert_eq!(parts.len(), 2, "expected <random-dir>/<filename>");
+    assert_eq!(parts[0].len(), 32, "expected 128-bit hex directory segment");
+    assert!(parts[0]
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_eq!(parts[1], "note.txt");
     let signed_url = sc["url"].as_str().unwrap();
+    assert!(signed_url.contains(&format!("/muse-transfer/{key}?")));
     assert!(signed_url.contains("X-Amz-Signature="));
     assert!(signed_url.contains("X-Amz-SignedHeaders=content-length%3Bcontent-type%3Bhost"));
+
+    // Repeat call with identical prefix + filename produces a distinct key.
+    let (st2, call_ok2) = post_mcp(
+        &base,
+        auth_tok,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 41,
+            "method": "tools/call",
+            "params": {
+                "name": "r2_presign_put",
+                "arguments": {
+                    "prefix": "inbox/alice/",
+                    "filename": "note.txt",
+                    "content_length": 42,
+                    "content_type": "text/plain",
+                    "ttl_secs": 120
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st2, 200);
+    assert_eq!(call_ok2["result"]["isError"], false);
+    let key2 = call_ok2["result"]["structuredContent"]["key"]
+        .as_str()
+        .unwrap();
+    assert_ne!(key, key2);
+    assert!(key2.starts_with("inbox/alice/") && key2.ends_with("/note.txt"));
 
     // 3. Unauthorized and session callers are refused in tools/call.
     let (_, call_unauth) = post_mcp(
