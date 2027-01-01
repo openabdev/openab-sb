@@ -40,7 +40,7 @@ use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUp
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use parking_lot::RwLock;
@@ -223,7 +223,7 @@ impl App {
             .route("/v1/session-clients", post(session_clients_create))
             .route(
                 "/v1/session-clients/{client_name}",
-                delete(session_clients_delete),
+                patch(session_clients_update).delete(session_clients_delete),
             )
             .route("/healthz", get(|| async { "ok" }))
             .route("/readyz", get(readyz))
@@ -1916,6 +1916,233 @@ async fn session_clients_create(
         })),
     )
         .into_response()
+}
+
+#[derive(Deserialize)]
+struct UpdateSessionClientRequest {
+    room: String,
+}
+
+/// Atomically switch a session client's room grant and current-room default (#51).
+///
+/// Any in-flight `room_poll` held by the session client for its previous room is
+/// woken via `reload_tx`, re-checks live room membership, and terminates
+/// immediately with a room denial error.
+async fn session_clients_update(
+    State(app): State<App>,
+    Path(client_name): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateSessionClientRequest>,
+) -> Response {
+    if let Err(resp) = authenticate_provisioner(
+        &app,
+        &headers,
+        "session_client_update_denied",
+        Some(&client_name),
+    ) {
+        return *resp;
+    }
+
+    #[cfg(test)]
+    app.notify_before_auth_mutation();
+    let _auth_guard = app.auth_mutation.lock();
+    // Re-validate after acquiring `auth_mutation` so a concurrent `reload_auth`
+    // cannot be bypassed via a stale pre-lock principal clone.
+    let caller = match authenticate_provisioner(
+        &app,
+        &headers,
+        "session_client_update_denied",
+        Some(&client_name),
+    ) {
+        Ok(caller) => caller,
+        Err(resp) => return *resp,
+    };
+    flush_disabled_session_clients(
+        &app.session_clients,
+        &app.disabled_session_clients,
+        &app.audit,
+    );
+    let _ = prune_expired_session_clients(
+        &app.session_clients,
+        Some(&app.auth),
+        &app.disabled_session_clients,
+        &app.audit,
+        "expired",
+        crate::session_clients::current_unix_secs(),
+    );
+    let Some(target) = app.session_clients.get(&client_name) else {
+        let is_static = app
+            .auth
+            .read()
+            .clients
+            .iter()
+            .any(|c| c.principal.name == client_name && !c.is_session_client())
+            || app.mcp.pty_rooms.read().contains_key(&client_name);
+        if is_static {
+            app.audit.event(
+                "session_client_update_denied",
+                serde_json::json!({
+                    "principal": caller.principal.name,
+                    "client_name": client_name,
+                    "reason": "static_config_client",
+                }),
+            );
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": format!("cannot update static config client `{client_name}`"),
+                    "code": "FORBIDDEN",
+                })),
+            )
+                .into_response();
+        }
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("session client `{client_name}` not found"),
+                "code": "CLIENT_NOT_FOUND",
+            })),
+        )
+            .into_response();
+    };
+    if provision_scope_source(&app, &caller, &target.room).is_none() {
+        app.audit.event(
+            "session_client_update_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "client_name": client_name,
+                "room": audit_room(&target.room),
+                "scope": configured_provision_scope_label(&caller),
+                "reason": "room_not_allowed",
+            }),
+        );
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("session client `{client_name}` not found"),
+                "code": "CLIENT_NOT_FOUND",
+            })),
+        )
+            .into_response();
+    }
+    let Some(room_identity) = app.chat.room_identity(&req.room) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("room `{}` not found", req.room),
+                "code": "ROOM_NOT_FOUND",
+            })),
+        )
+            .into_response();
+    };
+    let Some(target_scope_source) = provision_scope_source(&app, &caller, &req.room) else {
+        app.audit.event(
+            "session_client_update_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "client_name": client_name,
+                "old_room": audit_room(&target.room),
+                "room": audit_room(&req.room),
+                "scope": configured_provision_scope_label(&caller),
+                "session_id": target.session_id,
+                "reason": "target_room_not_allowed",
+            }),
+        );
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": format!(
+                    "caller `{}` does not have access to room `{}`",
+                    caller.principal.name, req.room
+                ),
+                "code": "FORBIDDEN",
+            })),
+        )
+            .into_response();
+    };
+
+    let (old_record, updated_record) =
+        match app
+            .session_clients
+            .update_room(&client_name, req.room.clone(), room_identity)
+        {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({
+                        "error": format!("session client `{client_name}` not found"),
+                        "code": "CLIENT_NOT_FOUND",
+                    })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({
+                        "error": format!("failed to persist session client: {err}"),
+                        "code": "INTERNAL_ERROR",
+                    })),
+                )
+                    .into_response();
+            }
+        };
+
+    let updated_client = match updated_record.to_client() {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(old_id) = old_record.room_identity() {
+                let _ =
+                    app.session_clients
+                        .update_room(&client_name, old_record.room.clone(), old_id);
+            }
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("failed to build session client: {err}"),
+                    "code": "INTERNAL_ERROR",
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    {
+        let mut auth = app.auth.write();
+        if let Some(slot) = auth
+            .clients
+            .iter_mut()
+            .find(|c| c.principal.name == client_name && c.is_session_client())
+        {
+            *slot = updated_client;
+        } else {
+            auth.clients.push(updated_client);
+        }
+    }
+    app.mcp.reload_tx.send_modify(|seq| *seq += 1);
+
+    app.audit.event(
+        "session_client_room_changed",
+        serde_json::json!({
+            "principal": caller.principal.name,
+            "client_name": updated_record.client_name,
+            "old_room": audit_room(&old_record.room),
+            "new_room": audit_room(&updated_record.room),
+            "scope": target_scope_source.as_str(),
+            "session_id": updated_record.session_id,
+        }),
+    );
+
+    Json(serde_json::json!({
+        "client_name": updated_record.client_name,
+        "room": updated_record.room,
+        "old_room": old_record.room,
+        "session_id": updated_record.session_id,
+        "created_at": updated_record.created_at,
+        "expires_at": updated_record.expires_at,
+    }))
+    .into_response()
 }
 
 async fn session_clients_delete(

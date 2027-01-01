@@ -191,6 +191,11 @@ impl Mcp {
                 list.join(", "),
                 who.principal
             ));
+            if who.is_session {
+                instructions.push_str(
+                    " If `room` is omitted on a room tool call, your current room is used as the default.",
+                );
+            }
         }
         json!({
             "jsonrpc": "2.0",
@@ -216,7 +221,7 @@ impl Mcp {
         })
     }
 
-    fn room_tools(rooms: &BTreeSet<String>, manage_rooms: bool) -> Vec<Value> {
+    fn room_tools(rooms: &BTreeSet<String>, manage_rooms: bool, is_session: bool) -> Vec<Value> {
         if rooms.is_empty() && !manage_rooms {
             return Vec::new();
         }
@@ -226,23 +231,39 @@ impl Mcp {
         } else {
             room_list.join(", ")
         };
+        let send_required = if is_session {
+            json!(["body"])
+        } else {
+            json!(["room", "body"])
+        };
+        let read_required = if is_session {
+            json!([])
+        } else {
+            json!(["room"])
+        };
+        let room_arg_desc = if is_session {
+            "Room name (optional; defaults to the session client's current room)"
+        } else {
+            "Room name"
+        };
         let mut tools = vec![
             json!({
                 "name": ROOM_SEND_TOOL,
                 "description": format!(
                     "Post a message to a switchboard chat room. The sender (`from`) is stamped \
-                     automatically from your authenticated identity. Allowed rooms: {allowed}."
+                     automatically from your authenticated identity. If `room` is omitted, a \
+                     session client's current room is used as the default. Allowed rooms: {allowed}."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "room": { "type": "string", "description": "Room name" },
+                        "room": { "type": "string", "description": room_arg_desc },
                         "body": { "type": "string", "description": "Message body" },
                         "to": { "type": "string", "description": "Optional addressee label" },
                         "type": { "type": "string", "description": "Optional message type label (default: message)" },
                         "ref": { "type": "string", "description": "Optional opaque correlation string echoed back on the message (conventionally the id of the message being replied to; not a URL)" }
                     },
-                    "required": ["room", "body"],
+                    "required": send_required,
                     "additionalProperties": false
                 }
             }),
@@ -251,12 +272,13 @@ impl Mcp {
                 "description": format!(
                     "Fetch pending unread messages from a switchboard chat room without blocking. \
                      Own messages are filtered out and your server-side read cursor advances on \
-                     delivery. Allowed rooms: {allowed}."
+                     delivery. If `room` is omitted, a session client's current room is used as \
+                     the default. Allowed rooms: {allowed}."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "room": { "type": "string", "description": "Room name" },
+                        "room": { "type": "string", "description": room_arg_desc },
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
@@ -284,7 +306,7 @@ impl Mcp {
                             "description": "Optional mention filter (single non-empty string or array of non-empty strings, OR, token-boundary `@<name>` match in body, stackable with `from`; values are trimmed and a single leading `@` is stripped during normalization). Your read cursor still advances past filtered-out messages."
                         }
                     },
-                    "required": ["room"],
+                    "required": read_required,
                     "additionalProperties": false
                 }
             }),
@@ -293,12 +315,15 @@ impl Mcp {
                 "description": format!(
                     "Long-poll a switchboard chat room for new unread messages (wait capped at \
                      {MAX_ROOM_POLL_WAIT_SECS}s). Own messages are filtered out and your \
-                     server-side read cursor advances on delivery. Allowed rooms: {allowed}."
+                     server-side read cursor advances on delivery. If `room` is omitted, a \
+                     session client's current room is used as the default. If a session client's \
+                     room scope changes while a poll is in flight, the poll terminates \
+                     immediately with a denial error for the previous room. Allowed rooms: {allowed}."
                 ),
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "room": { "type": "string", "description": "Room name" },
+                        "room": { "type": "string", "description": room_arg_desc },
                         "wait_secs": {
                             "type": "number",
                             "minimum": 0,
@@ -326,7 +351,7 @@ impl Mcp {
                             "description": "Optional mention filter (single non-empty string or array of non-empty strings, OR, token-boundary `@<name>` match in body, stackable with `from`; values are trimmed and a single leading `@` is stripped during normalization). Poll wakes only when a matching message arrives; your read cursor still advances past filtered-out messages."
                         }
                     },
-                    "required": ["room"],
+                    "required": read_required,
                     "additionalProperties": false
                 }
             }),
@@ -467,7 +492,15 @@ impl Mcp {
             if let Some(computer) = computer {
                 list.push(Self::status_tool(computer));
             }
-            list.extend(Self::room_tools(&who.rooms, who.manage_rooms));
+            let live_rooms = self
+                .live_client_room_state(who)
+                .map(|s| s.rooms)
+                .unwrap_or_else(|| who.rooms.clone());
+            list.extend(Self::room_tools(
+                &live_rooms,
+                who.manage_rooms,
+                who.is_session,
+            ));
             if let Some(r2) = &self.r2 {
                 if !who.is_session && !live_r2_prefixes.is_empty() {
                     list.push(Self::r2_presign_put_tool(&live_r2_prefixes, r2));
@@ -878,7 +911,7 @@ impl Mcp {
         }
     }
 
-    fn live_client_rooms(&self, who: &Caller) -> Option<(BTreeSet<String>, bool)> {
+    fn live_client_room_state(&self, who: &Caller) -> Option<LiveRoomState> {
         if let Some(token) = &who.client_token {
             let now = crate::session_clients::current_unix_secs();
             let auth = self.auth.read();
@@ -890,29 +923,39 @@ impl Mcp {
                         && !client.is_expired_at(now)
                         && client.token.matches(token)
                 })
-                .map(|client| {
-                    (
-                        client.principal.rooms.clone(),
-                        client.principal.manage_rooms,
-                    )
+                .map(|client| LiveRoomState {
+                    rooms: client.principal.rooms.clone(),
+                    manage_rooms: client.principal.manage_rooms,
+                    session_room: client.session_room.clone(),
+                    session_room_identity: client.session_room_identity.clone(),
                 });
         }
         self.pty_rooms
             .read()
             .get(&who.principal)
-            .map(|rooms| (rooms.clone(), false))
+            .map(|rooms| LiveRoomState {
+                rooms: rooms.clone(),
+                manage_rooms: false,
+                session_room: None,
+                session_room_identity: None,
+            })
+    }
+
+    fn live_client_rooms(&self, who: &Caller) -> Option<(BTreeSet<String>, bool)> {
+        self.live_client_room_state(who)
+            .map(|s| (s.rooms, s.manage_rooms))
     }
 
     fn is_room_member(&self, who: &Caller, room: &str) -> bool {
-        let Some((rooms, _)) = self.live_client_rooms(who) else {
+        let Some(state) = self.live_client_room_state(who) else {
             return false;
         };
         if who.is_session {
-            if !rooms.contains(room) {
+            if !state.rooms.contains(room) {
                 return false;
             }
             let live_id = self.chat.room_identity(room);
-            if live_id.is_none() || live_id != who.session_room_identity {
+            if live_id.is_none() || live_id != state.session_room_identity {
                 self.audit.auth_failure(
                     "chat_room_identity_mismatch",
                     json!({
@@ -924,7 +967,7 @@ impl Mcp {
             }
             return true;
         }
-        rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
+        state.rooms.contains(room) || self.chat.is_runtime_creator(room, &who.principal)
     }
 
     fn is_deleted_for_caller(&self, who: &Caller, room: &str) -> bool {
@@ -1004,9 +1047,20 @@ impl Mcp {
         if tool == ROOM_DELETE_TOOL {
             return self.call_room_delete(who, id, args);
         }
-        let Some(room) = args.get("room").and_then(Value::as_str) else {
-            return rpc_error(id, -32602, "`room` must be a string");
+        let resolved_room = match args.get("room") {
+            Some(v) => match v.as_str() {
+                Some(r) => r.to_owned(),
+                None => return rpc_error(id, -32602, "`room` must be a string"),
+            },
+            None => match self
+                .live_client_room_state(who)
+                .and_then(|s| s.session_room)
+            {
+                Some(r) => r,
+                None => return rpc_error(id, -32602, "`room` must be a string"),
+            },
         };
+        let room = resolved_room.as_str();
         if matches!(tool, ROOM_FETCH_TOOL | ROOM_POLL_TOOL) && self.is_deleted_for_caller(who, room)
         {
             return Self::room_deleted_result(id, room);
@@ -1057,9 +1111,9 @@ impl Mcp {
                 None => return rpc_error(id, -32602, "`include_archived` must be a boolean"),
             },
         };
-        let allowlist = self
-            .live_client_rooms(who)
-            .map(|(rooms, _)| rooms)
+        let (allowlist, live_session_room_id) = self
+            .live_client_room_state(who)
+            .map(|s| (s.rooms, s.session_room_identity))
             .unwrap_or_default();
         let owner_name = if who.is_session {
             ""
@@ -1072,7 +1126,7 @@ impl Mcp {
         if who.is_session {
             rooms.retain(|r| {
                 let live_id = self.chat.room_identity(&r.name);
-                live_id.is_some() && live_id == who.session_room_identity
+                live_id.is_some() && live_id == live_session_room_id
             });
         }
         let payload = json!({ "rooms": rooms });
@@ -1677,6 +1731,12 @@ impl Mcp {
         }
     }
 
+    /// Long-poll a room for unread messages.
+    ///
+    /// If a session client's room scope is changed via
+    /// `PATCH /v1/session-clients/{client_name}` while this poll is in flight,
+    /// `reload_tx` wakes the select loop immediately, live membership verification
+    /// fails for the previous room, and the poll returns a denial error cleanly.
     async fn call_room_poll(
         &self,
         who: &Caller,
@@ -1862,6 +1922,13 @@ impl Mcp {
             }
         }
     }
+}
+
+struct LiveRoomState {
+    rooms: BTreeSet<String>,
+    manage_rooms: bool,
+    session_room: Option<String>,
+    session_room_identity: Option<crate::chat::RoomIdentity>,
 }
 
 fn tool_result(id: Value, text: String, structured: Option<Value>, is_error: bool) -> Value {

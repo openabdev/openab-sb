@@ -281,6 +281,34 @@ impl SessionClientStore {
         Ok(Some(removed))
     }
 
+    /// Atomically replace a session client's room binding and room identity.
+    /// Returns `Ok(Some((old_record, updated_record)))` when found.
+    pub fn update_room(
+        &self,
+        client_name: &str,
+        room: String,
+        room_identity: crate::chat::RoomIdentity,
+    ) -> Result<Option<(SessionClientRecord, SessionClientRecord)>> {
+        let mut guard = self.inner.lock();
+        let Some(entry) = guard.data.clients.get_mut(client_name) else {
+            return Ok(None);
+        };
+        let old = entry.clone();
+        entry.room = room;
+        entry.room_kind = Some(room_identity.kind);
+        entry.room_instance_id = Some(room_identity.instance_id);
+        let updated = entry.clone();
+        if let Some(path) = guard.path.clone() {
+            if let Err(err) = write_atomic(&path, &guard.data) {
+                if let Some(slot) = guard.data.clients.get_mut(client_name) {
+                    *slot = old;
+                }
+                return Err(err);
+            }
+        }
+        Ok(Some((old, updated)))
+    }
+
     /// Cascade-delete all session clients bound to `room`.
     pub fn delete_for_room(&self, room: &str) -> Result<Vec<SessionClientRecord>> {
         self.prune_where(|rec| rec.room != room)
@@ -692,5 +720,82 @@ mod tests {
         assert_eq!(retry_after_ceil_secs(Duration::from_secs(9)), 9);
         assert_eq!(retry_after_ceil_secs(Duration::from_millis(50)), 1);
         assert_eq!(retry_after_ceil_secs(Duration::ZERO), 1);
+    }
+
+    #[test]
+    fn update_room_persists_atomically_and_preserves_identity_fields() {
+        let dir = std::env::temp_dir().join(format!("oab-sc-update-room-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("session-clients.json");
+
+        let store = SessionClientStore::open(Some(&path)).unwrap();
+        let token = format!("oab_sc_{}", generate_secret().unwrap());
+        let verifier = Verifier::of_secret(&token).render();
+        let created = store
+            .create(
+                "sess-switch".to_owned(),
+                "room-a".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "id-a".to_owned(),
+                },
+                verifier.clone(),
+                Some("sid-switch".to_owned()),
+                Some(9_999_999_999),
+                Some(false),
+            )
+            .unwrap();
+
+        let (old, updated) = store
+            .update_room(
+                "sess-switch",
+                "room-b".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Runtime,
+                    instance_id: "id-b".to_owned(),
+                },
+            )
+            .unwrap()
+            .expect("client must exist");
+        assert_eq!(old, created);
+        assert_eq!(updated.room, "room-b");
+        assert_eq!(updated.room_kind, Some(crate::chat::RoomKind::Runtime));
+        assert_eq!(updated.room_instance_id.as_deref(), Some("id-b"));
+        assert_eq!(updated.token_sha256, verifier);
+        assert_eq!(updated.session_id.as_deref(), Some("sid-switch"));
+        assert_eq!(updated.expires_at, Some(9_999_999_999));
+        assert_eq!(updated.audit_args, Some(false));
+        assert_eq!(updated.created_at, created.created_at);
+
+        // Reload from disk verifies persistence.
+        let reopened = SessionClientStore::open(Some(&path)).unwrap();
+        let client = reopened.clients().into_iter().next().unwrap();
+        assert_eq!(client.session_room.as_deref(), Some("room-b"));
+        assert_eq!(
+            client.principal.rooms,
+            BTreeSet::from(["room-b".to_owned()])
+        );
+        assert_eq!(
+            client.session_room_identity,
+            Some(crate::chat::RoomIdentity {
+                kind: crate::chat::RoomKind::Runtime,
+                instance_id: "id-b".to_owned(),
+            })
+        );
+
+        // Missing client returns None.
+        assert!(reopened
+            .update_room(
+                "missing",
+                "room-c".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "id-c".to_owned(),
+                },
+            )
+            .unwrap()
+            .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

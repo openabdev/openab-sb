@@ -3889,3 +3889,490 @@ audit_args = true
         .expect("verbose-sess-1 client");
     assert_eq!(verbose_client.principal.audit_args, Some(true));
 }
+
+async fn mcp_call(
+    http: &reqwest::Client,
+    addr: SocketAddr,
+    token: &str,
+    id: u64,
+    tool: &str,
+    arguments: Value,
+) -> Value {
+    http.post(format!("http://{addr}/mcp"))
+        .bearer_auth(token)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn session_client_patch_switches_room_default_revokes_old_and_audits() {
+    let dir = TempDir::new("patch-switch-room");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "room-a"
+secret_sha256 = {room_a:?}
+
+[[chat_room]]
+name = "room-b"
+secret_sha256 = {room_b:?}
+
+[[client]]
+name = "prov"
+token_sha256 = {prov:?}
+rooms = ["room-a", "room-b"]
+provision_session_clients = true
+
+[[client]]
+name = "peer"
+token_sha256 = {peer:?}
+rooms = ["room-a", "room-b"]
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        room_a = verifier("room-a-secret"),
+        room_b = verifier("room-b-secret"),
+        prov = verifier("prov-tok"),
+        peer = verifier("peer-tok"),
+    );
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
+
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-tok")
+        .json(&json!({
+            "room": "room-a",
+            "client_name": "sess-switch-1",
+            "session_id": "sid-switch-1",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_tok = created["token"].as_str().unwrap().to_owned();
+
+    // Send without explicit `room` -> lands in room-a.
+    let send_a = mcp_call(
+        &sb.http,
+        sb.addr,
+        &session_tok,
+        1,
+        "room_send",
+        json!({ "body": "hello room-a" }),
+    )
+    .await;
+    assert_eq!(send_a["result"]["isError"], false, "{send_a}");
+    assert_eq!(send_a["result"]["structuredContent"]["room"], "room-a");
+
+    // Switch session client from room-a to room-b.
+    let patch_resp = sb
+        .http
+        .patch(format!(
+            "http://{}/v1/session-clients/sess-switch-1",
+            sb.addr
+        ))
+        .bearer_auth("prov-tok")
+        .json(&json!({ "room": "room-b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status().as_u16(), 200);
+    let patch_body: Value = patch_resp.json().await.unwrap();
+    assert_eq!(patch_body["client_name"], "sess-switch-1");
+    assert_eq!(patch_body["old_room"], "room-a");
+    assert_eq!(patch_body["room"], "room-b");
+    assert_eq!(patch_body["session_id"], "sid-switch-1");
+
+    // tools/list reflects new room and documents optional current-room default.
+    let tools_resp: Value = sb
+        .http
+        .post(format!("http://{}/mcp", sb.addr))
+        .bearer_auth(&session_tok)
+        .json(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    let send_tool = tools.iter().find(|t| t["name"] == "room_send").unwrap();
+    assert!(send_tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("current room"));
+    assert!(send_tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("room-b"));
+    assert_eq!(send_tool["inputSchema"]["required"], json!(["body"]));
+    let poll_tool = tools.iter().find(|t| t["name"] == "room_poll").unwrap();
+    assert!(poll_tool["description"]
+        .as_str()
+        .unwrap()
+        .contains("terminates immediately"));
+    assert_eq!(poll_tool["inputSchema"]["required"], json!([]));
+
+    // Next room_send without explicit `room` lands in room-b with the same token.
+    let send_b = mcp_call(
+        &sb.http,
+        sb.addr,
+        &session_tok,
+        3,
+        "room_send",
+        json!({ "body": "hello room-b" }),
+    )
+    .await;
+    assert_eq!(send_b["result"]["isError"], false, "{send_b}");
+    assert_eq!(send_b["result"]["structuredContent"]["room"], "room-b");
+
+    // Peer posts to room-b; session client's room_fetch without `room` reads from room-b.
+    let peer_send = mcp_call(
+        &sb.http,
+        sb.addr,
+        "peer-tok",
+        4,
+        "room_send",
+        json!({ "room": "room-b", "body": "ping-b" }),
+    )
+    .await;
+    assert_eq!(peer_send["result"]["isError"], false, "{peer_send}");
+
+    let fetch_b = mcp_call(&sb.http, sb.addr, &session_tok, 5, "room_fetch", json!({})).await;
+    assert_eq!(fetch_b["result"]["isError"], false, "{fetch_b}");
+    assert_eq!(fetch_b["result"]["structuredContent"]["room"], "room-b");
+    let msgs = fetch_b["result"]["structuredContent"]["messages"]
+        .as_array()
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["body"], "ping-b");
+
+    // Explicit calls naming the old room are rejected immediately.
+    let send_old = mcp_call(
+        &sb.http,
+        sb.addr,
+        &session_tok,
+        6,
+        "room_send",
+        json!({ "room": "room-a", "body": "should fail" }),
+    )
+    .await;
+    assert_eq!(send_old["result"]["isError"], true, "{send_old}");
+
+    let fetch_old = mcp_call(
+        &sb.http,
+        sb.addr,
+        &session_tok,
+        7,
+        "room_fetch",
+        json!({ "room": "room-a" }),
+    )
+    .await;
+    assert_eq!(fetch_old["result"]["isError"], true, "{fetch_old}");
+
+    // Persisted session-clients.json reflects room-b.
+    let sc_path = dir.path.join("session-clients.json");
+    let reopened = openab_sb::session_clients::SessionClientStore::open(Some(&sc_path)).unwrap();
+    assert_eq!(reopened.get("sess-switch-1").unwrap().room, "room-b");
+
+    // Audit log records the scope change with principal, client, old_room, and new_room.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let changed = events
+        .iter()
+        .find(|e| e["event"] == "session_client_room_changed")
+        .expect("session_client_room_changed audit event");
+    assert_eq!(changed["principal"], "prov");
+    assert_eq!(changed["client_name"], "sess-switch-1");
+    assert_eq!(changed["old_room"], "room-a");
+    assert_eq!(changed["new_room"], "room-b");
+    assert_eq!(changed["session_id"], "sid-switch-1");
+}
+
+#[tokio::test]
+async fn session_client_patch_error_cases_leave_grant_unchanged() {
+    let dir = TempDir::new("patch-errors");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "room-a"
+secret_sha256 = {room_a:?}
+
+[[chat_room]]
+name = "room-b"
+secret_sha256 = {room_b:?}
+
+[[chat_room]]
+name = "room-c"
+secret_sha256 = {room_c:?}
+
+[[client]]
+name = "prov-a"
+token_sha256 = {prov_a:?}
+rooms = ["room-a"]
+provision_session_clients = true
+
+[[client]]
+name = "prov-b"
+token_sha256 = {prov_b:?}
+rooms = ["room-b"]
+provision_session_clients = true
+
+[[client]]
+name = "static-peer"
+token_sha256 = {static_peer:?}
+rooms = ["room-a"]
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        room_a = verifier("room-a-secret"),
+        room_b = verifier("room-b-secret"),
+        room_c = verifier("room-c-secret"),
+        prov_a = verifier("prov-a-tok"),
+        prov_b = verifier("prov-b-tok"),
+        static_peer = verifier("static-peer-tok"),
+    );
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-a-tok")
+        .json(&json!({ "room": "room-a", "client_name": "sess-a" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_tok = created["token"].as_str().unwrap().to_owned();
+
+    // 1. Missing client -> 404 CLIENT_NOT_FOUND
+    let missing_client = sb
+        .http
+        .patch(format!(
+            "http://{}/v1/session-clients/no-such-client",
+            sb.addr
+        ))
+        .bearer_auth("prov-a-tok")
+        .json(&json!({ "room": "room-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_client.status().as_u16(), 404);
+    assert_eq!(
+        missing_client.json::<Value>().await.unwrap()["code"],
+        "CLIENT_NOT_FOUND"
+    );
+
+    // 2. Nonexistent target room -> 404 ROOM_NOT_FOUND (distinct from CLIENT_NOT_FOUND)
+    let missing_room = sb
+        .http
+        .patch(format!("http://{}/v1/session-clients/sess-a", sb.addr))
+        .bearer_auth("prov-a-tok")
+        .json(&json!({ "room": "missing-room" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_room.status().as_u16(), 404);
+    assert_eq!(
+        missing_room.json::<Value>().await.unwrap()["code"],
+        "ROOM_NOT_FOUND"
+    );
+
+    // 3. Unauthorized target room (outside caller's provision scope) -> 403 FORBIDDEN
+    let forbidden_room = sb
+        .http
+        .patch(format!("http://{}/v1/session-clients/sess-a", sb.addr))
+        .bearer_auth("prov-a-tok")
+        .json(&json!({ "room": "room-c" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden_room.status().as_u16(), 403);
+    assert_eq!(
+        forbidden_room.json::<Value>().await.unwrap()["code"],
+        "FORBIDDEN"
+    );
+
+    // 4. Client outside caller's provision scope -> 404 CLIENT_NOT_FOUND
+    let wrong_owner = sb
+        .http
+        .patch(format!("http://{}/v1/session-clients/sess-a", sb.addr))
+        .bearer_auth("prov-b-tok")
+        .json(&json!({ "room": "room-b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_owner.status().as_u16(), 404);
+    assert_eq!(
+        wrong_owner.json::<Value>().await.unwrap()["code"],
+        "CLIENT_NOT_FOUND"
+    );
+
+    // 5. Static config client -> 403 FORBIDDEN
+    let static_resp = sb
+        .http
+        .patch(format!("http://{}/v1/session-clients/static-peer", sb.addr))
+        .bearer_auth("prov-a-tok")
+        .json(&json!({ "room": "room-a" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(static_resp.status().as_u16(), 403);
+    assert_eq!(
+        static_resp.json::<Value>().await.unwrap()["code"],
+        "FORBIDDEN"
+    );
+
+    // Grant must remain unchanged on room-a.
+    let still_a = mcp_call(
+        &sb.http,
+        sb.addr,
+        &session_tok,
+        10,
+        "room_send",
+        json!({ "body": "still in room-a" }),
+    )
+    .await;
+    assert_eq!(still_a["result"]["isError"], false, "{still_a}");
+    assert_eq!(still_a["result"]["structuredContent"]["room"], "room-a");
+}
+
+#[tokio::test]
+async fn session_client_patch_terminates_inflight_room_poll_cleanly() {
+    let dir = TempDir::new("patch-inflight-poll");
+    let cursors_path = dir.path.join("room-cursors.json");
+    let toml = format!(
+        r#"
+room_cursors_path = {cursors:?}
+
+[[chat_room]]
+name = "room-a"
+secret_sha256 = {room_a:?}
+
+[[chat_room]]
+name = "room-b"
+secret_sha256 = {room_b:?}
+
+[[client]]
+name = "prov"
+token_sha256 = {prov:?}
+rooms = ["room-a", "room-b"]
+provision_session_clients = true
+
+[[client]]
+name = "peer"
+token_sha256 = {peer:?}
+rooms = ["room-b"]
+"#,
+        cursors = cursors_path.to_string_lossy(),
+        room_a = verifier("room-a-secret"),
+        room_b = verifier("room-b-secret"),
+        prov = verifier("prov-tok"),
+        peer = verifier("peer-tok"),
+    );
+    let sb = start_sb(&toml, Audit::null()).await;
+
+    let created: Value = sb
+        .http
+        .post(format!("http://{}/v1/session-clients", sb.addr))
+        .bearer_auth("prov-tok")
+        .json(&json!({ "room": "room-a", "client_name": "sess-poll" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let session_tok = created["token"].as_str().unwrap().to_owned();
+
+    let http = sb.http.clone();
+    let addr = sb.addr;
+    let tok_for_poll = session_tok.clone();
+    let poll_task = tokio::spawn(async move {
+        mcp_call(
+            &http,
+            addr,
+            &tok_for_poll,
+            1,
+            "room_poll",
+            json!({ "room": "room-a", "wait_secs": 30 }),
+        )
+        .await
+    });
+
+    // Give the long-poll a moment to park on room-a.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let patch_resp = sb
+        .http
+        .patch(format!("http://{}/v1/session-clients/sess-poll", sb.addr))
+        .bearer_auth("prov-tok")
+        .json(&json!({ "room": "room-b" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status().as_u16(), 200);
+
+    let poll_result = tokio::time::timeout(Duration::from_secs(5), poll_task)
+        .await
+        .expect("in-flight room_poll must terminate promptly on room switch")
+        .expect("poll task must not panic");
+    assert_eq!(poll_result["result"]["isError"], true, "{poll_result}");
+    let text = poll_result["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        text.contains("not a member of room `room-a`"),
+        "unexpected poll error text: {text}"
+    );
+
+    // Subsequent room_poll without explicit `room` now polls room-b.
+    let _ = mcp_call(
+        &sb.http,
+        sb.addr,
+        "peer-tok",
+        2,
+        "room_send",
+        json!({ "room": "room-b", "body": "after-switch" }),
+    )
+    .await;
+    let poll_b = mcp_call(
+        &sb.http,
+        sb.addr,
+        &session_tok,
+        3,
+        "room_poll",
+        json!({ "wait_secs": 2 }),
+    )
+    .await;
+    assert_eq!(poll_b["result"]["isError"], false, "{poll_b}");
+    assert_eq!(poll_b["result"]["structuredContent"]["room"], "room-b");
+    assert_eq!(
+        poll_b["result"]["structuredContent"]["messages"][0]["body"],
+        "after-switch"
+    );
+}
