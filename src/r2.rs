@@ -331,7 +331,7 @@ impl R2Service {
     ) -> Result<(PresignPutResponse, String), PresignError> {
         let now = Utc::now();
         let instant = Instant::now();
-        let mut random_bytes = [0u8; 8];
+        let mut random_bytes = [0u8; 16];
         getrandom::fill(&mut random_bytes)
             .map_err(|e| PresignError::internal(format!("OS entropy unavailable: {e}")))?;
         let random_hex = hex::encode(random_bytes);
@@ -698,8 +698,8 @@ pub fn sanitize_filename(raw: &str) -> Result<String> {
 
 /// Generate a unique server-owned object key under `prefix`.
 /// Format:
-/// - with filename: `<prefix><YYYYMMDDTHHMMSSZ>-<random_hex>-<sanitized_filename>`
-/// - without filename: `<prefix><YYYYMMDDTHHMMSSZ>-<random_hex>`
+/// - with filename: `<prefix><random_segment>/<sanitized_filename>`
+/// - without filename: `<prefix><random_segment>/<YYYYMMDDTHHMMSSZ>`
 pub fn generate_object_key(
     prefix: &str,
     now: DateTime<Utc>,
@@ -707,13 +707,20 @@ pub fn generate_object_key(
     filename: Option<&str>,
 ) -> Result<String> {
     let prefix = validate_prefix(prefix)?;
+    if random_hex.is_empty()
+        || !random_hex
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        bail!("random directory segment must be non-empty URL-safe ASCII [A-Za-z0-9_-]");
+    }
     let ts = now.format("%Y%m%dT%H%M%SZ");
     match filename {
         Some(raw) => {
             let safe = sanitize_filename(raw)?;
-            Ok(format!("{prefix}{ts}-{random_hex}-{safe}"))
+            Ok(format!("{prefix}{random_hex}/{safe}"))
         }
-        None => Ok(format!("{prefix}{ts}-{random_hex}")),
+        None => Ok(format!("{prefix}{random_hex}/{ts}")),
     }
 }
 
@@ -912,12 +919,18 @@ mod tests {
         let now = Utc.with_ymd_and_hms(2026, 6, 15, 12, 30, 0).unwrap();
         assert_eq!(
             generate_object_key("uploads/bot/", now, "0123abcd", Some("my file (1).txt")).unwrap(),
-            "uploads/bot/20260615T123000Z-0123abcd-my_file__1_.txt"
+            "uploads/bot/0123abcd/my_file__1_.txt"
         );
         assert_eq!(
             generate_object_key("uploads/bot/", now, "0123abcd", None).unwrap(),
-            "uploads/bot/20260615T123000Z-0123abcd"
+            "uploads/bot/0123abcd/20260615T123000Z"
         );
+        for bad in ["", "a/b", "../x", "bad space"] {
+            assert!(
+                generate_object_key("uploads/bot/", now, bad, Some("note.txt")).is_err(),
+                "expected reject for random segment {bad:?}"
+            );
+        }
         for bad in [
             "",
             "   ",
@@ -931,6 +944,67 @@ mod tests {
                 sanitize_filename(bad).is_err(),
                 "expected reject for {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn presign_put_uses_128bit_random_dir_and_matches_url_path() {
+        let svc = R2Service::with_credentials(
+            sample_config(PathBuf::from("/nonexistent")),
+            sample_creds(),
+        )
+        .unwrap();
+        let allow = BTreeSet::from(["inbox/alice/".to_owned()]);
+        let req = PresignPutRequest {
+            prefix: "inbox/alice/",
+            filename: Some("report.pdf"),
+            content_length: 128,
+            content_type: Some("application/pdf"),
+            ttl_secs: Some(120),
+        };
+
+        let (resp1, _) = svc.presign_put("alice", &allow, req.clone()).unwrap();
+        let (resp2, _) = svc.presign_put("alice", &allow, req).unwrap();
+
+        assert_ne!(resp1.key, resp2.key);
+        for resp in [&resp1, &resp2] {
+            let rest = resp
+                .key
+                .strip_prefix("inbox/alice/")
+                .expect("key must stay under allowed prefix");
+            let parts: Vec<&str> = rest.split('/').collect();
+            assert_eq!(parts.len(), 2, "expected <random-dir>/<filename>");
+            let dir = parts[0];
+            assert_eq!(dir.len(), 32, "expected 128-bit (32 hex char) segment");
+            assert!(
+                dir.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "random segment must be URL-safe lowercase hex"
+            );
+            assert_eq!(parts[1], "report.pdf");
+            assert!(
+                resp.url.contains(&format!("/muse-transfer/{}?", resp.key)),
+                "presigned URL path must match returned key"
+            );
+        }
+
+        // Caller cannot inject directory/path segments via filename.
+        for bad_name in ["sub/report.pdf", "../report.pdf", r"sub\report.pdf"] {
+            let err = svc
+                .presign_put(
+                    "alice",
+                    &allow,
+                    PresignPutRequest {
+                        prefix: "inbox/alice/",
+                        filename: Some(bad_name),
+                        content_length: 128,
+                        content_type: None,
+                        ttl_secs: Some(120),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(err.kind, PresignErrorKind::Invalid);
+            assert_eq!(err.reason, "invalid_filename");
         }
     }
 
