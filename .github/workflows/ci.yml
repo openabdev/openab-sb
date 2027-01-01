@@ -20,6 +20,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: python3 -m py_compile examples/muse-daemon/sb_daemon.py
+      - run: python3 -m py_compile .github/scripts/macos_watchdog.py .github/scripts/test_macos_watchdog.py
+      - run: python3 -m unittest discover -s .github/scripts -p "test_*.py" -v
 
   sbcli:
     runs-on: ubuntu-latest
