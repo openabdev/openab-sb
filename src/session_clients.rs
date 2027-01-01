@@ -289,6 +289,16 @@ impl SessionClientStore {
         room: String,
         room_identity: crate::chat::RoomIdentity,
     ) -> Result<Option<(SessionClientRecord, SessionClientRecord)>> {
+        self.update_room_with_writer(client_name, room, room_identity, write_atomic)
+    }
+
+    fn update_room_with_writer(
+        &self,
+        client_name: &str,
+        room: String,
+        room_identity: crate::chat::RoomIdentity,
+        write_fn: fn(&Path, &SessionClientsFile) -> Result<()>,
+    ) -> Result<Option<(SessionClientRecord, SessionClientRecord)>> {
         let mut guard = self.inner.lock();
         let Some(entry) = guard.data.clients.get_mut(client_name) else {
             return Ok(None);
@@ -299,7 +309,7 @@ impl SessionClientStore {
         entry.room_instance_id = Some(room_identity.instance_id);
         let updated = entry.clone();
         if let Some(path) = guard.path.clone() {
-            if let Err(err) = write_atomic(&path, &guard.data) {
+            if let Err(err) = write_fn(&path, &guard.data) {
                 if let Some(slot) = guard.data.clients.get_mut(client_name) {
                     *slot = old;
                 }
@@ -795,6 +805,67 @@ mod tests {
             )
             .unwrap()
             .is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_room_rolls_back_in_memory_on_write_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "oab-sc-update-room-rollback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("session-clients.json");
+
+        let store = SessionClientStore::open(Some(&path)).unwrap();
+        let verifier = Verifier::of_secret("tok").render();
+        let created = store
+            .create(
+                "sess-rb".to_owned(),
+                "room-a".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Static,
+                    instance_id: "id-a".to_owned(),
+                },
+                verifier,
+                Some("sid-rb".to_owned()),
+                None,
+                None,
+            )
+            .unwrap();
+
+        fn fail_write(_path: &Path, _data: &SessionClientsFile) -> Result<()> {
+            anyhow::bail!("injected write failure")
+        }
+
+        let err = store
+            .update_room_with_writer(
+                "sess-rb",
+                "room-b".to_owned(),
+                crate::chat::RoomIdentity {
+                    kind: crate::chat::RoomKind::Runtime,
+                    instance_id: "id-b".to_owned(),
+                },
+                fail_write,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("injected write failure"));
+
+        // In-memory room, room_kind, and room_instance_id must be restored.
+        let in_mem = store.get("sess-rb").expect("client must still exist");
+        assert_eq!(in_mem.room, "room-a");
+        assert_eq!(in_mem.room_kind, Some(crate::chat::RoomKind::Static));
+        assert_eq!(in_mem.room_instance_id.as_deref(), Some("id-a"));
+        assert_eq!(in_mem, created);
+
+        // On-disk binding must remain unchanged.
+        let reopened = SessionClientStore::open(Some(&path)).unwrap();
+        let on_disk = reopened.get("sess-rb").expect("client must exist on disk");
+        assert_eq!(on_disk.room, "room-a");
+        assert_eq!(on_disk.room_kind, Some(crate::chat::RoomKind::Static));
+        assert_eq!(on_disk.room_instance_id.as_deref(), Some("id-a"));
+        assert_eq!(on_disk, created);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

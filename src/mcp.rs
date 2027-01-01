@@ -246,13 +246,23 @@ impl Mcp {
         } else {
             "Room name"
         };
+        let default_note = if is_session {
+            " If `room` is omitted, your current room is used as the default."
+        } else {
+            ""
+        };
+        let poll_switch_note = if is_session {
+            " If your room scope changes while a poll is in flight, the poll is woken and \
+             returns a denial error for the previous room rather than waiting for the timeout."
+        } else {
+            ""
+        };
         let mut tools = vec![
             json!({
                 "name": ROOM_SEND_TOOL,
                 "description": format!(
                     "Post a message to a switchboard chat room. The sender (`from`) is stamped \
-                     automatically from your authenticated identity. If `room` is omitted, a \
-                     session client's current room is used as the default. Allowed rooms: {allowed}."
+                     automatically from your authenticated identity.{default_note} Allowed rooms: {allowed}."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -272,8 +282,7 @@ impl Mcp {
                 "description": format!(
                     "Fetch pending unread messages from a switchboard chat room without blocking. \
                      Own messages are filtered out and your server-side read cursor advances on \
-                     delivery. If `room` is omitted, a session client's current room is used as \
-                     the default. Allowed rooms: {allowed}."
+                     delivery.{default_note} Allowed rooms: {allowed}."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -315,10 +324,7 @@ impl Mcp {
                 "description": format!(
                     "Long-poll a switchboard chat room for new unread messages (wait capped at \
                      {MAX_ROOM_POLL_WAIT_SECS}s). Own messages are filtered out and your \
-                     server-side read cursor advances on delivery. If `room` is omitted, a \
-                     session client's current room is used as the default. If a session client's \
-                     room scope changes while a poll is in flight, the poll terminates \
-                     immediately with a denial error for the previous room. Allowed rooms: {allowed}."
+                     server-side read cursor advances on delivery.{default_note}{poll_switch_note} Allowed rooms: {allowed}."
                 ),
                 "inputSchema": {
                     "type": "object",
@@ -495,7 +501,7 @@ impl Mcp {
             let live_rooms = self
                 .live_client_room_state(who)
                 .map(|s| s.rooms)
-                .unwrap_or_else(|| who.rooms.clone());
+                .unwrap_or_default();
             list.extend(Self::room_tools(
                 &live_rooms,
                 who.manage_rooms,
@@ -1735,8 +1741,11 @@ impl Mcp {
     ///
     /// If a session client's room scope is changed via
     /// `PATCH /v1/session-clients/{client_name}` while this poll is in flight,
-    /// `reload_tx` wakes the select loop immediately, live membership verification
-    /// fails for the previous room, and the poll returns a denial error cleanly.
+    /// `reload_tx` wakes the select loop, live membership verification fails
+    /// for the previous room, and the poll returns a denial error rather than
+    /// waiting for the timeout. A poll that already fetched unread messages
+    /// before the switch completes may finish delivering them if the switch
+    /// lands after the final membership check.
     async fn call_room_poll(
         &self,
         who: &Caller,
@@ -1820,7 +1829,7 @@ impl Mcp {
                 Err(StepError::Message(problem)) => return tool_result(id, problem, None, true),
             };
 
-            if who.is_expired() {
+            if who.is_expired() || !self.is_room_member(who, room) {
                 return self.deny_room(who, id, room, ROOM_POLL_TOOL);
             }
 

@@ -4027,7 +4027,7 @@ rooms = ["room-a", "room-b"]
     assert!(poll_tool["description"]
         .as_str()
         .unwrap()
-        .contains("terminates immediately"));
+        .contains("returns a denial error for the previous room"));
     assert_eq!(poll_tool["inputSchema"]["required"], json!([]));
 
     // Next room_send without explicit `room` lands in room-b with the same token.
@@ -4106,6 +4106,7 @@ rooms = ["room-a", "room-b"]
     assert_eq!(changed["client_name"], "sess-switch-1");
     assert_eq!(changed["old_room"], "room-a");
     assert_eq!(changed["new_room"], "room-b");
+    assert_eq!(changed["scope"], "rooms");
     assert_eq!(changed["session_id"], "sid-switch-1");
 }
 
@@ -4113,6 +4114,7 @@ rooms = ["room-a", "room-b"]
 async fn session_client_patch_error_cases_leave_grant_unchanged() {
     let dir = TempDir::new("patch-errors");
     let cursors_path = dir.path.join("room-cursors.json");
+    let audit_path = dir.path.join("audit.jsonl");
     let toml = format!(
         r#"
 room_cursors_path = {cursors:?}
@@ -4154,7 +4156,8 @@ rooms = ["room-a"]
         prov_b = verifier("prov-b-tok"),
         static_peer = verifier("static-peer-tok"),
     );
-    let sb = start_sb(&toml, Audit::null()).await;
+    let audit = Audit::open(Some(&audit_path), true).unwrap();
+    let sb = start_sb(&toml, audit).await;
 
     let created: Value = sb
         .http
@@ -4182,10 +4185,12 @@ rooms = ["room-a"]
         .await
         .unwrap();
     assert_eq!(missing_client.status().as_u16(), 404);
-    assert_eq!(
-        missing_client.json::<Value>().await.unwrap()["code"],
-        "CLIENT_NOT_FOUND"
-    );
+    let missing_client_body: Value = missing_client.json().await.unwrap();
+    assert_eq!(missing_client_body["code"], "CLIENT_NOT_FOUND");
+    assert!(missing_client_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("no-such-client"));
 
     // 2. Nonexistent target room -> 404 ROOM_NOT_FOUND (distinct from CLIENT_NOT_FOUND)
     let missing_room = sb
@@ -4197,10 +4202,12 @@ rooms = ["room-a"]
         .await
         .unwrap();
     assert_eq!(missing_room.status().as_u16(), 404);
-    assert_eq!(
-        missing_room.json::<Value>().await.unwrap()["code"],
-        "ROOM_NOT_FOUND"
-    );
+    let missing_room_body: Value = missing_room.json().await.unwrap();
+    assert_eq!(missing_room_body["code"], "ROOM_NOT_FOUND");
+    assert!(missing_room_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("missing-room"));
 
     // 3. Unauthorized target room (outside caller's provision scope) -> 403 FORBIDDEN
     let forbidden_room = sb
@@ -4212,10 +4219,12 @@ rooms = ["room-a"]
         .await
         .unwrap();
     assert_eq!(forbidden_room.status().as_u16(), 403);
-    assert_eq!(
-        forbidden_room.json::<Value>().await.unwrap()["code"],
-        "FORBIDDEN"
-    );
+    let forbidden_room_body: Value = forbidden_room.json().await.unwrap();
+    assert_eq!(forbidden_room_body["code"], "FORBIDDEN");
+    assert!(forbidden_room_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("room-c"));
 
     // 4. Client outside caller's provision scope -> 404 CLIENT_NOT_FOUND
     let wrong_owner = sb
@@ -4227,10 +4236,12 @@ rooms = ["room-a"]
         .await
         .unwrap();
     assert_eq!(wrong_owner.status().as_u16(), 404);
-    assert_eq!(
-        wrong_owner.json::<Value>().await.unwrap()["code"],
-        "CLIENT_NOT_FOUND"
-    );
+    let wrong_owner_body: Value = wrong_owner.json().await.unwrap();
+    assert_eq!(wrong_owner_body["code"], "CLIENT_NOT_FOUND");
+    assert!(wrong_owner_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("sess-a"));
 
     // 5. Static config client -> 403 FORBIDDEN
     let static_resp = sb
@@ -4242,12 +4253,14 @@ rooms = ["room-a"]
         .await
         .unwrap();
     assert_eq!(static_resp.status().as_u16(), 403);
-    assert_eq!(
-        static_resp.json::<Value>().await.unwrap()["code"],
-        "FORBIDDEN"
-    );
+    let static_body: Value = static_resp.json().await.unwrap();
+    assert_eq!(static_body["code"], "FORBIDDEN");
+    assert!(static_body["error"]
+        .as_str()
+        .unwrap()
+        .contains("static config client"));
 
-    // Grant must remain unchanged on room-a.
+    // Grant must remain unchanged on room-a, both live and on disk.
     let still_a = mcp_call(
         &sb.http,
         sb.addr,
@@ -4259,6 +4272,34 @@ rooms = ["room-a"]
     .await;
     assert_eq!(still_a["result"]["isError"], false, "{still_a}");
     assert_eq!(still_a["result"]["structuredContent"]["room"], "room-a");
+
+    let sc_path = dir.path.join("session-clients.json");
+    let reopened = openab_sb::session_clients::SessionClientStore::open(Some(&sc_path)).unwrap();
+    assert_eq!(reopened.get("sess-a").unwrap().room, "room-a");
+
+    // Failed PATCH calls must never emit `session_client_room_changed`, and both
+    // missing and cross-scope 404 paths emit `session_client_update_denied`.
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    let events: Vec<Value> = audit_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        !events
+            .iter()
+            .any(|e| e["event"] == "session_client_room_changed"),
+        "unexpected room_changed audit event on failed PATCHes: {events:?}"
+    );
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_update_denied"
+            && e["client_name"] == "no-such-client"
+            && e["reason"] == "client_not_found"
+    }));
+    assert!(events.iter().any(|e| {
+        e["event"] == "session_client_update_denied"
+            && e["client_name"] == "sess-a"
+            && e["reason"] == "room_not_allowed"
+    }));
 }
 
 #[tokio::test]
@@ -4324,8 +4365,15 @@ rooms = ["room-b"]
         .await
     });
 
-    // Give the long-poll a moment to park on room-a.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Wait deterministically until `room_poll` is parked on room-a.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if sb.app.parked_waiters() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(sb.app.parked_waiters(), 1);
 
     let patch_resp = sb
         .http

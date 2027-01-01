@@ -1923,11 +1923,92 @@ struct UpdateSessionClientRequest {
     room: String,
 }
 
+/// Rebuild live `app.auth` from current static clients and the session-client store,
+/// respecting disabled tombstones and static/pty collisions, then notify waiters.
+/// Caller must hold `app.auth_mutation`.
+fn reconcile_live_auth_from_store(app: &App) {
+    let pty_names: std::collections::HashSet<String> =
+        app.mcp.pty_rooms.read().keys().cloned().collect();
+    let mut rebuilt = {
+        let current = app.auth.read();
+        Auth {
+            computers: current.computers.clone(),
+            clients: current
+                .clients
+                .iter()
+                .filter(|c| !c.is_session_client())
+                .cloned()
+                .collect(),
+            chat_rooms: current.chat_rooms.clone(),
+        }
+    };
+    merge_session_clients(
+        &mut rebuilt,
+        &app.session_clients,
+        &pty_names,
+        &app.disabled_session_clients,
+        &app.audit,
+    );
+    *app.auth.write() = rebuilt;
+    app.mcp.reload_tx.send_modify(|seq| *seq += 1);
+}
+
+fn rollback_or_reconcile_update(
+    app: &App,
+    client_name: &str,
+    old_record: &crate::session_clients::SessionClientRecord,
+    new_room: &str,
+) -> &'static str {
+    match old_record.room_identity() {
+        Some(old_id) => {
+            match app
+                .session_clients
+                .update_room(client_name, old_record.room.clone(), old_id)
+            {
+                Ok(Some(_)) => "rolled_back",
+                Ok(None) => {
+                    tracing::error!(
+                        client_name = %client_name,
+                        old_room = %old_record.room,
+                        new_room = %new_room,
+                        "session client vanished during rollback; reconciling live auth from store"
+                    );
+                    reconcile_live_auth_from_store(app);
+                    "reconciled_from_store"
+                }
+                Err(rb_err) => {
+                    tracing::error!(
+                        error = %rb_err,
+                        client_name = %client_name,
+                        old_room = %old_record.room,
+                        new_room = %new_room,
+                        "failed to roll back persisted session client room binding; reconciling live auth from store"
+                    );
+                    reconcile_live_auth_from_store(app);
+                    "reconciled_from_store"
+                }
+            }
+        }
+        None => {
+            tracing::error!(
+                client_name = %client_name,
+                old_room = %old_record.room,
+                new_room = %new_room,
+                "missing prior room identity during rollback; reconciling live auth from store"
+            );
+            reconcile_live_auth_from_store(app);
+            "reconciled_from_store"
+        }
+    }
+}
+
 /// Atomically switch a session client's room grant and current-room default (#51).
 ///
 /// Any in-flight `room_poll` held by the session client for its previous room is
-/// woken via `reload_tx`, re-checks live room membership, and terminates
-/// immediately with a room denial error.
+/// woken via `reload_tx`, re-checks live room membership, and returns a denial
+/// error for the previous room rather than waiting for the poll timeout. A poll
+/// that already fetched unread messages before the switch completed may finish
+/// delivering them if the switch lands after the final membership check.
 async fn session_clients_update(
     State(app): State<App>,
     Path(client_name): Path<String>,
@@ -1996,6 +2077,15 @@ async fn session_clients_update(
             )
                 .into_response();
         }
+        app.audit.event(
+            "session_client_update_denied",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "client_name": client_name,
+                "scope": configured_provision_scope_label(&caller),
+                "reason": "client_not_found",
+            }),
+        );
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
@@ -2092,11 +2182,28 @@ async fn session_clients_update(
     let updated_client = match updated_record.to_client() {
         Ok(c) => c,
         Err(err) => {
-            if let Some(old_id) = old_record.room_identity() {
-                let _ =
-                    app.session_clients
-                        .update_room(&client_name, old_record.room.clone(), old_id);
-            }
+            let outcome =
+                rollback_or_reconcile_update(&app, &client_name, &old_record, &updated_record.room);
+            tracing::error!(
+                error = %err,
+                client_name = %client_name,
+                old_room = %old_record.room,
+                new_room = %updated_record.room,
+                outcome,
+                "failed to build updated session client during room switch"
+            );
+            app.audit.event(
+                "session_client_update_failed",
+                serde_json::json!({
+                    "principal": caller.principal.name,
+                    "client_name": client_name,
+                    "old_room": audit_room(&old_record.room),
+                    "new_room": audit_room(&updated_record.room),
+                    "session_id": updated_record.session_id,
+                    "reason": "build_client_failed",
+                    "outcome": outcome,
+                }),
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({
@@ -2108,7 +2215,10 @@ async fn session_clients_update(
         }
     };
 
-    {
+    let is_disabled = app.disabled_session_clients.lock().contains(&client_name);
+    let slot_updated = if is_disabled {
+        false
+    } else {
         let mut auth = app.auth.write();
         if let Some(slot) = auth
             .clients
@@ -2116,9 +2226,47 @@ async fn session_clients_update(
             .find(|c| c.principal.name == client_name && c.is_session_client())
         {
             *slot = updated_client;
+            true
         } else {
-            auth.clients.push(updated_client);
+            false
         }
+    };
+    if !slot_updated {
+        let reason = if is_disabled {
+            "session_client_disabled"
+        } else {
+            "live_slot_missing"
+        };
+        let outcome =
+            rollback_or_reconcile_update(&app, &client_name, &old_record, &updated_record.room);
+        tracing::error!(
+            client_name = %client_name,
+            old_room = %old_record.room,
+            new_room = %updated_record.room,
+            reason,
+            outcome,
+            "refused to resurrect missing or disabled live session client during room switch"
+        );
+        app.audit.event(
+            "session_client_update_failed",
+            serde_json::json!({
+                "principal": caller.principal.name,
+                "client_name": client_name,
+                "old_room": audit_room(&old_record.room),
+                "new_room": audit_room(&updated_record.room),
+                "session_id": updated_record.session_id,
+                "reason": reason,
+                "outcome": outcome,
+            }),
+        );
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": format!("session client `{client_name}` is not active in live auth"),
+                "code": "INTERNAL_ERROR",
+            })),
+        )
+            .into_response();
     }
     app.mcp.reload_tx.send_modify(|seq| *seq += 1);
 
